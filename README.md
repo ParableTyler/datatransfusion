@@ -1,4 +1,4 @@
-![DataTransfusion — One logical database for all your data. Built in Blood. Parquet is available. PostgreSQL, ClickHouse, LanceDB, Apache Iceberg, DuckDB and CSV are planned.](assets/datatransfusion.png)
+![DataTransfusion — One logical database for every database on planet Earth. Written in Blood. The vision spans PostgreSQL, ClickHouse, LanceDB, Apache Iceberg and DuckDB.](assets/datatransfusion.png)
 
 # DataTransfusion
 
@@ -62,5 +62,7 @@ Our performance goal is to beat ClickHouse on representative analytical workload
 blood check && blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test --release
 ```
+
+The logos illustrate the project’s vision. They belong to their respective owners and imply no endorsement.
 
 Independent project under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for upstream credits.
