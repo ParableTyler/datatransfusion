@@ -41,7 +41,12 @@ The [upstream inventory](docs/UPSTREAM.md) tracks remaining dependencies and int
    pages stay unread. Cancellation and decode errors end the scan stream.
 3. A single scan owns the entire input, so it can return final counts and
    drop the distinct values. For a multi-scan scalar query the coordinator
-   merges partial states. A global distinct count uses a set of values.
+   merges partial states. [Aggregate projection](src/optimizer/aggregate_projection.blood)
+   reuses identical expressions, remaps sort positions and restores aliases
+   after the final limit. Different distinct expressions have separate sets.
+   Partial rows encode their value lists in expression order. Count cells give
+   the lengths, which [both ends validate](src/distributed/state_validation.blood).
+   A global distinct count uses a set of values.
    Grouped distinct counts use a set of (group slot, value) pairs. For a grouped
    query with multiple tasks, hash the grouping key to a reducer. Every copy
    of a key, including NULL, goes to the same reducer. The typed planner

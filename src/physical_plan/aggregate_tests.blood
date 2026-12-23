@@ -12,7 +12,7 @@ test "aggregate states preserve signed and wider-than-64-bit values over the wir
     for x in [3i64, -4] {
         let row = Row { key: .None, cells: [Cell.of(std.i64.MAX), Cell.of(x), Cell.of(x), Cell.of(1)] }
         let copy = decode_reply(encode_reply(Reply { rows: [row] }))?
-        g.merge(p, copy.rows[0])
+        g.merge(p, copy.rows[0])?
     }
     assert finish(move g.rows, p) == "18446744073709551614\t-4\t3\t2"
 }
@@ -20,9 +20,9 @@ test "aggregate states preserve signed and wider-than-64-bit values over the wir
 test "merge before sort and limit with null groups" {
     let p = parse_sql("SELECT k, SUM(a) AS s FROM events GROUP BY k ORDER BY s DESC, k LIMIT 2")?
     let g = Groups.new(p)
-    g.merge(p, Row { key: .None, cells: [Cell.of(30)] })
-    g.merge(p, Row { key: .Some(2), cells: [Cell.of(16)] })
-    g.merge(p, Row { key: .Some(1), cells: [Cell.of(30)] })
-    g.merge(p, Row { key: .Some(2), cells: [Cell.of(20)] })
+    g.merge(p, Row { key: .None, cells: [Cell.of(30)] })?
+    g.merge(p, Row { key: .Some(2), cells: [Cell.of(16)] })?
+    g.merge(p, Row { key: .Some(1), cells: [Cell.of(30)] })?
+    g.merge(p, Row { key: .Some(2), cells: [Cell.of(20)] })?
     assert finish(move g.rows, p) == "2\t36\n1\t30"
 }

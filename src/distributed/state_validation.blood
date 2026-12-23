@@ -1,0 +1,20 @@
+namespace bloodfusion
+
+// Partial rows concatenate one ID list per DISTINCT expression, in projection
+// order. Check each list against the IDs left before any reducer slices it.
+// A complete row keeps its cardinalities but carries no lists.
+priv fn valid_state_row(plan: Plan, row: Row, partial: bool) -> bool {
+    if row.cells.len() != plan.aggregates.len() { return false }
+    if plan.group_by.is_empty() && row.key.is_some() { return false }
+    let remaining = row.distinct.len()
+    for i in 0..plan.aggregates.len() {
+        if plan.aggregates[i].kind != .DistinctCount { continue }
+        let cell = row.cells[i]
+        if !cell.valid || cell.hi != 0 { return false }
+        if partial {
+            if cell.lo > remaining { return false }
+            remaining -= cell.lo
+        }
+    }
+    remaining == 0
+}

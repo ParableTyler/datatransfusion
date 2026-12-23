@@ -43,34 +43,58 @@ test "external engines agree with local and distributed queries over generated r
             ("SELECT $key, COUNT(*) AS n FROM events GROUP BY $key ORDER BY n DESC, $key LIMIT 5", all.top),
             ("SELECT $value, COUNT(DISTINCT $key) AS n FROM events GROUP BY $value ORDER BY n DESC, $value LIMIT 7", swapped.ranked),
         ]
+        check_generated_cases(tmp.path(), cases)?
+    }
+}
 
-        let workers: Vec<std.sys.SocketAddr> = []
-        let children = Vec.new_linear<std.sys.PipeChild>()
-        defer cleanup(move children)
-        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
-            let cmd = std.sys.command(bin)
-            cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
-            cmd.stderr = .Inherit
-            for i in 0..4 {
-                children.push_linear(std.sys.spawn_stdin(cmd)?)
-                workers.push(ready(mut children[i])?)
+test "external engines agree on multiple distinct aggregates over nullable inputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if (std.sys.Env.var_non_empty("BLOODFUSION_TEST_ENGINES") ?? "") != "1" { return }
+        let tmp = std.r#test.TempDir.with_prefix("engine-distinct-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        check_generated_cases(tmp.path(), multi_distinct_cases(tmp.path(), 85_071, true)?)?
+    }
+}
+
+priv fn check_generated_cases(dir: str, cases: Vec<(str, str)>)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
+            std.tasks.Tasks, std.r#test.Asserts }
+    fails { BenchError, QueryError, SqlError, std.sys.IoError } {
+    let workers: Vec<std.sys.SocketAddr> = []
+    let children = Vec.new_linear<std.sys.PipeChild>()
+    defer cleanup(move children)
+    if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+        let cmd = std.sys.command(bin)
+        cmd.args = ["managed-worker", dir.clone(), "127.0.0.1:0"]
+        cmd.stderr = .Inherit
+        for i in 0..4 {
+            children.push_linear(std.sys.spawn_stdin(cmd)?)
+            workers.push(ready(mut children[i])?)
+        }
+    }
+    for (sql, expected) in cases {
+        for engine in ["duckdb", "clickhouse", "datafusion"] {
+            let samples = baseline(engine, dir, 4, 1, sql)?
+            std.r#test.assert_eq_str("$engine $sql", samples[0].tsv, expected)
+        }
+        for width in [1u64, 4u64] {
+            let local = query(dir, [], width, sql, 1)?
+            assert local.scans == width
+            std.r#test.assert_eq_str("local $width $sql", local.tsv, expected)
+            if !workers.is_empty() {
+                let remote = query(dir, workers.slice(0, width), width, sql, 1)?
+                assert remote.scans == width
+                std.r#test.assert_eq_str("TCP $width $sql", remote.tsv, expected)
             }
         }
-        for (sql, expected) in cases {
-            for engine in ["duckdb", "clickhouse", "datafusion"] {
-                let samples = baseline(engine, tmp.path(), 4, 1, sql)?
-                std.r#test.assert_eq_str("$engine $sql", samples[0].tsv, expected)
-            }
-            for width in [1u64, 4u64] {
-                let local = query(tmp.path(), [], width, sql, 1)?
-                assert local.scans == width
-                std.r#test.assert_eq_str("local $width $sql", local.tsv, expected)
-                if !workers.is_empty() {
-                    let remote = query(tmp.path(), workers.slice(0, width), width, sql, 1)?
-                    assert remote.scans == width
-                    std.r#test.assert_eq_str("TCP $width $sql", remote.tsv, expected)
-                }
-            }
+        if !workers.is_empty() {
+            let plan = parse_sql(sql)?
+            let physical = prepare(dir, plan, PlannerConfig {
+                workers: 4, bytes_per_task: 1, shuffle_partitions: .Some(2)
+            })?
+            let result = physical.execute(workers)?
+            assert result.scans == 4 && result.reducers == (if plan.group_by.is_empty() { 0 } else { 2 })
+            std.r#test.assert_eq_str("TCP prepared $sql", format_rows(result.rows, plan), expected)
         }
     }
 }

@@ -40,8 +40,10 @@ BLOOD_NO_VERDICT_CACHE=1 BLOODFUSION_TEST_BIN="$PWD/target/bloodfusion" \
 `BLOODFUSION_TEST_BIN` starts managed workers for the transport, routing
 and plan reuse tests. `BLOODFUSION_TEST_ENGINES=1` runs the [differential
 test](../src/verification/engine_parity_tests.blood). It writes fresh
-Parquet files with skewed signed values and unequal groups. Each of five
-queries compares full ordered rows against a source-row oracle. With both
+Parquet files with skewed signed values and unequal groups. Five aggregate
+queries and six more with [independently nullable columns](../src/verification/multi_distinct_tests.blood)
+compare full ordered rows against a source-row oracle. The latter exercise
+separate and repeated distinct counts, alias ordering and partial-state merges. With both
 switches set, the paths are DuckDB, ClickHouse, DataFusion and BloodFusion
 at widths one and four locally and over TCP. Without the switches the
 regular tests run in-process and use loopback sockets.

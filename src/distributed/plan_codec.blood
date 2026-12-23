@@ -75,16 +75,11 @@ priv fn take_plan(mut r: std.bytes.Reader) -> StagePlan fails { RpcError } {
     let n = expression_count(mut r, 5)?
     if n == 0 { fail RpcError { message: "empty aggregate projection" } }
     let aggregates: Vec<Aggregate> = []
-    let distinct = false
     for _ in 0..n {
         let kind: AggKind = match r.u8() {
             .Some(0) => .Count, .Some(1) => .DistinctCount, .Some(2) => .Sum
             .Some(3) => .Min, .Some(4) => .Max
             _ => fail RpcError { message: "invalid aggregate expression" }
-        }
-        if kind == .DistinctCount {
-            if distinct { fail RpcError { message: "multiple distinct aggregates" } }
-            distinct = true
         }
         aggregates.push(Aggregate { kind, column: plan_column(mut r, kind == .Count)? })
     }

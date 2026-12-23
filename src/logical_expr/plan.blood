@@ -1,9 +1,9 @@
 namespace bloodfusion
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum AggKind { Count, DistinctCount, Sum, Min, Max }
 
-@derive(Eq)
+@derive(Eq, Hash)
 pub struct Aggregate {
     pub kind: AggKind
     pub column: str // Empty only for COUNT(*).
@@ -53,14 +53,9 @@ priv fn validate_logical(plan: Plan) fails { QueryError } {
     if !plan.group_by.is_empty() && !valid_identifier(plan.group_by) {
         fail QueryError { message: "invalid logical plan: group key" }
     }
-    let distinct = false
     for a in plan.aggregates {
         if !(a.column.is_empty() && a.kind == .Count) && !valid_identifier(a.column) {
             fail QueryError { message: "invalid logical plan: aggregate input" }
-        }
-        if a.kind == .DistinctCount {
-            if distinct { fail QueryError { message: "invalid logical plan: multiple distinct aggregates" } }
-            distinct = true
         }
     }
     for f in plan.filters {

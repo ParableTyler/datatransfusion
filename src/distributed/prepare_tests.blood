@@ -14,7 +14,7 @@ test "the typed planner rejects invalid expressions before accessing a directory
                 4 => plan.filters.push(Filter { column: "from", op: .Eq, value: 1 })
                 5 => plan.order.push(SortKey { index: 1, descending: false })
                 6 => {
-                    for name in ["a", "b"] {
+                    for name in ["a", ""] {
                         plan.aggregates.push(Aggregate { kind: .DistinctCount, column: name.clone() })
                     }
                 }

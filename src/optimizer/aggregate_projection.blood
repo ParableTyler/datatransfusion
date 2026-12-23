@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Apache DataFusion 55.3.0, expr/src/utils.rs (find_aggregate_exprs),
+// optimizer/src/common_subexpr_eliminate.rs (try_optimize_aggregate) and
+// sql/src/select.rs (aggregate). Bound aliases here are positional.
+namespace bloodfusion
+
+// Each distinct (function, input) needs one accumulator. Keep first-use order
+// and map each requested aggregate to its compact slot. Empty means identity.
+priv fn compact_aggregates(mut plan: Plan) -> Vec<u64> {
+    let width = plan.aggregates.len()
+    if width <= 1 { return [] }
+    let slots: Map<Aggregate, u64> = Map.new()
+    let projection: Vec<u64> = Vec.with_capacity(width)
+    for i in 0..width {
+        if slots.lookup(plan.aggregates[i]) is .Some(slot) {
+            projection.push(slot)
+            continue
+        }
+        let slot = slots.len()
+        slots.insert(plan.aggregates[i].clone(), slot)
+        if i != slot { plan.aggregates.swap(i, slot) }
+        projection.push(slot)
+    }
+    if slots.len() == width { return [] }
+    plan.aggregates.truncate(slots.len())
+
+    // Sort positions include the leading group key. Aggregate slots do not.
+    let offset: u64 = if plan.group_by.is_empty() { 0 } else { 1 }
+    for key in mut plan.order {
+        if key.index >= offset { key.index = offset + projection[key.index - offset] }
+    }
+    projection
+}
+
+// Expand only complete rows that survived ordering and LIMIT. First-use
+// order guarantees projection[i] <= i. Read the tail before replacing any
+// compact slots, then overwrite the prefix backwards to preserve inputs.
+priv fn restore_projection(mut rows: Vec<Row>, projection: Vec<u64>) {
+    if projection.is_empty() { return }
+    for row in mut rows {
+        let width = row.cells.len()
+        row.cells.reserve(projection.len() - width)
+        for i in width..projection.len() {
+            let cell = row.cells[projection[i]]
+            row.cells.push(cell)
+        }
+        let i = width
+        while i > 0 {
+            i -= 1
+            if projection[i] == i { break }
+            row.cells[i] = row.cells[projection[i]]
+        }
+    }
+}

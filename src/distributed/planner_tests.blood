@@ -116,7 +116,7 @@ test "stages reject empty scans, files on reducers and pre-aggregated scan input
 test "single scalar DISTINCT keeps its cardinality without exporting the set" {
     let plan = parse_sql("SELECT COUNT(DISTINCT v) FROM events")?
     let g = Groups.new(plan)
-    g.merge(plan, Row { key: .None, cells: [Cell.of(2)], distinct: [-7, 4] })
+    g.merge(plan, Row { key: .None, cells: [Cell.of(2)], distinct: [-7, 4] })?
     let partial = partition_reply(g.clone(), plan, false)
     assert partial.rows[0].distinct.len() == 2
     let single = partition_reply(move g, plan, true)

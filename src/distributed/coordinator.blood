@@ -24,7 +24,9 @@ priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>,
     for i in 0..tasks.len() { indexes.push(i) }
     let replies: Vec<Reply> = std.tasks.par_map(indexes) { i =>
         if endpoints.is_empty() { return execute_task(dir, tasks[i]) }
-        let request = encode_task(tasks[i])
+        let request = encode_task_checked(tasks[i]) catch {
+            RpcError { message } => return Reply { error: message }
+        }
         let answer = if endpoints.len() == 1 { try rpc(endpoints[0], request) }
             else { try routed_rpc(endpoints, offset + i, request) }
         match answer {
@@ -41,7 +43,9 @@ priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>,
         } else if !reply.counts.is_empty() { fail QueryError { message: "unexpected count block" } }
         if plan.group_by.is_empty() && reply.rows.len() != 1 { fail QueryError { message: "expected one global aggregate" } }
         for row in reply.rows {
-            if row.cells.len() != plan.aggregates.len() { fail QueryError { message: "invalid result width" } }
+            if !valid_state_row(plan, row, stage.mode == .Partial) {
+                fail QueryError { message: "invalid aggregate state in worker reply" }
+            }
         }
     }
     replies
@@ -129,7 +133,7 @@ pub fn PhysicalPlan.execute(physical: PhysicalPlan, endpoints: Vec<std.sys.Socke
     } else if physical.exchange is .Coalesce {
         let merging = std.sys.Clock.now()
         let g = Groups.new(plan)
-        for part in parts { g.merge(plan, part.rows[0]) }
+        for part in parts { g.merge(plan, part.rows[0])? }
         rows = move g.rows
         merge_ns = std.sys.Clock.now() - merging
     } else if physical.exchange is .HashShuffle(reducer) {
@@ -142,5 +146,6 @@ pub fn PhysicalPlan.execute(physical: PhysicalPlan, endpoints: Vec<std.sys.Socke
         rows = collect_partitions(move reduced, plan)
         merge_ns = std.sys.Clock.now() - merging
     }
+    restore_projection(mut rows, physical.projection)
     QueryRows { rows, scans, reducers, partial_rows, scan_ns, partition_ns, merge_ns }
 }

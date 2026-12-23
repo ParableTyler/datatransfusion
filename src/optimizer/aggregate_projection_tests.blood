@@ -1,0 +1,179 @@
+namespace bloodfusion
+
+test "aggregate reuse preserves grouped aliases, sort direction and the key column" {
+    let original = parse_sql("SELECT k, SUM(v) AS a, COUNT(*) AS n, SUM(V) AS b, MIN(v) AS low, COUNT(*) AS m, MIN(v) AS low2 FROM logs WHERE v > 0 GROUP BY k ORDER BY b DESC, m, low2 DESC, SUM(v), k LIMIT 2")?
+    let plan = original.clone()
+    let projection = compact_aggregates(mut plan)
+    assert projection == [0, 1, 0, 2, 1, 2]
+    assert plan.aggregates == parse_sql("SELECT SUM(v), COUNT(*), MIN(v) FROM t")?.aggregates
+    assert plan.order.len() == original.order.len()
+    assert plan.order.map { key => key.index } == [1, 2, 3, 1, 0]
+    for i in 0..plan.order.len() { assert plan.order[i].descending == original.order[i].descending }
+    assert plan.group_by == "k" && plan.limit == 2 && plan.filters.len() == 1
+    assert compact_aggregates(mut plan).is_empty()
+
+    let file = sample_grouped_parquet("k", [4, 3, 2, 3, 2, 4, 1], "v", [1, 6, 7, 4, 3, 0, 10], [2, 3, 2], true)
+    let groups = Groups.new(plan)
+    scan_parquet(file, 0, std.u64.MAX, plan, mut groups)?
+    order_and_limit(mut groups.rows, plan)
+    assert groups.rows.len() == 2 && groups.rows[0].cells.len() == 3
+    restore_projection(mut groups.rows, projection)
+    assert format_rows(groups.rows, original) == "1\t10\t1\t10\t10\t1\t10\n3\t10\t2\t10\t4\t2\t4"
+}
+
+test "global slots distinguish count star, count column, distinct and each aggregate input" {
+    let plan = parse_sql("SELECT COUNT(x), COUNT(*), COUNT(DISTINCT x), SUM(y), COUNT(x) AS n, SUM(x), SUM(y) AS s, MAX(x), MIN(x), COUNT(DISTINCT x) AS d FROM logs ORDER BY s DESC, n, d")?
+    let projection = compact_aggregates(mut plan)
+    assert projection == [0, 1, 2, 3, 0, 4, 3, 5, 6, 2]
+    assert plan.aggregates.len() == 7
+    assert plan.order.map { key => key.index } == [3, 0, 2]
+    let groups = Groups.new(plan)
+    restore_projection(mut groups.rows, projection)
+    assert groups.rows[0].cells.len() == 10
+    for i in 0..projection.len() {
+        let cell = groups.rows[0].cells[i]
+        assert cell.valid == (projection[i] < 3)
+        assert cell.hi == 0 && cell.lo == 0
+    }
+}
+
+test "one expression and all-unique lists need no output projection" {
+    for sql in [
+        "SELECT COUNT(*) FROM t",
+        "SELECT k, SUM(a), SUM(b), COUNT(a), COUNT(*), MAX(b) AS highest FROM t GROUP BY k ORDER BY highest DESC, k"
+    ] {
+        let plan = parse_sql(sql)?
+        let original = plan.clone()
+        let projection = compact_aggregates(mut plan)
+        assert projection.is_empty() && plan.aggregates == original.aggregates
+        for i in 0..plan.order.len() {
+            assert plan.order[i].index == original.order[i].index && plan.order[i].descending == original.order[i].descending
+        }
+        let rows: Vec<Row> = [Row { key: .None, cells: Vec.filled(plan.aggregates.len(), Cell.of(42)) }]
+        restore_projection(mut rows, projection)
+        assert rows[0].cells.len() == original.aggregates.len() && rows[0].cells[0].lo == 42
+    }
+}
+
+// Compare the compact plan against independently materialized full-width
+// rows. Generate slots by catalog index, avoiding the optimizer's hash keys.
+test "aggregate reuse preserves random projections, order and fetch" (seed: u64) {
+    let catalog = parse_sql("SELECT COUNT(*), COUNT(x), COUNT(DISTINCT x), SUM(x), MIN(x), MAX(x), COUNT(y), SUM(y), MIN(y), MAX(y), COUNT(DISTINCT y) FROM logs")?
+    let rng = std.rand.seeded(seed)
+    for trial in 0..24 {
+        let grouped = trial % 2 == 0
+        let offset: u64 = if grouped { 1 } else { 0 }
+        let original = Plan {
+            group_by: if grouped { "k" } else { "" },
+            aggregates: [], filters: [], order: [], limit: rng.range_u64(0, 20)
+        }
+        let requested: Vec<u64> = []
+        let unique: Vec<u64> = []
+        for _ in 0..rng.range_u64(1, 40) {
+            let id = rng.range_u64(0, catalog.aggregates.len())
+            requested.push(id)
+            if !unique.contains(id) { unique.push(id) }
+            original.aggregates.push(catalog.aggregates[id].clone())
+        }
+        for _ in 0..5 {
+            original.order.push(SortKey { index: rng.range_u64(0, requested.len() + offset), descending: rng.next() % 2 == 0 })
+        }
+        if grouped { original.order.push(SortKey { index: 0, descending: false }) }
+        let plan = original.clone()
+        let projection = compact_aggregates(mut plan)
+        assert plan.aggregates.len() == unique.len()
+        assert projection.is_empty() == (unique.len() == requested.len())
+        for i in 0..unique.len() { assert plan.aggregates[i] == catalog.aggregates[unique[i]] }
+        if !projection.is_empty() {
+            assert projection.len() == requested.len()
+            for i in 0..requested.len() { assert unique[projection[i]] == requested[i] }
+        }
+        let expected: Vec<Row> = []
+        let rows: Vec<Row> = []
+        let n: u64 = if grouped { 16 } else { 1 }
+        for i in 0..n {
+            let key: Option<i64> = if grouped && i > 0 { .Some(i.to_i64()) } else { .None }
+            let values: Vec<Cell> = []
+            for _ in 0..catalog.aggregates.len() {
+                values.push(Cell { valid: rng.next() % 5 != 0, hi: rng.range_i64(-2, 3), lo: rng.next() })
+            }
+            let full = requested.map { id => values[id] }
+            let compact = unique.map { id => values[id] }
+            expected.push(Row { key, cells: move full })
+            rows.push(Row { key, cells: move compact })
+        }
+        order_and_limit(mut expected, original)
+        order_and_limit(mut rows, plan)
+        restore_projection(mut rows, projection)
+        assert rows.len() == expected.len()
+        for i in 0..rows.len() {
+            assert rows[i].key == expected[i].key && rows[i].cells.len() == requested.len()
+            for j in 0..requested.len() {
+                let got = rows[i].cells[j]
+                let want = expected[i].cells[j]
+                assert got.valid == want.valid && got.hi == want.hi && got.lo == want.lo
+            }
+        }
+    }
+}
+
+test "sharing aggregate states preserves direct scan answers across physical operators" {
+    let file = sample_grouped_parquet("k", [3, 3, 4, 1, 2, 4, 4, 3],
+                                      "v", [9, 9, 1, 5, 1, 3, 5, 1], [2, 1, 3, 2], false)
+    for sql in [
+        "SELECT k, COUNT(*) AS n, COUNT(*) AS m FROM logs GROUP BY k ORDER BY m DESC, k LIMIT 2",
+        "SELECT SUM(v), SUM(v), COUNT(*), COUNT(*) FROM logs WHERE k >= 2",
+        "SELECT COUNT(DISTINCT k), COUNT(DISTINCT v), COUNT(DISTINCT k), SUM(k), COUNT(DISTINCT v) FROM logs",
+        "SELECT k, COUNT(DISTINCT v), MAX(v), COUNT(DISTINCT k), MAX(v), COUNT(DISTINCT v) AS d FROM logs GROUP BY k ORDER BY d DESC, k",
+    ] {
+        let original = parse_sql(sql)?
+        let plan = original.clone()
+        let projection = compact_aggregates(mut plan)
+        assert !projection.is_empty()
+        let before = Groups.new(original)
+        let after = Groups.new(plan)
+        scan_parquet(file, 0, std.u64.MAX, original, mut before)?
+        scan_parquet(file, 0, std.u64.MAX, plan, mut after)?
+        let expected = partition_reply(move before, original, true)
+        let actual = partition_reply(move after, plan, true)
+        restore_projection(mut actual.rows, projection)
+        std.r#test.assert_eq_str(sql, format_rows(actual.rows, original), format_rows(expected.rows, original))
+    }
+}
+
+test "prepared plans restore requested outputs after single, shuffled, coalesced or empty execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("aggregate-projection-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("k", [3, 3, 4, 1, 2, 4, 4, 3],
+                                          "v", [9, 9, 1, 5, 1, 3, 5, 1], [2, 2, 4], true)
+        std.sys.Fs.write(tmp.join("input.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let scalar = "SELECT COUNT(DISTINCT k), SUM(v), COUNT(DISTINCT k), COUNT(*), SUM(v) FROM logs"
+        for (sql, expected) in [
+            (scalar.clone(), "4\t34\t4\t8\t34"),
+            ("SELECT k, COUNT(*) AS n, COUNT(*) AS m FROM logs GROUP BY k ORDER BY m DESC, k LIMIT 2",
+             "3\t3\t3\n4\t3\t3"),
+            ("SELECT k, COUNT(DISTINCT v), SUM(v), COUNT(DISTINCT v) AS d, SUM(v) AS s FROM logs GROUP BY k ORDER BY d DESC, s DESC, k LIMIT 2",
+             "4\t3\t9\t3\t9\n3\t2\t19\t2\t19"),
+        ] {
+            let original = parse_sql(sql)?
+            for width in [1u64, 3] {
+                let physical = prepare(tmp.path(), original, PlannerConfig { workers: width, bytes_per_task: 1 })?
+                assert physical.projection.len() == original.aggregates.len()
+                for task in physical.tasks {
+                    assert task.stage.expressions.aggregates.len() < original.aggregates.len()
+                }
+                for _ in 0..2 {
+                    let out = physical.execute([])?
+                    assert out.scans == width
+                    assert out.reducers == (if width == 1 || original.group_by.is_empty() { 0 } else { width })
+                    std.r#test.assert_eq_str(sql, format_rows(out.rows, original), expected)
+                }
+            }
+        }
+        let empty = query(tmp.path(), [], 3, "$scalar WHERE k < 0 AND k >= 0", 1)?
+        assert empty.scans == 0 && empty.tsv == "0\tNULL\t0\t0\tNULL"
+        let none = query(tmp.path(), [], 3, "$scalar LIMIT 0", 1)?
+        assert none.scans == 0 && none.tsv.is_empty()
+    }
+}

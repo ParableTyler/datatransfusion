@@ -95,7 +95,7 @@ test "reject truncated stage, unknown tags, invalid lengths and sort indices" {
     assert (try decoded_stage(bytes)).is_err()
 }
 
-test "reject invalid identifiers, empty projection and multiple distinct aggregates" {
+test "reject invalid identifiers and empty projection" {
     let stage = count_stage()
     for name in ["K", "a.b", "1a", "é", "k\0", "from"] {
         stage.expressions.group_by = name.clone()
@@ -107,9 +107,6 @@ test "reject invalid identifiers, empty projection and multiple distinct aggrega
     stage = count_stage()
     stage.operator = .HashAggregate
     stage.expressions.aggregates[0].kind = .DistinctCount
-    assert (try decoded_stage(encoded_stage(stage))).is_err()
-    stage.expressions.aggregates[0].column = "a"
-    stage.expressions.aggregates.push(Aggregate { kind: .DistinctCount, column: "b" })
     assert (try decoded_stage(encoded_stage(stage))).is_err()
     stage.expressions.aggregates.clear()
     assert (try decoded_stage(encoded_stage(stage))).is_err()
@@ -124,4 +121,21 @@ test "stage decoding rejects valid tags in incompatible combinations" {
     assert (try decoded_stage(encoded_stage(stage))).is_err() // Scan predicate on a reducer.
     stage.mode = .Partial
     assert (try decoded_stage(encoded_stage(stage))).is_err() // Partial top K loses groups.
+}
+
+test "wire plans keep independent DISTINCT expressions in projection order" {
+    let p = distinct_state_plan()
+    for mode in [AggregateMode.Partial, AggregateMode.Single, AggregateMode.FinalPartitioned] {
+        let stage = stage_plan(p, mode)
+        let bytes = encoded_stage(stage)
+        assert bytes.len() == plan_bytes(stage)
+        let copy = decoded_stage(bytes)?
+        assert copy.mode == mode && copy.operator == .HashAggregate
+        assert copy.expressions.aggregates == p.aggregates
+    }
+    p.group_by = ""
+    let scalar = decoded_stage(encoded_stage(stage_plan(p, .Partial)))?
+    assert scalar.operator == .ScalarAggregate && scalar.expressions.aggregates == p.aggregates
+    p.aggregates[3].column = ""
+    assert (try decoded_stage(encoded_stage(stage_plan(p, .Partial)))).is_err()
 }

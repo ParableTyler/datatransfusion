@@ -1,0 +1,101 @@
+namespace bloodfusion
+
+priv fn distinct_state_plan() -> Plan {
+    Plan { group_by: "k", aggregates: [
+        Aggregate { kind: .DistinctCount, column: "a" },
+        Aggregate { kind: .Sum, column: "v" },
+        Aggregate { kind: .DistinctCount, column: "b" },
+        Aggregate { kind: .DistinctCount, column: "a" },
+    ], filters: [], order: [], limit: std.u64.MAX }
+}
+
+priv fn distinct_state_row() -> Row {
+    Row { key: .None, cells: [Cell.of(2), Cell { valid: false }, Cell.of(0), Cell.of(2)],
+        distinct: [std.i64.MIN, 8, 8, std.i64.MIN] }
+}
+
+test "partial state consumes one list per DISTINCT including empty and repeated expressions" {
+    let p = distinct_state_plan()
+    let row = distinct_state_row()
+    assert valid_state_row(p, row, true)
+    assert !valid_state_row(p, row, false)
+    row.distinct.clear()
+    assert !valid_state_row(p, row, true)
+    assert valid_state_row(p, row, false)
+    row.cells[0] = Cell.of(0)
+    row.cells[3] = Cell.of(0)
+    assert valid_state_row(p, row, true)
+    row.distinct.push(-5)
+    assert !valid_state_row(p, row, true)
+}
+
+test "malformed DISTINCT lengths cannot wrap, overrun or leave unused IDs" {
+    let p = distinct_state_plan()
+    for slot in [0u64, 2, 3] {
+        let row = distinct_state_row()
+        row.cells[slot].valid = false
+        assert !valid_state_row(p, row, true)
+        row.distinct.clear()
+        assert !valid_state_row(p, row, false)
+        row = distinct_state_row()
+        row.cells[slot].hi = 1
+        assert !valid_state_row(p, row, true)
+        row.cells[slot].hi = -1
+        assert !valid_state_row(p, row, true)
+        row.distinct.clear()
+        assert !valid_state_row(p, row, false)
+        row = distinct_state_row()
+        row.cells[slot].lo += 1
+        assert !valid_state_row(p, row, true)
+        row.cells[slot].lo = std.u64.MAX
+        assert !valid_state_row(p, row, true)
+    }
+    let forged = distinct_state_row()
+    // The sum would wrap to four, exactly the number of IDs present.
+    forged.cells[2].lo = std.u64.MAX
+    forged.cells[3].lo = 3
+    assert !valid_state_row(p, forged, true)
+    let extra = distinct_state_row()
+    extra.cells[3].lo = 1
+    assert !valid_state_row(p, extra, true)
+}
+
+test "state validation checks width, scalar keys and payload without assuming SUM is present" {
+    let p = parse_sql("SELECT SUM(x) FROM observations")?
+    for partial in [true, false] {
+        let row = Row { key: .None, cells: [Cell { valid: false }] }
+        assert valid_state_row(p, row, partial)
+        row.key = .Some(0)
+        assert !valid_state_row(p, row, partial)
+        row.key = .None
+        row.distinct.push(55)
+        assert !valid_state_row(p, row, partial)
+        row.distinct.clear()
+        row.cells.push(Cell.of(0))
+        assert !valid_state_row(p, row, partial)
+        row.cells.clear()
+        assert !valid_state_row(p, row, partial)
+    }
+}
+
+test "serialized reducer rejects a mismatched list even when the overall wire length is valid" {
+    let t = Task { stage: stage_plan(distinct_state_plan(), .FinalPartitioned), rows: [distinct_state_row()] }
+    let bytes = encode_task(t)
+    let copy = decode_task(bytes)?
+    assert copy.rows[0].distinct == t.rows[0].distinct
+    assert copy.stage.expressions.aggregates == t.stage.expressions.aggregates
+    let start = bytes.len() - fixed_row_bytes(4) - 8 * t.rows[0].distinct.len()
+    // The final cell follows the key and three cells. Its low word occupies
+    // the final eight bytes after the validity flag and the signed high word.
+    let count = start + 9 + 3 * 17 + 1 + 8
+    for n in [0u64, 1, 3, std.u64.MAX] {
+        bytes.put_u64_le(count, n)
+        assert (try decode_task(bytes)).is_err()
+    }
+    bytes.put_u64_le(count, 2)
+    bytes.set(count - 9, 0)
+    assert (try decode_task(bytes)).is_err()
+    bytes.set(count - 9, 1)
+    bytes.put_u64_le(count - 8, 1)
+    assert (try decode_task(bytes)).is_err()
+}

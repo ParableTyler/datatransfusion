@@ -1,0 +1,237 @@
+namespace bloodfusion
+
+@derive(Copy)
+priv struct DistinctInput { key: i64, a: Option<i64>, b: Option<i64> }
+
+// Write an OPTIONAL INT64 page with V1 RLE definition levels. Nulls have
+// no physical value, so confusing the levels with the row indexes is visible.
+priv fn nullable_chunk(mut file: std.bytes.Bytes, mut footer: std.bytes.Bytes, name: str, values: Vec<Option<i64>>) {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(0)
+    let i: u64 = 0
+    while i < values.len() {
+        let valid = values[i].is_some()
+        let start = i
+        while i < values.len() && values[i].is_some() == valid { i += 1 }
+        sample_varint(mut body, (i - start) * 2)
+        body.push_byte(if valid { 1 } else { 0 })
+    }
+    body.put_u32_le(0, (body.len() - 4).to_u32())
+    for value in values {
+        if value is .Some(v) { body.push_u64_le(v.to_u64()) }
+    }
+    let offset = file.len()
+    file.push_bytes(b"\x15\x00\x15")
+    sample_integer(mut file, body.len())
+    file.push_byte(0x15)
+    sample_integer(mut file, body.len())
+    file.push_bytes(b"\x2c\x15")
+    sample_integer(mut file, values.len())
+    file.push_bytes(b"\x15\x00\x15\x06\x15\x06\x00\x00")
+    file.push_bytes(body.view_of())
+    // Inline ColumnMetaData with PLAIN and RLE in the encodings list.
+    footer.push_bytes(b"\x26\x00\x1c\x15\x04\x19\x25\x00\x06\x19\x18")
+    sample_varint(mut footer, name.len())
+    footer.push_str(name)
+    footer.push_bytes(b"\x15\x00\x16")
+    sample_integer(mut footer, values.len())
+    for _ in 0..2 {
+        footer.push_byte(0x16)
+        sample_integer(mut footer, file.len() - offset)
+    }
+    footer.push_byte(0x26)
+    sample_integer(mut footer, offset)
+    footer.push_bytes(b"\x00\x00")
+}
+
+priv fn distinct_parquet(names: Vec<str>, rows: [DistinctInput], sizes: Vec<u64>) -> std.bytes.Bytes {
+    let file = std.bytes.Bytes.new()
+    file.push_str("PAR1")
+    let footer = std.bytes.Bytes.new()
+    // Three flat fields, a required group key followed by two optional values.
+    footer.push_bytes(b"\x15\x02\x19\x4c\x48\x04root\x15\x06\x00")
+    for i in 0..names.len() {
+        footer.push_bytes(b"\x15\x04\x25")
+        footer.push_byte(if i == 0 { 0 } else { 2 })
+        footer.push_byte(0x18)
+        sample_varint(mut footer, names[i].len())
+        footer.push_str(names[i])
+        footer.push_byte(0)
+    }
+    footer.push_byte(0x16)
+    sample_integer(mut footer, rows.len())
+    assert sizes.len() < 15
+    footer.push_byte(0x19)
+    footer.push_byte((sizes.len() * 16 + 12).to_u8())
+    let start: u64 = 0
+    for n in sizes {
+        let keys: Vec<i64> = []
+        let first: Vec<Option<i64>> = []
+        let second: Vec<Option<i64>> = []
+        for row in rows[start..start + n] {
+            keys.push(row.key)
+            first.push(row.a)
+            second.push(row.b)
+        }
+        let offset = file.len()
+        footer.push_bytes(b"\x19\x3c")
+        sample_chunk(mut file, mut footer, names[0], keys, false)
+        nullable_chunk(mut file, mut footer, names[1], first)
+        nullable_chunk(mut file, mut footer, names[2], second)
+        footer.push_byte(0x16)
+        sample_integer(mut footer, file.len() - offset)
+        footer.push_byte(0x16)
+        sample_integer(mut footer, n)
+        footer.push_byte(0)
+        start += n
+    }
+    assert start == rows.len()
+    footer.push_byte(0)
+    file.push_bytes(footer.view_of())
+    file.push_u32_le(footer.len().to_u32())
+    file.push_str("PAR1")
+    file
+}
+
+@derive(Copy)
+priv struct DistinctTotals { key: i64, keys: u64, a: u64, b: u64, count_b: u64, count: u64, sum: i64 }
+
+// Independently scan the unsplit input for each key. No hash tables, worker
+// state, parsed expressions or engine formatting participate in the oracle.
+priv fn distinct_totals(rows: Vec<DistinctInput>, key: Option<i64>) -> DistinctTotals {
+    let keys: Vec<i64> = []
+    let first: Vec<i64> = []
+    let second: Vec<i64> = []
+    let count = 0u64
+    let count_b = 0u64
+    let sum = 0i64
+    for row in rows {
+        if key.is_some() && key != .Some(row.key) { continue }
+        count += 1
+        sum += row.key
+        if !keys.contains(row.key) { keys.push(row.key) }
+        if row.a is .Some(x) {
+            if !first.contains(x) { first.push(x) }
+        }
+        if row.b is .Some(y) {
+            count_b += 1
+            if !second.contains(y) { second.push(y) }
+        }
+    }
+    DistinctTotals { key: key ?? 0, keys: keys.len(), a: first.len(), b: second.len(), count_b, count, sum }
+}
+
+priv fn distinct_rank(rows: Vec<DistinctInput>, by_b: bool, limit: u64) -> str {
+    let keys: Vec<i64> = []
+    let groups: Vec<DistinctTotals> = []
+    for row in rows {
+        if keys.contains(row.key) { continue }
+        keys.push(row.key)
+        groups.push(distinct_totals(rows, .Some(row.key)))
+    }
+    groups.sort_by { left, right =>
+        if by_b {
+            if left.b != right.b { return right.b.cmp(left.b) }
+            if left.a != right.a { return left.a.cmp(right.a) }
+        } else {
+            if left.a != right.a { return right.a.cmp(left.a) }
+            if left.b != right.b { return left.b.cmp(right.b) }
+        }
+        left.key.cmp(right.key)
+    }
+    let lines: Vec<str> = []
+    for g in groups {
+        if lines.len() == limit { break }
+        if by_b { lines.push("${g.key}\t${g.b}\t${g.a}\t${g.count}") }
+        else { lines.push("${g.key}\t${g.a}\t${g.a}\t${g.b}\t${g.sum}\t${g.b}") }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn multi_distinct_cases(dir: str, seed: u64, permute: bool) -> Vec<(str, str)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rng = std.rand.seeded(seed)
+    let k = "bucket_${rng.next()}"
+    let a = "code_${rng.next()}"
+    let b = "delta_${rng.next()}"
+    let cutoff = rng.range_i64(-4, 2)
+    let limit = rng.range_u64(2, 7)
+    let wide = 4_294_967_296 + rng.range_i64(1, 999)
+    let layout: Vec<Vec<u64>> = [[17, 6], [33, 21, 11], [5, 41, 9, 27]]
+    let rows: Vec<DistinctInput> = []
+    let selected: Vec<DistinctInput> = []
+    for sizes in layout {
+        for n in sizes {
+            for i in 0..n {
+                // The same wide pair in every group, a hot key, overlapping
+                // domains, and one group key with no values for each input.
+                let key = match i {
+                    0 => -wide, 1 => 7, 2 => -7,
+                    _ => if i % 4 == 0 { 1 } else { rng.range_i64(-7, 8) }
+                }
+                let x: Option<i64> = if i == 0 { .Some(wide) } else if key == 7 || i % 5 == 0 { .None }
+                    else { .Some(rng.range_i64(-5, 6)) }
+                let y: Option<i64> = if i == 0 { .Some(-wide) } else if key == -7 || i % 3 == 0 { .None }
+                    else { .Some(rng.range_i64(-28, 29)) }
+                let row = DistinctInput { key, a: x, b: y }
+                rows.push(row)
+                if x is .Some(v) {
+                    if v >= cutoff && y.is_some() && y != .Some(0) { selected.push(row) }
+                }
+            }
+        }
+    }
+    let all = distinct_totals(rows, .None)
+    let ranked = distinct_rank(rows, false, std.u64.MAX)
+    if permute {
+        rng.shuffle(mut rows)
+        rng.shuffle(mut layout)
+    }
+    let start: u64 = 0
+    for i in 0..layout.len() {
+        let end = start
+        for n in layout[i] { end += n }
+        let file = distinct_parquet([k.clone(), a.clone(), b.clone()], rows[start..end], layout[i])
+        std.sys.Fs.write(std.path.join(dir, "part-$i.parquet"), std.bytes.Bytes.into_vec(move file))?
+        start = end
+    }
+    let cases: Vec<(str, str)> = [
+        ("SELECT COUNT(DISTINCT $a) AS ua, COUNT($b), COUNT(DISTINCT $b) AS ub, COUNT(DISTINCT $a) AS again, SUM($k), COUNT(DISTINCT $k) FROM events",
+         "${all.a}\t${all.count_b}\t${all.b}\t${all.a}\t${all.sum}\t${all.keys}"),
+        ("SELECT $k, COUNT(DISTINCT $a) AS ua, COUNT(DISTINCT $a) AS again, COUNT(DISTINCT $b) AS ub, SUM($k), COUNT(DISTINCT $b) AS later FROM events GROUP BY $k ORDER BY again DESC, later, $k", ranked),
+    ]
+    let empty: Vec<DistinctInput> = []
+    for (predicate, kept) in [("$a >= $cutoff AND $b <> 0", selected), ("$k > $wide", empty)] {
+        let g = distinct_totals(kept, .None)
+        let projection = "COUNT(DISTINCT $b) AS ub, COUNT(DISTINCT $a) AS ua, COUNT(*) AS n"
+        cases.push(("SELECT $projection FROM events WHERE $predicate", "${g.b}\t${g.a}\t${g.count}"))
+        cases.push(("SELECT $k, $projection FROM events WHERE $predicate GROUP BY $k ORDER BY COUNT(DISTINCT $b) DESC, ua, $k LIMIT $limit",
+                    distinct_rank(kept, true, limit)))
+    }
+    cases
+}
+
+test "multiple distinct inputs survive nullable rows, permutations and unequal shuffles" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for permute in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("multi-distinct-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let cases = multi_distinct_cases(tmp.path(), seed, permute)?
+            for (sql, expected) in cases {
+                let plan = parse_sql(sql)?
+                for width in [1u64, 2u64, 4u64] {
+                    let result = query(tmp.path(), [], width, sql, 1)?
+                    assert result.scans == width
+                    std.r#test.assert_eq_str("$width scans $sql", result.tsv, expected)
+                }
+                let physical = prepare(tmp.path(), plan, PlannerConfig {
+                    workers: 4, bytes_per_task: 1, shuffle_partitions: .Some(2)
+                })?
+                let answer = physical.execute([])?
+                assert answer.scans == 4 && answer.reducers == (if plan.group_by.is_empty() { 0 } else { 2 })
+                for row in answer.rows { assert row.distinct.is_empty() }
+                std.r#test.assert_eq_str("prepared $sql", format_rows(answer.rows, plan), expected)
+            }
+        }
+    }
+}

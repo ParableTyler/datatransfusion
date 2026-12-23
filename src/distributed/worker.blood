@@ -48,7 +48,7 @@ priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs } {
             }
         } else {
             for row in task.rows {
-                g.merge(plan, row)
+                merge_validated(mut g, plan, row)
             }
         }
     } else {

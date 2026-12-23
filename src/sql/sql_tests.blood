@@ -69,7 +69,7 @@ priv fn invalid_sql(sql: str) -> bool {
 test "malformed and unsupported queries fail with a diagnostic" {
     for sql in [
         "", "select", "select count(", "select count() from events",
-        "select * from events", "select sum(*) from events", "select count(distinct a), count(distinct b) from events",
+        "select * from events", "select sum(*) from events", "select count(distinct a,b) from events", "select count(distinct *) from events",
         "select min(1) from events", "select avg(x) from events", "select sum(amount) total from events",
         "select count(*) from 123", "select count(*) from a, b", "select count(*) from events join x",
         "select user_id from events group by user_id", "select x, count(*) from events",
@@ -90,4 +90,12 @@ test "malformed and unsupported queries fail with a diagnostic" {
     ] {
         assert invalid_sql(sql)
     }
+}
+
+test "distinct expressions use their own input, output alias and ordering position" {
+    let p = parse_sql("SELECT k, COUNT(DISTINCT a) AS x, MAX(b), COUNT(DISTINCT b) AS y, COUNT(DISTINCT a) AS z FROM t GROUP BY k ORDER BY y DESC, z, COUNT(DISTINCT a)")?
+    assert p.aggregates.len() == 4 && p.aggregates[0] == p.aggregates[3]
+    assert p.aggregates[2].kind == .DistinctCount && p.aggregates[2].column == "b"
+    assert p.order[0].index == 3 && p.order[1].index == 4 && p.order[2].index == 1
+    validate_logical(p)?
 }

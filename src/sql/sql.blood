@@ -121,13 +121,8 @@ pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
         names.insert(plan.group_by.clone(), 0)
         p.expect(",")?
     }
-    let distinct = false
     loop {
         let agg = p.aggregate()?
-        if agg.kind == .DistinctCount {
-            if distinct { fail SqlError { message: "only one COUNT(DISTINCT ...) is supported" } }
-            distinct = true
-        }
         if p.consume("as") {
             let name = p.identifier()?
             if names.contains(name) { fail SqlError { message: "duplicate output name '$name'" } }

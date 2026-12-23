@@ -73,8 +73,9 @@ results before reporting timings and warns when the host is busy.
   occur in at least one file. Missing fields in individual files yield NULL.
 * Select an optional integer grouping key followed by one or more of
   `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `MIN` and `MAX`.
-  Only one distinct aggregate is supported per query. SUM has a signed
-  128-bit accumulator. Aggregate aliases use `AS`.
+  Several distinct counts can use different columns in the same query.
+  Repeating an aggregate under different aliases shares one accumulator.
+  SUM uses a signed 128-bit accumulator. Aggregate aliases use `AS`.
 * Filter with `AND` and comparisons to signed integer literals. Group by the
   selected key. Order by grouped key, aggregate or alias with optional
   `ASC`/`DESC`, then optionally `LIMIT`. Include a unique tie breaker for

@@ -22,7 +22,8 @@ priv fn take_text(mut r: std.bytes.Reader) -> str fails { RpcError } {
 
 // Every key has a validity byte and signed i64. Every cell has a validity
 // byte plus the signed high and unsigned low words of its 128-bit accumulator.
-// Each row ends with a u32 count followed by that many signed distinct IDs.
+// Each row ends with the combined u32 ID count and the signed IDs for each
+// DISTINCT expression, concatenated in order. Cell.lo delimits each list.
 priv fn fixed_row_bytes(width: u64) -> u64 { 9 + 17 * width + 4 }
 
 // Size the whole buffer once, particularly for high-cardinality DISTINCT.
@@ -129,8 +130,15 @@ priv fn task_bytes(t: Task) -> u64 {
     size
 }
 
-priv fn encode_task(t: Task) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(task_bytes(t))
+// Check the exact payload size before allocating a second copy of the state.
+// A frame that fits also fits every u32 length field in this format.
+priv fn frame_buffer(size: u64) -> std.bytes.Bytes fails { RpcError } {
+    check_frame_size(size)?
+    std.bytes.Bytes.with_capacity(size)
+}
+
+priv fn encode_task_checked(t: Task) -> std.bytes.Bytes fails { RpcError } {
+    let out = frame_buffer(task_bytes(t))?
     out.push_str(TASK_HEADER)
     put_plan(mut out, t.stage)
     out.push_u32_le(t.files.len().to_u32())
@@ -171,13 +179,24 @@ priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     task
 }
 
-priv fn encode_reply(reply: Reply) -> std.bytes.Bytes {
-    let size = REPLY_HEADER.len() + 4 + reply.error.len() + 4 + 17 * reply.counts.len() + row_block_bytes(reply.rows)
-    let out = std.bytes.Bytes.with_capacity(size)
+priv fn put_reply(mut out: std.bytes.Bytes, reply: Reply) {
     out.push_str(REPLY_HEADER)
     put_text(mut out, reply.error)
     put_counts(mut out, reply.counts)
     put_rows(mut out, reply.rows)
+}
+
+priv fn encode_reply(reply: Reply) -> std.bytes.Bytes {
+    let size = REPLY_HEADER.len() + 4 + reply.error.len() + 4 + 17 * reply.counts.len() + row_block_bytes(reply.rows)
+    let out = frame_buffer(size) catch {
+        RpcError { message } => {
+            // Preserve the RPC error even when the result cannot fit.
+            let error = std.bytes.Bytes.new()
+            put_reply(mut error, Reply { error: message })
+            return error
+        }
+    }
+    put_reply(mut out, reply)
     out
 }
 

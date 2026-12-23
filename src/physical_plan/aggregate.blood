@@ -12,6 +12,8 @@ pub struct Cell {
 pub struct Row {
     pub key: Option<i64>
     pub cells: Vec<Cell>
+    // Partial rows concatenate the lists of distinct non-null values in
+    // aggregate order. The corresponding count cells delimit each slice.
     pub distinct: Vec<i64> = []
 }
 
@@ -43,16 +45,21 @@ priv fn combine(mut a: Cell, b: Cell, kind: AggKind) {
     }
 }
 
-// Port of datafusion-functions-aggregate-common 55.3.0,
-// aggregate/count_distinct/groups.rs. A single hash set indexes (group,
-// value) pairs. A partial result must ship its values, not just the count.
+// DataFusion 56.0.0, physical-plan/src/aggregates/mod.rs
+// (create_accumulators, finalize_aggregation) and functions-aggregate-common/
+// src/aggregate/count_distinct/{groups,native}.rs. Each distinct expression
+// gets an independent set. Within a grouped expression the set indexes
+// (group, value) pairs, so the key stays two words even with many columns.
 @derive(Copy, Eq, Hash)
 priv struct Seen { slot: u64, value: i64 }
 
 pub struct Groups {
     priv operator: AggregateExec
-    priv seen: Set<Seen>
-    priv primitive: PrimitiveDistinct
+    priv inputs: Vec<Aggregate>
+    priv grouped: bool
+    priv distinct_slot: Vec<u64> = []
+    priv seen: Vec<Set<Seen>> = []
+    priv primitive: Vec<PrimitiveDistinct> = []
     priv freq: Frequencies
     slots: Map<Option<i64>, u64>
     rows: Vec<Row>
@@ -74,15 +81,27 @@ pub fn Groups.new(plan: Plan) -> Groups {
 
 priv fn groups_for_operator(plan: Plan, operator: AggregateExec) -> Groups {
     let g = Groups {
-        operator, slots: Map.new(), rows: [], seen: Set.new(),
-        primitive: PrimitiveDistinct { values: Set.new() }, freq: Frequencies { counts: Map.new() },
+        operator, inputs: plan.aggregates.clone(), grouped: !plan.group_by.is_empty(),
+        slots: Map.new(), rows: [], freq: Frequencies { counts: Map.new() },
+    }
+    for j in 0..plan.aggregates.len() {
+        if plan.aggregates[j].kind != .DistinctCount { continue }
+        if g.distinct_slot.is_empty() { g.distinct_slot = Vec.filled(plan.aggregates.len(), std.u64.MAX) }
+        if plan.group_by.is_empty() {
+            g.distinct_slot[j] = g.primitive.len()
+            g.primitive.push(PrimitiveDistinct { values: Set.new() })
+        } else {
+            g.distinct_slot[j] = g.seen.len()
+            g.seen.push(Set.new())
+        }
     }
     if plan.group_by.is_empty() { let _ = g.slot(plan, .None) }
     g
 }
 
 priv fn add_distinct(mut g: Groups, slot: u64, j: u64, value: i64) {
-    if g.seen.insert(Seen { slot, value }) { g.rows[slot].cells[j].lo += 1 }
+    let index = g.distinct_slot[j]
+    if g.seen[index].insert(Seen { slot, value }) { g.rows[slot].cells[j].lo += 1 }
 }
 
 priv fn aggregate_batch(columns: Vec<bloodarrow.Column>, n: u64, selected: [u64], plan: Plan, scan: Scan, mut g: Groups) {
@@ -92,8 +111,9 @@ priv fn aggregate_batch(columns: Vec<bloodarrow.Column>, n: u64, selected: [u64]
             let col = scan.aggregates[j]
             let kind = plan.aggregates[j].kind
             if kind == .DistinctCount {
-                update_distinct_batch(mut g.primitive, columns[col], selected)
-                g.rows[0].cells[j].lo = g.primitive.values.len()
+                let index = g.distinct_slot[j]
+                update_distinct_batch(mut g.primitive[index], columns[col], selected)
+                g.rows[0].cells[j].lo = g.primitive[index].values.len()
             } else if col == std.u64.MAX {
                 combine(mut g.rows[0].cells[j], Cell { valid: true, lo: n }, .Count)
             } else {
@@ -127,21 +147,54 @@ priv fn aggregate_batch(columns: Vec<bloodarrow.Column>, n: u64, selected: [u64]
     }
 }
 
+// Reserve the exact value count per row once. Concatenating in expression
+// order permits an empty list anywhere, including between nonempty lists.
+// Consuming the sets here releases each hash table as its payload is emitted.
 priv fn emit_distinct(mut g: Groups) {
-    if !g.primitive.values.is_empty() { g.rows[0].distinct = g.primitive.values.items() }
-    for item in g.seen.items_view() { g.rows[item.slot].distinct.push(item.value) }
+    if g.distinct_slot.is_empty() { return }
+    for row in mut g.rows {
+        let total: u64 = 0
+        for j in 0..g.distinct_slot.len() {
+            if g.distinct_slot[j] != std.u64.MAX { total += row.cells[j].lo }
+        }
+        row.distinct = Vec.with_capacity(total)
+    }
+    let primitive = std.mem.replace(mut g.primitive, [])
+    for acc in move primitive {
+        for value in acc.values.items_view() { g.rows[0].distinct.push(value) }
+    }
+    let grouped = std.mem.replace(mut g.seen, [])
+    for seen in move grouped {
+        for item in seen.items_view() { g.rows[item.slot].distinct.push(item.value) }
+    }
 }
 
-pub fn Groups.merge(mut g: Groups, plan: Plan, row: Row) {
+/// Merge one partial row. Reject mismatched expressions and list lengths
+/// before creating a group or applying any contribution.
+pub fn Groups.merge(mut g: Groups, plan: Plan, row: Row) fails { QueryError } {
+    if g.inputs != plan.aggregates || g.grouped == plan.group_by.is_empty() || !valid_state_row(plan, row, true) {
+        fail QueryError { message: "invalid partial aggregate state" }
+    }
+    merge_validated(mut g, plan, row)
+}
+
+// Dispatch and task decoding validate a whole block before consuming it.
+// An offset advances only at distinct aggregates, including zero-length ones.
+priv fn merge_validated(mut g: Groups, plan: Plan, row: Row) {
     let idx = g.slot(plan, row.key)
+    let offset: u64 = 0
     for j in 0..plan.aggregates.len() {
         if plan.aggregates[j].kind == .DistinctCount {
+            let end = offset + row.cells[j].lo
+            let values = row.distinct[offset..end]
             if plan.group_by.is_empty() {
-                merge_distinct_batch(mut g.primitive, row.distinct)
-                g.rows[idx].cells[j].lo = g.primitive.values.len()
+                let index = g.distinct_slot[j]
+                merge_distinct_batch(mut g.primitive[index], values)
+                g.rows[idx].cells[j].lo = g.primitive[index].values.len()
             } else {
-                for value in row.distinct { add_distinct(mut g, idx, j, value) }
+                for value in values { add_distinct(mut g, idx, j, value) }
             }
+            offset = end
         } else {
             combine(mut g.rows[idx].cells[j], row.cells[j], plan.aggregates[j].kind)
         }
@@ -187,8 +240,8 @@ priv fn order_and_limit(mut rows: Vec<Row>, plan: Plan) {
 priv fn format_rows(rows: Vec<Row>, plan: Plan) -> str {
     let out = std.bytes.Bytes.new()
     let grouped = !plan.group_by.is_empty()
-    let width = plan.aggregates.len() + (if grouped { 1 } else { 0 })
     for i in 0..rows.len() {
+        let width = rows[i].cells.len() + (if grouped { 1 } else { 0 })
         if i > 0 { out.push_byte('\n') }
         for j in 0..width {
             if j > 0 { out.push_byte('\t') }
