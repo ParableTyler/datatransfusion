@@ -116,19 +116,20 @@ priv fn arrow_batch(batch: ProjectedBatch, scan: Scan, output: Vec<u64>, schema:
         }
     }
     if count == 0 { return .None }
+    // Count-only projections never allocate a position vector.
+    let predicate = if batch.fully_matched || output.is_empty() {
+        bloodyarrow.FilterPredicate.all(count)
+    } else {
+        bloodyarrow.FilterPredicate.from_indices(batch.num_rows, move selected) catch {
+            e => fail parquet.Error.InvalidQuery { msg: "invalid filter positions: $e" }
+        }
+    }
     let arrays = Vec.with_capacity<arrow.Array>(output.len())
     for slot in output {
-        let col = batch.columns[slot]
-        if batch.fully_matched && col.valid.is_empty() {
-            arrays.push(arrow.Array.from_i64s(col.values))
-            continue
+        let array = predicate.filter_column(batch.columns[slot]) catch {
+            e => fail parquet.Error.InvalidQuery { msg: "cannot filter column: $e" }
         }
-        let builder = arrow.Int64Builder.with_capacity(count)
-        for i in 0..count {
-            let row = if batch.fully_matched { i } else { selected[i] }
-            if present(col, row) { builder.append(col.values[row]) } else { builder.append_null() }
-        }
-        arrays.push(arrow.Int64Builder.finish(move builder))
+        arrays.push(move array)
     }
     let result = try arrow.RecordBatch.with_row_count(schema.clone(), move arrays, count)
     match result {

@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted for Blood from Apache DataFusion 55.3.0, datafusion/datasource-parquet/
-// src/{access_plan,row_group_filter}.rs, and Apache Arrow Rust 59.3.2,
-// parquet/src/arrow/arrow_reader/selection/algebra.rs.
+// src/{access_plan,row_group_filter}.rs. BloodyArrow owns row selection algebra.
 namespace datatransfusion
-
-// RowSelector runs cover the original row group, including skipped rows.
-// Adjacent runs of the same kind are coalesced.
-@derive(Copy)
-priv struct RowSelector { skip: bool, row_count: u64 }
 
 priv enum RowGroupAccess {
     Skip
     Scan
-    Selection { runs: Vec<RowSelector> }
+    Selection { rows: bloodyarrow.RowSelection }
 }
 
 priv struct AccessGroup {
@@ -40,34 +34,6 @@ pub fn ParquetAccessPlan.skip(mut plan: ParquetAccessPlan, index: u64) fails { p
     plan.groups[index].fully_matched = false
 }
 
-priv fn append_selector(mut runs: Vec<RowSelector>, skip: bool, count: u64) {
-    let n = runs.len()
-    if n > 0 && runs[n - 1].skip == skip {
-        runs[n - 1].row_count += count
-    } else {
-        runs.push(RowSelector { skip, row_count: count })
-    }
-}
-
-// Arrow RowSelection::intersection. Consume the shorter remaining run and
-// retain its rows only when both inputs select them. Both cover the same group.
-priv fn intersect_runs(left: Vec<RowSelector>, right: Vec<RowSelector>) -> Vec<RowSelector> {
-    let result: Vec<RowSelector> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    let used_left: u64 = 0
-    let used_right: u64 = 0
-    while i < left.len() && j < right.len() {
-        let count = std.num.min(left[i].row_count - used_left, right[j].row_count - used_right)
-        append_selector(mut result, left[i].skip || right[j].skip, count)
-        used_left += count
-        used_right += count
-        if used_left == left[i].row_count { i += 1; used_left = 0 }
-        if used_right == right[j].row_count { j += 1; used_right = 0 }
-    }
-    result
-}
-
 /// Refine an existing row selection. A mask always addresses the original rows,
 /// even after an earlier selection. An excluded group cannot be re-enabled.
 pub fn ParquetAccessPlan.select(mut plan: ParquetAccessPlan, index: u64, mask: [bool]) fails { parquet.Error } {
@@ -76,41 +42,21 @@ pub fn ParquetAccessPlan.select(mut plan: ParquetAccessPlan, index: u64, mask: [
         fail .InvalidQuery { msg: "selection length differs from row group $index" }
     }
     if !plan.should_scan(index) { return }
-    let runs: Vec<RowSelector> = []
-    let start: u64 = 0
-    while start < mask.len() {
-        let end = start + 1
-        while end < mask.len() && mask[end] == mask[start] { end += 1 }
-        runs.push(RowSelector { skip: !mask[start], row_count: end - start })
-        start = end
-    }
+    let rows = bloodyarrow.RowSelection.from_mask(mask)
     if plan.groups[index].access is .Selection(existing) {
-        runs = intersect_runs(existing, runs)
+        rows = existing.intersection(rows)
     }
     // Canonicalize uniform masks as in DataFusion's RowGroupAccessBuilder.
-    if runs.len() == 1 {
-        if runs[0].skip { plan.skip(index)? }
-        else { plan.groups[index].access = .Scan }
-    } else {
-        plan.groups[index].access = .Selection { runs }
-    }
+    if !rows.selects_any() { plan.skip(index)? }
+    else if rows.skipped_row_count() == 0 { plan.groups[index].access = .Scan }
+    else { plan.groups[index].access = .Selection { rows } }
 }
 
 pub fn ParquetAccessPlan.selected_rows(plan: ParquetAccessPlan, index: u64) -> Vec<u64> {
-    let result: Vec<u64> = []
-    if !plan.should_scan(index) { return result }
-    if plan.groups[index].access is .Selection(runs) {
-        let offset: u64 = 0
-        for run in runs {
-            let end = offset + run.row_count
-            if !run.skip {
-                for row in offset..end { result.push(row) }
-            }
-            offset = end
-        }
-    } else {
-        for row in 0..plan.groups[index].rows { result.push(row) }
-    }
+    if !plan.should_scan(index) { return [] }
+    if plan.groups[index].access is .Selection(rows) { return rows.selected_indices() }
+    let result: Vec<u64> = Vec.with_capacity(plan.groups[index].rows)
+    for row in 0..plan.groups[index].rows { result.push(row) }
     result
 }
 

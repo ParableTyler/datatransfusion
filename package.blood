@@ -9,7 +9,7 @@ Package {
             name: "bloodyarrow"
             source: .Git {
                 url: "https://github.com/ParableTyler/bloodyarrow.git"
-                rev: "7e8bbdfcdfc50e9f43e28919d29613f9e9069947"
+                rev: "47b599b15de47552f24bba354f56c111124f28ea"
             }
         }
     ]

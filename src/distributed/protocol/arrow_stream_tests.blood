@@ -124,17 +124,14 @@ test "IPC splits nullable slices by Arrow buffer size without losing rows or val
     let batch = arrow.RecordBatch.into_slice(move full, 1, 37)?
     // 296 bytes of values and five bytes of validity. The last fragment
     // may be shorter than the preceding fragments.
-    assert ipc_rows_per_frame(batch, 301)? == 37
-    assert ipc_rows_per_frame(batch, 300)? == 18
-    assert ipc_rows_per_frame(batch, 100)? == 9
-    assert ipc_rows_per_frame(batch, 1)? == 1
-    assert (try ipc_rows_per_frame(batch, 0)).is_err()
-    for target in [1u64, 57, 100, 300, 301, IPC_TARGET_BYTES] {
-        let step = ipc_rows_per_frame(batch, target)?
+    assert (try ipc_frame_ranges(batch, 0)).is_err()
+    for (target, step) in [(1u64, 1u64), (57, 6), (100, 9), (300, 18), (301, 37), (IPC_TARGET_BYTES, 37)] {
+        let ranges = ipc_frame_ranges(batch, target)?
         let cursor = 0u64
-        while cursor < batch.num_rows() {
-            let count = std.num.min(step, batch.num_rows() - cursor)
-            let bytes = encode_ipc_slice(batch, cursor, count)?
+        while ranges.next() is .Some(fragment) {
+            let count = fragment.length
+            assert fragment.offset == cursor && count == std.num.min(step, batch.num_rows() - cursor)
+            let bytes = encode_ipc_slice(batch, fragment.offset, count)?
             let part = decode_ipc_batch(bytes, schema)?
             assert part.num_rows() == count
             let .Primitive(values) = part.column(0) else { assert false; return }
@@ -148,5 +145,16 @@ test "IPC splits nullable slices by Arrow buffer size without losing rows or val
         assert cursor == 37
     }
     let tuples = arrow.RecordBatch.with_row_count(arrow.Schema.new([]), [], 9999999)?
-    assert ipc_rows_per_frame(tuples, 1)? == tuples.num_rows()
+    let tuple_ranges = ipc_frame_ranges(tuples, 1)?
+    assert tuple_ranges.next() == .Some(bloodyarrow.FlightBatchRange { offset: 0, length: tuples.num_rows() })
+    assert tuple_ranges.next().is_none()
+}
+
+test "scan framing keeps the primitive-column contract even when Flight can split other layouts" {
+    let schema = arrow.Schema.new([arrow.Field.new("s", .Utf8, false)])
+    let labels = arrow.RecordBatch.new(move schema, [arrow.Array.from_strs(["foo", "bar"])?])?
+    assert (try ipc_frame_ranges(labels, IPC_TARGET_BYTES)).is_err()
+    let empty = arrow.RecordBatch.with_row_count(arrow.Schema.new([]), [], 0)?
+    let empty_ranges = ipc_frame_ranges(empty, IPC_TARGET_BYTES)?
+    assert empty_ranges.next().is_none()
 }

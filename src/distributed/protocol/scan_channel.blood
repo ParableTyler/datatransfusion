@@ -49,14 +49,11 @@ priv fn send_scan(fd: std.os.Fd, dir: str, request: [u8])
     let frames = 0u64
     while stream.next()? is .Some(batch) {
         if batch.schema() != stream.schema() { fail QueryError { message: "scan output schema changed" } }
-        let step = ipc_rows_per_frame(batch, IPC_TARGET_BYTES)?
-        let offset = 0u64
-        while offset < batch.num_rows() {
-            let length = std.num.min(step, batch.num_rows() - offset)
-            let payload = encode_ipc_slice(batch, offset, length)?
+        let ranges = ipc_frame_ranges(batch, IPC_TARGET_BYTES)?
+        while ranges.next() is .Some(fragment) {
+            let payload = encode_ipc_slice(batch, fragment.offset, fragment.length)?
             send_frame(fd, payload)?
             frames += 1
-            offset += length
         }
     }
     send_frame(fd, scan_end(stream_counts(stream), frames))?

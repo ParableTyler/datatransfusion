@@ -1,0 +1,45 @@
+run	key	value
+arrow47b599b	command	compare arrow47b599b 649ea17 arrow47b599b local:4 4 project
+arrow47b599b	sha256/649ea17	71ffb5ae15cc6676f71b0ef56cccc202e9edb5f2a73a369dc239f74fcdea88df
+arrow47b599b	sha256/arrow47b599b	078291cb851df69e92bcb9b748aa512cd2405727fb078cb7eac1b1847cff6a9a
+arrow47b599b	start	2026-12-23T14:13:43.382907Z
+arrow47b599b	start_cpus	12
+arrow47b599b	start_load_1m	103.69921875
+arrow47b599b	start_warning	high load, repeat on a quiet host before inferring a performance change
+arrow47b599b	end	2026-12-23T14:13:44.785361Z
+arrow47b599b	end_cpus	12
+arrow47b599b	end_load_1m	103.69921875
+arrow47b599b	end_warning	high load, repeat on a quiet host before inferring a performance change
+arrow47b599b-local-repeat	command	compare arrow47b599b-local-repeat 649ea17 arrow47b599b local:4 12 project
+arrow47b599b-local-repeat	sha256/649ea17	71ffb5ae15cc6676f71b0ef56cccc202e9edb5f2a73a369dc239f74fcdea88df
+arrow47b599b-local-repeat	sha256/arrow47b599b	078291cb851df69e92bcb9b748aa512cd2405727fb078cb7eac1b1847cff6a9a
+arrow47b599b-local-repeat	start	2026-12-23T14:14:23.57427Z
+arrow47b599b-local-repeat	start_cpus	12
+arrow47b599b-local-repeat	start_load_1m	102.91552734375
+arrow47b599b-local-repeat	start_warning	high load, repeat on a quiet host before inferring a performance change
+arrow47b599b-local-repeat	end	2026-12-23T14:14:24.794017Z
+arrow47b599b-local-repeat	end_cpus	12
+arrow47b599b-local-repeat	end_load_1m	102.91552734375
+arrow47b599b-local-repeat	end_warning	high load, repeat on a quiet host before inferring a performance change
+arrow47b599b-tcp	command	compare arrow47b599b-tcp 649ea17 arrow47b599b 4 4 project
+arrow47b599b-tcp	sha256/649ea17	71ffb5ae15cc6676f71b0ef56cccc202e9edb5f2a73a369dc239f74fcdea88df
+arrow47b599b-tcp	sha256/arrow47b599b	078291cb851df69e92bcb9b748aa512cd2405727fb078cb7eac1b1847cff6a9a
+arrow47b599b-tcp	start	2026-12-23T14:13:44.85159Z
+arrow47b599b-tcp	start_cpus	12
+arrow47b599b-tcp	start_load_1m	103.69921875
+arrow47b599b-tcp	start_warning	high load, repeat on a quiet host before inferring a performance change
+arrow47b599b-tcp	end	2026-12-23T14:13:45.630219Z
+arrow47b599b-tcp	end_cpus	12
+arrow47b599b-tcp	end_load_1m	103.69921875
+arrow47b599b-tcp	end_warning	high load, repeat on a quiet host before inferring a performance change
+arrow47b599b-tcp-repeat	command	compare arrow47b599b-tcp-repeat 649ea17 arrow47b599b 4 12 project
+arrow47b599b-tcp-repeat	sha256/649ea17	71ffb5ae15cc6676f71b0ef56cccc202e9edb5f2a73a369dc239f74fcdea88df
+arrow47b599b-tcp-repeat	sha256/arrow47b599b	078291cb851df69e92bcb9b748aa512cd2405727fb078cb7eac1b1847cff6a9a
+arrow47b599b-tcp-repeat	start	2026-12-23T14:14:24.891467Z
+arrow47b599b-tcp-repeat	start_cpus	12
+arrow47b599b-tcp-repeat	start_load_1m	102.91552734375
+arrow47b599b-tcp-repeat	start_warning	high load, repeat on a quiet host before inferring a performance change
+arrow47b599b-tcp-repeat	end	2026-12-23T14:14:27.336897Z
+arrow47b599b-tcp-repeat	end_cpus	12
+arrow47b599b-tcp-repeat	end_load_1m	102.91552734375
+arrow47b599b-tcp-repeat	end_warning	high load, repeat on a quiet host before inferring a performance change

@@ -1,0 +1,5 @@
+run	query	mode	pairs	baseline_median_ns	candidate_median_ns	baseline_wins	candidate_wins	ties
+arrow47b599b	project	local:4	4	51525333	55409479	3	1	0
+arrow47b599b-local-repeat	project	local:4	12	33793229	31743833	5	7	0
+arrow47b599b-tcp	project	4	4	37832375	37389125	3	1	0
+arrow47b599b-tcp-repeat	project	4	12	51701854	42916771	5	7	0

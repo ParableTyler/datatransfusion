@@ -1,5 +1,7 @@
 # Benchmark report
 
+**BloodyArrow integration** · [Projection before and after the Arrow port](results/arrow-47b599b/README.md) matched every result. Each build won half the timed pairs in both modes.
+
 **Distributed leaf and projection** · [Blood build 6556263](results/6556263/README.md) sped up projection against an early development build. Aggregate timings were mixed under high load.
 
 **Aggregate correctness run** · [Native Blood build 1c2bea0](results/1c2bea0/README.md)

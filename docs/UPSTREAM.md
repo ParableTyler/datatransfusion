@@ -17,7 +17,8 @@ sources for individual algorithms. For interoperability, compare against the
 
 | Upstream source | Blood implementation | Work needed by the distributed library |
 | --- | --- | --- |
-| Arrow Rust `arrow-array/src/record_batch.rs`, `arrow-ipc/src/`, `parquet/src/column/reader.rs` | Blood's `arrow` and `parquet` packages plus [BloodyArrow][bloodyarrow] `src/column.blood` and `src/batch.blood` | Keep decoding, arrays and IPC in these packages. Extend array coverage and exercise dictionary IPC streams between workers. The source stream now tests zero-column batches and explicit row counts. |
+| Arrow Rust `arrow-select/src/{filter,take}.rs`, `parquet/src/arrow/arrow_reader/selection/`, `parquet/src/column/reader.rs` | [BloodyArrow][bloodyarrow] supplies the column decoder, row selection and filtering of decoded columns. The package also implements indexed gathering for primitive and Null arrays. | Extend selection to variable-width and nested data. The projected scan passes ordered positions directly and avoids materializing unfiltered arrays. |
+| Arrow Rust `arrow-array/src/record_batch.rs`, `arrow-ipc/src/`, `arrow-flight/src/encode.rs` | Blood's `arrow` package supplies array and IPC types. [BloodyArrow][bloodyarrow] calculates response ranges. Workers encode those ranges as IPC frames. | Exercise dictionary IPC between workers and implement Flight RPCs. The current size estimator uses visible buffer bytes in place of allocator capacities. |
 | DataFusion `datasource-parquet/src/{access_plan,row_group_filter,page_filter}.rs`, `physical-expr-adapter/src/schema_rewriter.rs` | [Scan and pruning](../src/datasource_parquet/) bind signed integer columns per file. | Keep scan policy here. Add schema coercion, page pruning and object-store reads. |
 | DataFusion `sql/src/planner.rs`, `expr/src/logical_plan/plan.rs` | [Parser](../src/sql/sql.blood) builds [projection, aggregate and UNION ALL plans](../src/logical_expr/plan.blood) over one directory. | Extend expressions, optimizer rules, joins, nested unions and windows independently of the network layer. |
 | DataFusion `physical-plan/src/execution_plan.rs`, `execution/src/memory_pool/` | [Operators](../src/physical_plan/) consume cancellable [Arrow batches](../src/datasource_parquet/file_stream.blood) or [projected row groups](../src/datasource_parquet/stream.blood). Typed leaves expose schemas, ordering and partition counts. | Give operators a common interface for schema, children, ordering, partitioning, statistics and cancellable batch streams. Add memory reservations and spill. |
@@ -72,4 +73,4 @@ step, compare local and remote results, ordering guarantees and failure paths.
 [tests]: https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/tests
 [df]: https://github.com/apache/datafusion/tree/55.3.0/datafusion
 [arrow]: https://github.com/apache/arrow-rs/tree/59.3.2
-[bloodyarrow]: https://github.com/ParableTyler/bloodyarrow/tree/7e8bbdfcdfc50e9f43e28919d29613f9e9069947/src
+[bloodyarrow]: https://github.com/ParableTyler/bloodyarrow/tree/47b599b15de47552f24bba354f56c111124f28ea/src

@@ -14,7 +14,7 @@ That's the goal of DataTransfusion. Deploy one logical database over the systems
 
 DataTransfusion is an experimental Rust-to-[Blood](https://blood-lang.org/) port of [DataFusion Distributed](https://github.com/datafusion-contrib/datafusion-distributed) and the parts of [Apache DataFusion](https://github.com/apache/datafusion) it needs. The engine, tests and benchmark runner are written in Blood. Queries run without a Rust engine or external database.
 
-- **Read** nullable signed integer columns from a directory of Parquet files using [BloodyArrow](https://github.com/ParableTyler/bloodyarrow).
+- **Read** nullable signed integer columns from a directory of Parquet files. [BloodyArrow](https://github.com/ParableTyler/bloodyarrow), our standalone port of Arrow Rust components to Blood, handles decoding, row selection, projection filtering and batch splitting.
 - **Query** with projections, filters, grouped aggregates, distinct counts, flat `UNION ALL`, limits and offsets. See the [SQL subset](docs/USAGE.md#sql-surface).
 - **Distribute** scans and reductions across local threads or TCP workers. Inspect per-task rows, bytes and elapsed time with `analyze`.
 
