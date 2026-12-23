@@ -30,13 +30,14 @@ pub struct Plan {
     pub filters: Vec<Filter>
     pub order: Vec<SortKey>
     pub limit: u64
+    pub offset: u64 = 0
 }
 
 // The parser and the wire decoder accept the same canonical identifiers.
 priv fn valid_identifier(name: str) -> bool {
     match name {
         "" | "select" | "from" | "as" | "where" | "and" | "or" | "group" | "by" |
-        "order" | "asc" | "desc" | "limit" | "distinct" | "null" => return false
+        "order" | "asc" | "desc" | "limit" | "distinct" | "null" | "union" | "all" | "offset" => return false
         _ => ()
     }
     for i in 0..name.len() {
@@ -65,4 +66,21 @@ priv fn validate_logical(plan: Plan) fails { QueryError } {
     for key in plan.order {
         if key.index >= columns { fail QueryError { message: "invalid logical plan: sort index outside projection" } }
     }
+}
+
+/// An ordered sequence of inputs with bag semantics. Branches share the
+/// directory and the representation of their output rows, including key
+/// presence. The enclosing expression owns the final ORDER BY and LIMIT.
+pub struct UnionPlan {
+    pub inputs: Vec<Plan>
+    pub order: Vec<SortKey> = []
+    pub limit: u64 = std.u64.MAX
+    pub offset: u64 = 0
+    pub task_counts: Vec<TaskCountHint> = []
+}
+
+pub enum LogicalPlan { Aggregate(Plan), Union(UnionPlan) }
+
+priv fn same_output_shape(a: Plan, b: Plan) -> bool {
+    a.group_by.is_empty() == b.group_by.is_empty() && a.aggregates.len() == b.aggregates.len()
 }

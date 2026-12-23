@@ -10,10 +10,12 @@ The query path, tests and benchmark harness are written in Blood. No Rust
 engine, FFI wrapper or external database is involved in executing a BloodFusion
 query.
 
-**Status** · Experimental. The planner handles a single aggregate query over
-one directory. Joins, arbitrary expressions, spill, recovery after task
+**Status** · Experimental partial rewrite. Some algorithms are direct Rust
+ports. The SQL parser, restricted plan representation and TCP wire protocol
+are specific to BloodFusion. It supports aggregate SELECTs and flat
+`UNION ALL` over one directory. Joins, arbitrary expressions, spill, recovery after task
 delivery, object stores and Arrow Flight compatibility remain open. [Port map](PORT.md) ·
-[Upstream inventory](docs/UPSTREAM.md) · [Verification](docs/VERIFICATION.md) ·
+[Distributed function index](docs/DISTRIBUTED.md) · [Dependencies](docs/UPSTREAM.md) · [Verification](docs/VERIFICATION.md) ·
 [Benchmarks and raw results](bench/README.md) ·
 [BloodArrow](https://github.com/ParableTyler/bloodarrow)
 
@@ -78,13 +80,29 @@ results before reporting timings and warns when the host is busy.
   SUM uses a signed 128-bit accumulator. Aggregate aliases use `AS`.
 * Filter with `AND` and comparisons to signed integer literals. Group by the
   selected key. Order by grouped key, aggregate or alias with optional
-  `ASC`/`DESC`, then optionally `LIMIT`. Include a unique tie breaker for
-  deterministic output. NULL sorts last ascending and first descending.
+  `ASC`/`DESC`, then optionally `LIMIT` and `OFFSET`. Include a unique tie
+  breaker for deterministic output. NULL sorts last ascending and first
+  descending.
+* Combine aggregate SELECTs with `UNION ALL`. Every input reads the same
+  directory, has the same number of aggregates, and either all inputs have
+  a grouping key or none do. Give the final `ORDER BY` names from the first
+  SELECT. Sorting, LIMIT and OFFSET apply to the whole result. Repeated
+  rows are retained. Nested unions and `UNION DISTINCT` remain unsupported.
 * Supply flat signed INT32 or INT64 columns. The vector path supports
   uncompressed and Snappy Parquet V1/V2 with PLAIN or dictionary encoding.
   Unfiltered COUNT, MIN and MAX can use exact footer statistics. Simple SUM
   and COUNT(*) queries use Blood's native Parquet filter and sum kernels.
   Those also support additional encodings and codecs.
+
+For example, this query combines two sets of group counts and returns the
+second page. The first SELECT supplies the output names for both inputs.
+
+```sql
+SELECT category, COUNT(*) AS n FROM events WHERE amount > 0 GROUP BY category
+UNION ALL
+SELECT category, COUNT(*) FROM events WHERE amount <= 0 GROUP BY category
+ORDER BY n DESC, category LIMIT 10 OFFSET 10
+```
 
 ### Prepare a plan from Blood
 
@@ -116,6 +134,17 @@ immutable. Prepare a new plan after a data change. By default a grouped
 shuffle has as many reducers as scans. An explicit width can range from
 one through `workers`. A single scan needs no reducer.
 
+Use `parse_query` for SQL that can contain a union. It returns
+`LogicalPlan.Aggregate(Plan)` or `LogicalPlan.Union(UnionPlan)`. Use
+`prepare_union(dir, union, config)` for the second case. Supply an optional
+`task_counts` vector of one `TaskCountHint` per input to override sizing.
+A hint has an optional fractional `soft` estimate, lower and upper bounds
+`min` and `max`, and an optional exact count `hard`. Omitting the vector
+uses file sizes. Omitting `soft` in an explicit hint requests all available
+capacity. Bounds have to fit the worker budget and available scan ranges.
+A task can host multiple inputs. The reported scan count includes every
+input's scans and can exceed the worker count.
+
 ### Persistent workers
 
 Automatic local workers listen on ephemeral loopback ports and exit with
@@ -137,7 +166,9 @@ Use the same binary everywhere. The coordinator sends typed aggregate stages
 using protocol version 4. Older workers cannot decode these plans.
 Use only trusted files and a trusted network. The binary TCP protocol is
 unauthenticated and unencrypted. Workers handle one request at a time.
-Intermediate results are in memory with a 128 MiB limit per message. If a connection
-fails, the coordinator tries distinct addresses in rotation within one
-five-second budget. After connection, an error fails the query. A lost
+Intermediate results are in memory with a 128 MiB limit per message. During connection setup
+the coordinator allows three retries within five seconds. Transient
+handshake failures use exponential backoff starting at 100 ms and capped
+at one second. Unavailable workers trigger a different address when one
+is available. After connection, an error fails the query. A lost
 reply can mean the task has already executed, so it is never replayed.

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from datafusion-distributed 6.0.0,
+// src/execution_plans/children_isolator_union.rs.
+namespace bloodfusion
+
+priv struct ChildrenIsolatorUnionExec {
+    children: Vec<PhysicalPlan>
+    task_idx_map: Vec<Vec<ChildTask>>
+}
+
+// DisplayAs::fmt_as (default) uses per-child task numbers, which can
+// differ from the outer worker slots. A slot can host multiple children.
+priv fn explain_union(union: ChildrenIsolatorUnionExec, output: Plan) -> str {
+    let text = "DistributedUnionExec:"
+    let partitions = 0u64
+    for t in 0..union.task_idx_map.len() {
+        let tasks = union.task_idx_map[t]
+        partitions = std.num.max(partitions, tasks.len())
+        text.push(" t$t:[")
+        for i in 0..tasks.len() {
+            if i > 0 { text.push(", ") }
+            let item = tasks[i]
+            text.push("c${item.child_index}")
+            if item.context.task_count > 1 { text.push("(${item.context.task_index}/${item.context.task_count})") }
+        }
+        text.push("]")
+    }
+    text.push("\n${format_tasks_for_stage(union.task_idx_map.len(), partitions, false)}\n")
+    for i in 0..union.children.len() {
+        text.push("c$i:\n${union.children[i].explain()}")
+    }
+    if !output.order.is_empty() { text.push("SortPreservingMerge keys=${output.order.len()}\n") }
+    if output.limit < std.u64.MAX { text.push("GlobalLimit ${output.limit}\n") }
+    text
+}
+
+// ChildrenIsolatorUnionExec::execute specialized to one partition per scan
+// task. Each outer task runs only its assigned child partitions in order.
+// Missing partitions are empty. The aggregate worker protocol sends each
+// specialized leaf individually, including when two children share a slot.
+priv fn execute_union(union: ChildrenIsolatorUnionExec, output: Plan, endpoints: Vec<std.sys.SocketAddr>,
+                      query_id: u64, offset: u64) -> QueryRows
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    let indexes: Vec<u64> = []
+    for i in 0..union.task_idx_map.len() { indexes.push(i) }
+    let start = std.sys.Clock.now()
+    let slots: Vec<Vec<Reply>> = std.tasks.par_map(indexes) { slot =>
+        let replies: Vec<Reply> = []
+        for assignment in union.task_idx_map[slot] {
+            let child = union.children[assignment.child_index]
+            if child.exchange is .Empty { continue }
+            let task = child.tasks[assignment.context.task_index]
+            let reply = run_task(child.dir, task, endpoints, offset + slot)
+            let failed = !reply.error.is_empty()
+            replies.push(move reply)
+            if failed { break }
+        }
+        replies
+    }
+
+    // Reassemble replies by child task number, independently of scheduling.
+    // States from two children must never meet in an aggregate reducer.
+    let parts: Vec<Vec<Reply>> = []
+    for child in union.children { parts.push(Vec.filled(child.tasks.len(), Reply {})) }
+    for slot in 0..slots.len() {
+        let next: u64 = 0
+        for item in union.task_idx_map[slot] {
+            let i = item.child_index
+            let child = union.children[i]
+            if child.exchange is .Empty { continue }
+            let j = item.context.task_index
+            validate_reply(child.tasks[j].stage, slots[slot][next])?
+            parts[i][j] = std.mem.replace(mut slots[slot][next], Reply {})
+            next += 1
+        }
+    }
+    let result = QueryRows { rows: [], scan_ns: std.sys.Clock.now() - start }
+    let runs: Vec<Reply> = []
+    for i in 0..union.children.len() {
+        let child = union.children[i]
+        let branch = if child.exchange is .Empty { empty_aggregate(child.logical) } else {
+            let partials = std.mem.replace(mut parts[i], [])
+            let start_at = stage_contiguous_rand_offset(query_id, i + 1, 0, endpoints.len()) ?? 0
+            finish_aggregate(child, endpoints, start_at, move partials, 0)?
+        }
+        result.scans += branch.scans
+        result.reducers += branch.reducers
+        result.partial_rows += branch.partial_rows
+        result.partition_ns += branch.partition_ns
+        result.merge_ns += branch.merge_ns
+        runs.push(Reply { rows: move branch.rows })
+    }
+    let merging = std.sys.Clock.now()
+    result.rows = collect_partitions(move runs, output)
+    result.merge_ns += std.sys.Clock.now() - merging
+    result
+}

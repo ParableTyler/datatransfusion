@@ -1,0 +1,110 @@
+namespace bloodfusion
+
+// Inject setup failures at the Blood Net boundary. A successful connect
+// delegates to the live OS and all frame I/O uses the actual socket.
+priv layer DialFaults: std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>)
+        -> std.os.Fd fails { std.sys.IoError } {
+        let now = std.sys.Clock.now()
+        if addr.port() == 1 { fail std.sys.io(.Denied, "") }
+        if addr.port() == 2 && now >= 100_000_000 { fail std.sys.io_of(std.os.ECONNREFUSED, "") }
+        if addr.port() == 3 { fail std.sys.io_of(std.os.ECONNRESET, "") }
+        if now < 300_000_000 { fail std.sys.io_of(std.os.ECONNABORTED, "") }
+        std.sys.Net.connect(addr, timeout)?
+    }
+    ..
+}
+
+test "a bounded same-address dial retry doubles the delay without sleeping after exhaustion" {
+    provide { std.sys.Net.Live, DialFaults, std.sys.Clock.Test, std.sys.Poll.Live } {
+        let result = try rpc(std.sys.SocketAddr.localhost(3), "request")
+        assert result.is_err()
+        assert std.sys.Clock.Test.reading() == 700_000_000
+    }
+}
+
+test "all tasks in one stage rotate from the same query-specific offset" (seed: u64) {
+    assert stage_contiguous_rand_offset(seed, 0, 0, 0).is_none()
+    for workers in 1..34 {
+        let start = stage_contiguous_rand_offset(seed, 7, 0, workers) ?? workers
+        assert start < workers
+        for task in 0..(workers * 3) {
+            assert stage_contiguous_rand_offset(seed, 7, task, workers) == .Some((start + task) % workers)
+        }
+        assert stage_contiguous_rand_offset(seed, 7, std.u64.MAX, workers) ==
+            .Some((start + std.u64.MAX % workers) % workers)
+    }
+    let stages = Set.new<u64>()
+    let queries = Set.new<u64>()
+    for i in 0..16 {
+        stages.insert(stage_contiguous_rand_offset(seed, i, 0, 32) ?? 32)
+        queries.insert(stage_contiguous_rand_offset(i, seed, 0, 32) ?? 32)
+    }
+    assert stages.len() > 1 && queries.len() > 1
+    let a = stage_contiguous_rand_offset(seed, 1, std.u64.MAX - 1, std.u64.MAX) ?? std.u64.MAX
+    let b = stage_contiguous_rand_offset(seed, 1, 0, std.u64.MAX) ?? std.u64.MAX
+    assert a < std.u64.MAX && b < std.u64.MAX && (a + 1) % std.u64.MAX == b
+}
+
+test "same-worker backoff clamps at both ends and saturates at large retry counts" {
+    for (retry, expected) in [(0u64, 100u64), (1, 200), (2, 400), (3, 800), (4, 1000), (5, 1000)] {
+        assert same_url_retry_backoff(retry, 100, 1000) == expected
+    }
+    assert same_url_retry_backoff(0, 200, 50) == 50
+    assert same_url_retry_backoff(std.u64.MAX, 0, 50) == 0
+    assert same_url_retry_backoff(std.u64.MAX, 1, std.u64.MAX) == std.u64.MAX
+    assert same_url_retry_backoff(1, std.u64.MAX - 1, std.u64.MAX) == std.u64.MAX
+}
+
+test "routing classifies only typed transient socket setup failures" {
+    for code in [std.os.ECONNABORTED, std.os.ECONNRESET, std.os.EINTR, std.os.EAGAIN] {
+        assert retry_outcome(std.sys.io_of(code, "").kind) == .Some(.SameUrl)
+    }
+    for code in [std.os.ECONNREFUSED, std.os.ETIMEDOUT, std.os.ENETUNREACH, std.os.EHOSTUNREACH, std.os.ENOBUFS] {
+        assert retry_outcome(std.sys.io_of(code, "").kind) == .Some(.OtherUrl)
+    }
+    assert retry_outcome(.TimedOut) == .Some(.OtherUrl)
+    assert retry_outcome(.Denied).is_none()
+    assert retry_outcome(.Invalid).is_none()
+    assert retry_outcome(.Other { code: std.os.EBADF }).is_none()
+}
+
+test "retry options cap delays, disable retries and honor a single connection deadline" {
+    provide { std.sys.Net.Live, DialFaults, std.sys.Clock.Test, std.sys.Poll.Live } {
+        let reset = std.sys.SocketAddr.localhost(3)
+        let forbidden = std.sys.SocketAddr.localhost(1)
+        let disabled = RpcRoutingOptions { max_retries: 0 }
+        let .Err(first) = try rpc_with_options([reset, forbidden], 0, "", disabled) else { assert false; return }
+        assert first.message.contains(reset.text()) && !first.message.contains(forbidden.text())
+        assert std.sys.Clock.Test.reading() == 0
+        let .Err(permanent) = try routed_rpc([forbidden, reset], 0, "") else { assert false; return }
+        assert permanent.message.contains(forbidden.text()) && !permanent.message.contains(reset.text())
+        assert std.sys.Clock.Test.reading() == 0
+        let short = RpcRoutingOptions { max_retries: 4, initial_backoff_ns: 8, max_backoff_ns: 19 }
+        let .Err(capped) = try rpc_with_options([reset], 0, "", short) else { assert false; return }
+        assert capped.message.contains("5 attempt") && std.sys.Clock.Test.reading() == 62
+        let deadline = RpcRoutingOptions { connect_timeout_ns: 150_000_000 }
+        let .Err(expired) = try rpc_with_options([reset], 0, "", deadline) else { assert false; return }
+        assert expired.message.contains("RPC connection deadline")
+        assert std.sys.Clock.Test.reading() == 100_000_062
+    }
+}
+
+test "dialing another worker resets the same-worker backoff and preserves the remaining retry budget" {
+    provide { std.sys.Net.Live, DialFaults, std.sys.Clock.Test, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let up = bound_addr(listener)?
+        let first = std.sys.SocketAddr.localhost(2)
+        // The first worker aborts, then refuses the next dial. A fresh
+        // backoff sequence on the second worker gives 100 + 100 + 200 ms.
+        let options = RpcRoutingOptions { max_retries: 4 }
+        let (client, selected) = dial_with_failover([first, first, up], 0, options)?
+        defer std.sys.Net.close_quiet(move client)
+        assert selected == up && std.sys.Clock.Test.reading() == 400_000_000
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        send_frame(client, "request")?
+        assert std.bytes.eq(receive_frame(server, FRAME_TIMEOUT_NS)?, "request")
+    }
+}

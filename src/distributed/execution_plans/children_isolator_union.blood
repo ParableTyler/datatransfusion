@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0,
+// src/execution_plans/children_isolator_union.rs (split_children and child_task_counts).
+namespace bloodfusion
+
+/// One input of a distributed union, with task numbering local to that input.
+@derive(Copy, Eq)
+pub struct ChildTask {
+    pub child_index: u64
+    pub context: DistributedTaskContext
+}
+
+/// Recover child widths from an existing assignment when replacing child plans.
+pub fn child_task_counts(task_idx_map: Vec<Vec<ChildTask>>, child_count: u64) -> Vec<u64> fails { QueryError } {
+    if child_count > std.i64.MAX.to_u64() / std.mem.size_of<u64>() {
+        fail QueryError { message: "union child count exceeds addressable memory" }
+    }
+    let counts: Vec<u64> = Vec.filled(child_count, 0)
+    for task in task_idx_map {
+        for child in task {
+            let i = child.child_index
+            if i >= child_count || child.context.task_index >= child.context.task_count {
+                fail QueryError { message: "invalid task context for union child $i" }
+            }
+            counts[i] = std.num.max(counts[i], child.context.task_count)
+        }
+    }
+    counts
+}
+
+// Steps 1–2. Minimums must each fit, but several children may share an outer
+// task. Reserve exact counts before sharing only when every weight is zero.
+priv fn union_shares(children: Vec<TaskCountAnnotation>, budget: u64) -> (Vec<f64>, bool) fails { QueryError } {
+    let exact_total: u64 = 0
+    let flexible: u64 = 0
+    let total: f64 = 0.0
+    let largest: f64 = 0.0
+    for i in 0..children.len() {
+        let child = children[i]
+        if child.get_exact() is .Some(exact) {
+            if exact > budget {
+                fail QueryError { message: "child $i requires $exact tasks, but the union has only $budget" }
+            }
+            exact_total = exact_total.saturating_add(exact)
+        } else {
+            if child.get_min() is .Some(minimum) && minimum > budget {
+                fail QueryError { message: "child $i requires at least $minimum tasks, but the union has only $budget" }
+            }
+            flexible += 1
+        }
+        let weight = child.get_soft()
+        if weight < 0.0 { fail QueryError { message: "union child $i has a negative soft task-count estimate" } }
+        if !std.f64.is_finite(weight) { fail QueryError { message: "union child $i has a non-finite soft task-count estimate" } }
+        total += weight
+        largest = std.f64.max(largest, weight)
+    }
+    let shares = Vec.with_capacity<f64>(children.len())
+    if total == 0.0 {
+        let share = if flexible == 0 { 0.0 } else { budget.saturating_sub(exact_total).to_f64() / flexible.to_f64() }
+        for child in children { shares.push(if child.get_exact().is_some() { 0.0 } else { share }) }
+        return (move shares, false)
+    }
+
+    // Keep the original arithmetic unless a finite weight overflows the
+    // intermediate sum or product. Scale all weights together in that case.
+    let scale: f64 = 1.0
+    if !std.f64.is_finite(total) || !std.f64.is_finite(budget.to_f64() * largest) {
+        scale = largest
+        total = 0.0
+        for child in children { total += child.get_soft() / scale }
+    }
+    for child in children { shares.push(budget.to_f64() * (child.get_soft() / scale) / total) }
+    (move shares, true)
+}
+
+// Steps 3–5. Round by largest remainder before imposing hard constraints.
+// Refill freed slots by the largest current deficit, recomputed each time.
+priv fn union_counts(children: Vec<TaskCountAnnotation>, budget: u64) -> Vec<u64> fails { QueryError } {
+    let (shares, weighted) = union_shares(children, budget)?
+    let counts = Vec.with_capacity<u64>(shares.len())
+    let unallocated = budget
+    for share in shares {
+        let whole = std.f64.floor(share).to_u64()
+        counts.push(whole)
+        unallocated = unallocated.saturating_sub(whole)
+    }
+    if weighted && unallocated > 0 {
+        let order = Vec.with_capacity<u64>(children.len())
+        for i in 0..children.len() { order.push(i) }
+        order.sort_by { a, b =>
+            let left = shares[a] - counts[a].to_f64()
+            let right = shares[b] - counts[b].to_f64()
+            if left > right { .Less } else if left < right { .Greater } else { a.cmp(b) }
+        }
+        for i in order {
+            if unallocated == 0 { break }
+            counts[i] += 1
+            unallocated -= 1
+        }
+    }
+    unallocated = budget
+    for i in 0..children.len() {
+        let low = children[i].get_min() ?? 0
+        let high = children[i].get_max() ?? budget
+        counts[i] = std.num.clamp(counts[i], low, high)
+        unallocated = unallocated.saturating_sub(counts[i])
+    }
+    while unallocated > 0 {
+        let best = children.len()
+        let deficit = std.f64.NEG_INFINITY
+        for i in 0..children.len() {
+            if counts[i] >= (children[i].get_max() ?? budget) { continue }
+            let gap = shares[i] - counts[i].to_f64()
+            // Strict comparison favors the lower index on ties.
+            if gap > deficit { best = i; deficit = gap }
+        }
+        if best == children.len() { break }
+        counts[best] += 1
+        unallocated -= 1
+    }
+    counts
+}
+
+/// Assign union children to outer tasks. Each child runs at least once and
+/// at most once in each task. Fully capped inputs can leave empty tasks.
+pub fn split_children(child_annotations: Vec<TaskCountAnnotation>, task_count: u64)
+    -> Vec<Vec<ChildTask>> fails { QueryError } {
+    if task_count == 0 { fail QueryError { message: "a distributed union requires at least one task" } }
+    if child_annotations.is_empty() { fail QueryError { message: "a distributed union requires at least one child" } }
+    if task_count > std.i64.MAX.to_u64() / std.mem.size_of<Vec<ChildTask>>() {
+        fail QueryError { message: "union task count exceeds addressable memory" }
+    }
+    let counts = union_counts(child_annotations, task_count)?
+    let result: Vec<Vec<ChildTask>> = Vec.filled(task_count, [])
+    // Step 6. Place consecutive contexts, wrapping when minimums and exact
+    // counts together exceed the budget.
+    let placed: u64 = 0
+    for child_index in 0..counts.len() {
+        for task_index in 0..counts[child_index] {
+            let context = DistributedTaskContext { task_index, task_count: counts[child_index] }
+            result[placed % task_count].push(ChildTask { child_index, context })
+            placed += 1
+        }
+    }
+    // Step 7. Children whose share rounded to zero still produce their rows.
+    let occupied = std.num.min(placed, task_count)
+    let next: u64 = 0
+    if occupied > 0 {
+        for child_index in 0..counts.len() {
+            if counts[child_index] != 0 { continue }
+            result[next % occupied].push(ChildTask { child_index, context: DistributedTaskContext {} })
+            next += 1
+        }
+    }
+    result
+}

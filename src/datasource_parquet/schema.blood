@@ -6,13 +6,24 @@ namespace bloodfusion
 // needs row group sizes. Never read the same footer twice during planning.
 priv fn inspect_inputs(dir: str, files: Vec<Part>, plan: Plan, split: bool) -> Vec<Vec<u64>>
     needs { std.sys.Fs } fails { QueryError } {
-    let groups: Vec<Vec<u64>> = []
     let unresolved = Set.new<str>()
+    collect_references(plan, mut unresolved)
+    inspect_columns(dir, files, move unresolved, split)?
+}
+
+priv fn collect_references(plan: Plan, mut unresolved: Set<str>) {
     if !plan.group_by.is_empty() { unresolved.insert(plan.group_by.clone()) }
     for agg in plan.aggregates {
         if !agg.column.is_empty() { unresolved.insert(agg.column.clone()) }
     }
     for filter in plan.filters { unresolved.insert(filter.column.clone()) }
+}
+
+// All children of a union share a listing. Bind them together so planning
+// never opens a footer once per branch.
+priv fn inspect_columns(dir: str, files: Vec<Part>, move unresolved: Set<str>, split: bool) -> Vec<Vec<u64>>
+    needs { std.sys.Fs } fails { QueryError } {
+    let groups: Vec<Vec<u64>> = []
     for part in files {
         if !split && unresolved.is_empty() { break }
         let path = std.path.join(dir, part.name)

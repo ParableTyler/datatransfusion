@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+// Ported from datafusion-distributed 6.0.0, src/events/defaults/routing.rs,
+// src/common/retry_outcome.rs and src/protocol/grpc/worker_client.rs.
+// The transport here uses typed socket errors during TCP setup.
+namespace bloodfusion
+
+/// One retry budget and one elapsed-time limit cover the initial dial and
+/// all subsequent connection attempts. A zero retry count disables retries.
+@derive(Copy)
+pub struct RpcRoutingOptions {
+    pub max_retries: u64 = 3
+    pub initial_backoff_ns: u64 = 100_000_000
+    pub max_backoff_ns: u64 = 1_000_000_000
+    pub connect_timeout_ns: u64 = CONNECT_TIMEOUT_NS
+}
+
+// Rust uses a UUID and a stage-seeded StdRng. Blood hashes a numeric query
+// ID and stage ID once for a common offset, then rotates consecutive tasks.
+priv fn stage_contiguous_rand_offset(query_id: u64, stage_id: u64, task_number: u64, workers: u64) -> Option<u64> {
+    if workers == 0 { return .None }
+    let start = std.hash.mix64(std.hash.mix64(query_id) ^ stage_id) % workers
+    let task = task_number % workers
+    // Avoid overflowing the sum when the worker count is near u64.MAX.
+    let remaining = workers - start
+    .Some(if task >= remaining { task - remaining } else { start + task })
+}
+
+priv fn same_url_retry_backoff(retry: u64, initial_backoff_ns: u64, max_backoff_ns: u64) -> u64 {
+    let delay = std.num.min(initial_backoff_ns, max_backoff_ns)
+    if delay == 0 { return 0 }
+    for _ in 0..retry {
+        if delay == max_backoff_ns { break }
+        delay = std.num.min(delay.saturating_add(delay), max_backoff_ns)
+    }
+    delay
+}
+
+@derive(Copy, Eq)
+priv enum RetryOutcome { SameUrl, OtherUrl }
+
+// An aborted handshake can be retried on the same worker. An unavailable
+// address or a timeout should try another worker. Propagate unrelated errors.
+priv fn retry_outcome(kind: std.sys.IoKind) -> Option<RetryOutcome> {
+    match kind {
+        .WouldBlock => .Some(.SameUrl),
+        .TimedOut => .Some(.OtherUrl),
+        .Other(code) => {
+            if code == std.os.EINTR || code == std.os.ECONNABORTED || code == std.os.ECONNRESET ||
+               code == std.os.EAGAIN || code == std.os.EINPROGRESS { return .Some(.SameUrl) }
+            if code == std.os.ECONNREFUSED || code == std.os.ETIMEDOUT || code == std.os.ENETUNREACH ||
+               code == std.os.EHOSTUNREACH || code == std.os.ENOBUFS || code == std.os.EADDRNOTAVAIL ||
+               code == std.os.EAFNOSUPPORT { return .Some(.OtherUrl) }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn route_order(endpoints: Vec<std.sys.SocketAddr>, start: u64) -> Vec<std.sys.SocketAddr> {
+    if endpoints.is_empty() { return [] }
+    let order = Vec.with_capacity<std.sys.SocketAddr>(endpoints.len())
+    let seen = Set.new<std.sys.SocketAddr>()
+    let next = start % endpoints.len()
+    for _ in 0..endpoints.len() {
+        let addr = endpoints[next]
+        if seen.insert(addr) { order.push(addr) }
+        next = (next + 1) % endpoints.len()
+    }
+    order
+}
+
+// Dial only. The caller takes ownership of the connected socket and sends
+// exactly one request. The selected first worker stays fixed during shuffle.
+priv fn dial_with_failover(endpoints: Vec<std.sys.SocketAddr>, start: u64, options: RpcRoutingOptions)
+    -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Clock } fails { RpcError } {
+    let begin = std.sys.Clock.now()
+    let deadline = begin.saturating_add(options.connect_timeout_ns)
+    let order = route_order(endpoints, start)
+    if order.is_empty() { fail RpcError { message: "no RPC endpoints" } }
+    if order.len() > 2 {
+        let rng = std.rand.seeded(begin)
+        let rest = order.slice_mut(1, order.len())
+        rng.shuffle(mut rest)
+    }
+    let errors: Vec<str> = []
+    let worker: u64 = 0
+    let attempt: u64 = 0
+    let same_url_retries: u64 = 0
+    loop {
+        let addr = order[worker]
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail RpcError { message: "RPC connection deadline exceeded" } }
+        // Reserve time for remaining workers even if the first dial hangs.
+        let candidates = std.num.min(order.len() - worker, (options.max_retries - attempt).saturating_add(1))
+        let share = std.num.max(1, (deadline - now) / candidates)
+        let fd = std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(share))) catch {
+            std.sys.IoError { kind, .. } => {
+                let error = "${addr.text()}: ${kind.message()}"
+                let .Some(outcome) = retry_outcome(kind) else { fail RpcError { message: "RPC $error" } }
+                errors.push(move error)
+                if attempt == options.max_retries { break }
+                if outcome == .SameUrl {
+                    let delay = same_url_retry_backoff(same_url_retries, options.initial_backoff_ns, options.max_backoff_ns)
+                    let after = std.sys.Clock.now()
+                    if after >= deadline || delay >= deadline - after {
+                        fail RpcError { message: "RPC connection deadline exceeded" }
+                    }
+                    if delay > 0 { std.sys.Clock.sleep(std.time.nanos(delay)) }
+                    same_url_retries += 1
+                } else {
+                    worker += 1
+                    if worker == order.len() { break }
+                    same_url_retries = 0
+                }
+                attempt += 1
+                continue
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            std.sys.Net.close_quiet(move fd)
+            fail RpcError { message: "RPC connection deadline exceeded" }
+        }
+        return (move fd, addr)
+    }
+    let failures = std.text.join(errors, ", ")
+    fail RpcError { message: "RPC failed to connect after ${errors.len()} attempt(s): $failures" }
+}

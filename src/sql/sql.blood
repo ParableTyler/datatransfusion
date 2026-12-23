@@ -109,11 +109,10 @@ priv fn SqlParser.order_index(mut p: SqlParser, names: Map<str, u64>, plan: Plan
     }
 }
 
-/// Parse a single aggregate query over the supplied input directory. All unquoted identifiers fold to ASCII lowercase.
-pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
-    let p = SqlParser { tokens: sql_tokens(sql)? }
+// One SELECT owns its aliases. Only the first input supplies ORDER BY
+// names to a UNION ALL. The outer sort always addresses output positions.
+priv fn parse_select(mut p: SqlParser, mut names: Map<str, u64>) -> Plan fails { SqlError } {
     let plan = Plan { group_by: "", aggregates: [], filters: [], order: [], limit: std.u64.MAX }
-    let names: Map<str, u64> = Map.new()
     p.expect("select")?
     let grouped = p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] == ","
     if grouped {
@@ -145,9 +144,36 @@ pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
         p.expect("by")?
         p.expect(plan.group_by)?
     }
+    plan
+}
+
+priv fn SqlParser.row_count(mut p: SqlParser, clause: str) -> u64 fails { SqlError } {
+    let digits = p.take()?
+    std.num.parse_u64(digits) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail SqlError { message: "expected a nonnegative $clause" }
+    }
+}
+
+/// Parse aggregate SELECTs over the caller's directory. UNION ALL has one
+/// outer ORDER BY, LIMIT and OFFSET shared by all of its inputs.
+pub fn parse_query(sql: str) -> LogicalPlan fails { SqlError } {
+    let p = SqlParser { tokens: sql_tokens(sql)? }
+    let names: Map<str, u64> = Map.new()
+    let plan = parse_select(mut p, mut names)?
+    let others: Vec<Plan> = []
+    while p.consume("union") {
+        p.expect("all")?
+        let local: Map<str, u64> = Map.new()
+        let child = parse_select(mut p, mut local)?
+        if !same_output_shape(plan, child) { fail SqlError { message: "incompatible UNION ALL outputs" } }
+        others.push(move child)
+    }
     if p.consume("order") {
         p.expect("by")?
         loop {
+            if !others.is_empty() && p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] == "(" {
+                fail SqlError { message: "use an output name to order a UNION ALL" }
+            }
             let index = p.order_index(names, plan)?
             let descending = p.consume("desc")
             if !descending { p.consume("asc") }
@@ -155,15 +181,25 @@ pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
             if !p.consume(",") { break }
         }
     }
-    if p.consume("limit") {
-        let digits = p.take()?
-        plan.limit = std.num.parse_u64(digits) catch {
-            std.Malformed { .. } | std.Overflow { .. } => fail SqlError { message: "expected a nonnegative LIMIT" }
-        }
-    }
+    if p.consume("limit") { plan.limit = p.row_count("LIMIT")? }
+    if p.consume("offset") { plan.offset = p.row_count("OFFSET")? }
     p.consume(";")
     if p.pos < p.tokens.len() {
         fail SqlError { message: "unexpected token '${p.tokens[p.pos]}'" }
+    }
+    if others.is_empty() { return .Aggregate(move plan) }
+    let order = std.mem.replace(mut plan.order, [])
+    let limit = std.mem.replace(mut plan.limit, std.u64.MAX)
+    let offset = std.mem.replace(mut plan.offset, 0)
+    let inputs: Vec<Plan> = [move plan]
+    inputs.append_move(move others)
+    .Union(UnionPlan { inputs, order, limit, offset })
+}
+
+/// Parse a single SELECT into a typed aggregate plan.
+pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
+    let .Aggregate(plan) = parse_query(sql)? else {
+        fail SqlError { message: "expected one SELECT, use parse_query for UNION ALL" }
     }
     plan
 }

@@ -34,7 +34,7 @@ priv struct Task {
 
 priv fn valid_stage(stage: StagePlan) -> bool {
     let p = stage.expressions
-    if p.aggregates.is_empty() { return false }
+    if p.aggregates.is_empty() || p.offset != 0 { return false }
     if stage.mode == .FinalPartitioned && (p.group_by.is_empty() || !p.filters.is_empty()) { return false }
     if stage.mode == .Partial && (!p.order.is_empty() || p.limit != std.u64.MAX) { return false }
     match stage.operator {
@@ -95,8 +95,9 @@ priv fn scan_tasks(plan: Plan, files: Vec<Part>, width: u64) -> Vec<Task> {
     let count = std.num.min(width, files.len())
     let tasks: Vec<Task> = []
     let stage = stage_plan(plan, if count == 1 { .Single } else { .Partial })
-    for _ in 0..count { tasks.push(Task { stage: stage.clone() }) }
-    for i in 0..files.len() { tasks[i % count].files.push(files[i].clone()) }
+    if count == 0 { return [] }
+    let groups = rebalance_round_robin(files, count)
+    for group in move groups { tasks.push(Task { stage: stage.clone(), files: move group }) }
     tasks
 }
 
@@ -116,7 +117,7 @@ priv fn frequencies_only(plan: Plan) -> bool {
 @derive(Copy, Eq, Show)
 priv enum AggregateExec { PushedSum, ScalarAggregate, GroupedCount, HashAggregate }
 
-priv enum Exchange { Empty, Single, Coalesce, HashShuffle { reducer: StagePlan } }
+priv enum Exchange { Empty, Single, Coalesce, HashShuffle { reducer: StagePlan }, Union(ChildrenIsolatorUnionExec) }
 
 /// A missing shuffle width follows the number of scan tasks. A single
 /// scan or a scalar projection does not need any hash partitions.
@@ -136,6 +137,7 @@ pub struct PhysicalPlan {
     priv tasks: Vec<Task>
     priv reducers: u64 = 0
     priv projection: Vec<u64> = []
+    priv offset: u64 = 0
 }
 
 priv fn aggregate_exec(plan: Plan) -> AggregateExec {
@@ -169,16 +171,15 @@ priv fn plan_stages(dir: str, logical: Plan, files: Vec<Part>, width: u64, parti
 
 priv fn physical_plan(dir: str, sql: str, workers: u64, budget: u64) -> PhysicalPlan
     needs { std.sys.Fs } fails { QueryError } {
-    let logical = parse_sql(sql) catch { SqlError { message } => fail QueryError { message } }
-    prepare(dir, logical, PlannerConfig {
-        workers: std.num.max(1, workers), bytes_per_task: std.num.max(1, budget)
-    })?
+    let logical = parse_query(sql) catch { SqlError { message } => fail QueryError { message } }
+    let options = PlannerConfig { workers: std.num.max(1, workers), bytes_per_task: std.num.max(1, budget) }
+    match logical {
+        .Aggregate(plan) => prepare(dir, plan, options)?,
+        .Union(plan) => prepare_union(dir, plan, options)?,
+    }
 }
 
-/// Bind and optimize an aggregate plan directly, without serializing it
-/// as SQL. Only file metadata is read before execution.
-pub fn prepare(dir: str, logical: Plan, options: PlannerConfig) -> PhysicalPlan
-    needs { std.sys.Fs } fails { QueryError } {
+priv fn validate_options(options: PlannerConfig) fails { QueryError } {
     if options.workers == 0 || options.bytes_per_task == 0 {
         fail QueryError { message: "invalid partition configuration: positive workers and byte budget required" }
     }
@@ -187,6 +188,13 @@ pub fn prepare(dir: str, logical: Plan, options: PlannerConfig) -> PhysicalPlan
             fail QueryError { message: "invalid partition count: expected 1 through ${options.workers}" }
         }
     }
+}
+
+/// Bind and optimize an aggregate plan directly, without serializing it
+/// as SQL. Only file metadata is read before execution.
+pub fn prepare(dir: str, logical: Plan, options: PlannerConfig) -> PhysicalPlan
+    needs { std.sys.Fs } fails { QueryError } {
+    validate_options(options)?
     validate_logical(logical)?
     let files = files_in(dir)?
     // An optimization may eliminate every scan. It must still bind the
@@ -195,18 +203,28 @@ pub fn prepare(dir: str, logical: Plan, options: PlannerConfig) -> PhysicalPlan
     let filters = simplify_predicates(logical.filters)
     let empty = logical.limit == 0 || filters.is_none()
     let groups = inspect_inputs(dir, files, logical, !empty && width > files.len())?
-    if empty {
-        return PhysicalPlan { dir: dir.clone(), logical: logical.clone(), exchange: .Empty, tasks: [] }
+    specialize_scan(dir, logical, files, width, options.shuffle_partitions, groups, move filters)
+}
+
+// The coordinator can assign a union child fewer tasks than the requested
+// worker limit. Specialize its leaf at that exact width after binding.
+priv fn specialize_scan(dir: str, logical: Plan, files: Vec<Part>, width: u64, partitions: Option<u64>,
+                       groups: Vec<Vec<u64>>, move filters: Option<Vec<Filter>>) -> PhysicalPlan {
+    if logical.limit == 0 || filters.is_none() {
+        return PhysicalPlan { dir: dir.clone(), logical: logical.clone(), exchange: .Empty, tasks: [], offset: logical.offset }
     }
     let optimized = logical.clone()
+    optimized.limit = fetch_required_from_child(logical.offset, logical.limit)
+    optimized.offset = 0
     optimized.filters = filters ?? []
     let projection = compact_aggregates(mut optimized)
     let physical = if width > files.len() {
         let ranges = repartition_inputs(files, groups, width)
-        plan_stages(dir, optimized, ranges, width, options.shuffle_partitions)
+        plan_stages(dir, optimized, ranges, width, partitions)
     } else {
-        plan_stages(dir, optimized, files, width, options.shuffle_partitions)
+        plan_stages(dir, optimized, files, width, partitions)
     }
+    physical.offset = logical.offset
     physical.projection = move projection
     physical
 }
@@ -218,6 +236,13 @@ pub fn explain(dir: str, sql: str, workers: u64, budget: u64) -> str
 }
 
 pub fn PhysicalPlan.explain(plan: PhysicalPlan) -> str {
+    let text = explain_stages(plan)
+    if plan.offset > 0 { text.push("Offset ${plan.offset}\n") }
+    text
+}
+
+priv fn explain_stages(plan: PhysicalPlan) -> str {
+    if plan.exchange is .Union(union) { return explain_union(union, plan.logical) }
     if plan.exchange is .Empty {
         if plan.logical.limit == 0 { return "EmptyExec limit=0\n" }
         return "EmptyExec contradictory predicates\nFinalAggregate\n"

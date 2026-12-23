@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from datafusion-distributed 6.0.0, tests/distributed_unions.rs
+// and src/distributed_planner/inject_network_boundaries.rs, mod tests.
+namespace bloodfusion
+
+// Use the two- and three-child grouped queries and independent row oracle
+// from distributed_unions_tests. Their three files have seven row groups.
+priv fn check_hint_plan(dir: str, item: UnionCase, hints: Vec<TaskCountHint>, widths: [u64],
+                        routing: str, budget: u64 = std.u64.MAX)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.tasks.Tasks, std.r#test.Asserts }
+    fails { QueryError, SqlError } {
+    let .Union(request) = parse_query("${item.body}${item.suffix}")? else { assert false; return }
+    request.task_counts = hints.clone()
+    let plan = prepare_union(dir, request, PlannerConfig { workers: 4, bytes_per_task: budget })?
+    let .Union(union) = plan.exchange else { assert false; return }
+    std.r#test.assert_eq_str("assignment", plan.explain().lines()[0], "DistributedUnionExec: $routing")
+    assert union.children.len() == widths.len()
+    let scans: u64 = 0
+    let reducers: u64 = 0
+    for i in 0..widths.len() {
+        assert union.children[i].tasks.len() == widths[i]
+        scans += widths[i]
+        if widths[i] > 1 { reducers += widths[i] }
+    }
+    let answer = plan.execute([])?
+    assert answer.scans == scans && answer.reducers == reducers
+    std.r#test.assert_eq_str(routing, format_rows(answer.rows, request.inputs[0]), item.expected)
+}
+
+test "union planner adds fractional and zero hints before rounding" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("union-fractional-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let cases = union_cases(tmp.path(), 23_419)?
+        let zero = TaskCountHint { soft: .Some(0.0) }
+        let small = TaskCountHint { soft: .Some(0.4) }
+        // test_union_all_zero_task_count_leaves and
+        // test_fractional_union_hints_are_added_before_rounding.
+        // A one-byte budget would otherwise fill all four slots.
+        for hint in [zero, small] {
+            check_hint_plan(tmp.path(), cases[0], [hint, hint], [1, 1], "t0:[c0, c1]", 1)?
+        }
+        check_hint_plan(tmp.path(), cases[1], [small, small, small], [1, 1, 1], "t0:[c0, c2] t1:[c1]")?
+        // Preserve fractions through allocation. The first child needs four
+        // actual partial scans and a shuffle despite the large byte budget.
+        let large = TaskCountHint { soft: .Some(3.6) }
+        check_hint_plan(tmp.path(), cases[0], [large, small], [4, 1],
+            "t0:[c0(0/4), c1] t1:[c0(1/4)] t2:[c0(2/4)] t3:[c0(3/4)]")?
+        // No hints uses the file estimate. A provided but unspecified soft
+        // estimate is unbounded, including when every child omits it.
+        check_hint_plan(tmp.path(), cases[0], [], [1, 1], "t0:[c0, c1]")?
+        let two_each = "t0:[c0(0/2)] t1:[c0(1/2)] t2:[c1(0/2)] t3:[c1(1/2)]"
+        check_hint_plan(tmp.path(), cases[0], [], [2, 2], two_each, 1)?
+        check_hint_plan(tmp.path(), cases[0], [TaskCountHint {}, TaskCountHint {}], [2, 2], two_each)?
+    }
+}
+
+test "union planner retains exact minimum maximum and range constraints at execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("union-bounds-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let cases = union_cases(tmp.path(), 57_821)?
+        // flat_union_preserves_max_and_range_task_counts. The upper bound
+        // caps 4.0 at 1, and the required minimum raises 1 + 0.5 + 0.5 to 3.
+        let capped = TaskCountHint { max: .Some(1), soft: .Some(4.0) }
+        let ranged = TaskCountHint { min: .Some(3), max: .Some(4), soft: .Some(0.5) }
+        let small = TaskCountHint { soft: .Some(0.5) }
+        check_hint_plan(tmp.path(), cases[1], [capped, ranged, small], [1, 3, 1],
+            "t0:[c0, c1(2/3), c2] t1:[c1(0/3)] t2:[c1(1/3)]")?
+        // Port the exact leaf constraints of nested_union_preserves_exact_task_counts
+        // to three flat children. Hard requirements may share outer task slots.
+        let exact = TaskCountHint { hard: .Some(2), soft: .Some(0.0) }
+        let heavy = TaskCountHint { soft: .Some(4.0) }
+        check_hint_plan(tmp.path(), cases[1], [exact, exact, heavy], [2, 2, 4],
+            "t0:[c0(0/2), c2(0/4)] t1:[c0(1/2), c2(1/4)] t2:[c1(0/2), c2(2/4)] t3:[c1(1/2), c2(3/4)]")?
+        let minimum = TaskCountHint { min: .Some(2), soft: .Some(0.0) }
+        check_hint_plan(tmp.path(), cases[0], [minimum, heavy], [2, 4],
+            "t0:[c0(0/2), c1(2/4)] t1:[c0(1/2), c1(3/4)] t2:[c1(0/4)] t3:[c1(1/4)]")?
+        // test_union_all_limited_by_intermediate_estimator and
+        // test_union_exact_children_keep_exact_counts.
+        let one = TaskCountHint { hard: .Some(1), soft: .Some(4.0) }
+        check_hint_plan(tmp.path(), cases[0], [one, one], [1, 1], "t0:[c0] t1:[c1]")?
+        check_hint_plan(tmp.path(), cases[1], [one, one, one], [1, 1, 1], "t0:[c0] t1:[c1] t2:[c2]")?
+    }
+}
+
+test "union planner rejects invalid hints and mismatched inputs before execution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("union-invalid-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let cases = union_cases(tmp.path(), 67_031)?
+        let .Union(request) = parse_query(cases[0].body)? else { assert false; return }
+        let options = PlannerConfig { workers: 4 }
+        let ok = TaskCountHint { soft: .Some(1.0) }
+        request.task_counts = [ok, ok]
+        assert (try prepare_union(tmp.path(), request, options)).is_ok()
+        let bad: Vec<TaskCountHint> = [
+            TaskCountHint { soft: .Some(-0.1) }, TaskCountHint { soft: .Some(std.f64.NAN) },
+            TaskCountHint { soft: .Some(std.f64.INFINITY) }, TaskCountHint { hard: .Some(0) },
+            TaskCountHint { min: .Some(0) }, TaskCountHint { max: .Some(0) },
+            TaskCountHint { min: .Some(3), max: .Some(2) },
+            TaskCountHint { min: .Some(3), hard: .Some(2) },
+            TaskCountHint { max: .Some(2), hard: .Some(3) },
+            TaskCountHint { hard: .Some(5) }, TaskCountHint { min: .Some(5) }
+        ]
+        for hint in bad {
+            request.task_counts = [ok, hint]
+            assert (try prepare_union(tmp.path(), request, options)).is_err()
+        }
+        // Eight workers are available, but there are only seven indivisible groups.
+        request.task_counts = [TaskCountHint { hard: .Some(8) }, ok]
+        assert (try prepare_union(tmp.path(), request, PlannerConfig { workers: 8 })).is_err()
+        request.task_counts = [ok]
+        assert (try prepare_union(tmp.path(), request, options)).is_err()
+        request.task_counts = [ok, ok, ok]
+        assert (try prepare_union(tmp.path(), request, options)).is_err()
+        request.task_counts = [ok, ok]
+        request.inputs[1].offset = 1
+        assert (try prepare_union(tmp.path(), request, options)).is_err()
+        request.inputs[1].offset = 0
+        request.inputs[1].group_by = ""
+        assert (try prepare_union(tmp.path(), request, options)).is_err()
+        request.inputs[1].group_by = request.inputs[0].group_by.clone()
+        request.inputs[1].aggregates.truncate(1)
+        assert (try prepare_union(tmp.path(), request, options)).is_err()
+    }
+}

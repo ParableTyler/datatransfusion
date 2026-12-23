@@ -1,0 +1,70 @@
+namespace bloodfusion
+
+test "only the first UNION ALL input binds outer names and all inputs must agree on width" {
+    let a = "SELECT bucket, SUM(x) AS total FROM t GROUP BY bucket"
+    let b = "SELECT k, COUNT(*) AS n FROM t GROUP BY k"
+    let .Union(request) = parse_query("$a UNION ALL $b ORDER BY total DESC, bucket LIMIT 1")?
+        else { assert false; return }
+    assert request.order.len() == 2 && request.order[0].index == 1 && request.order[1].index == 0
+    assert request.inputs[0].order.is_empty() && request.inputs[1].order.is_empty()
+    assert request.inputs[0].limit == std.u64.MAX && request.limit == 1
+    assert (try parse_sql("$a UNION ALL $b")).is_err()
+    for invalid in [
+        "$a UNION $b", "$a UNION DISTINCT $b", "$a UNION ALL",
+        "$a UNION ALL $b ORDER BY n", "$a UNION ALL $b ORDER BY k",
+        "$a UNION ALL $b ORDER BY SUM(x)", "$a LIMIT 1 UNION ALL $b",
+        "$a UNION ALL SELECT SUM(x), COUNT(*) FROM t",
+        "$a UNION ALL SELECT k, COUNT(*), COUNT(x) FROM t GROUP BY k"
+    ] {
+        assert (try parse_query(invalid)).is_err()
+    }
+}
+
+test "UNION ALL validates eliminated inputs and rejects a failed task in a shared slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("union-errors-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = tmp.join("one.parquet")?
+        let file = sample_parquet("k", [1, 2, 1], "x", [3, -4, 3])
+        let bytes = std.bytes.Bytes.into_vec(move file)
+        std.sys.Fs.write(path, bytes)?
+        let a = "SELECT COUNT(*) AS n FROM readings"
+        let b = "SELECT SUM(x) FROM readings"
+        let bad = "SELECT SUM(missing) FROM readings WHERE x > 0 AND x < 0"
+        for suffix in ["", " LIMIT 0"] {
+            let .Err(error) = try physical_plan(tmp.path(), "$a UNION ALL $bad$suffix", 1, 1)
+                else { assert false; return }
+            assert error.message.contains("missing")
+        }
+        let physical = physical_plan(tmp.path(), "$a UNION ALL $b UNION ALL $a ORDER BY n", 1, 1)?
+        assert physical.explain().contains("t0:[c0, c1, c2]")
+        std.sys.Fs.write(path, b"invalid")?
+        let .Err(error) = try physical.execute([]) else { assert false; return }
+        assert error.message.contains("one.parquet")
+        std.sys.Fs.write(path, bytes)?
+        let result = physical.execute([])?
+        assert result.scans == 3
+        assert format_rows(result.rows, physical.logical) == "2\n3\n3"
+    }
+}
+
+test "empty union inputs preserve one identity without silently discarding a required width" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("union-empty-hints-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("k", [1, -1, 3], "x", [3, 4, 5], [1, 2], true)
+        std.sys.Fs.write(tmp.join("one.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let sql = "SELECT COUNT(*) AS n FROM t WHERE x < 0 AND x >= 0 UNION ALL SELECT COUNT(*) FROM t ORDER BY n"
+        let .Union(request) = parse_query(sql)? else { assert false; return }
+        let options = PlannerConfig { workers: 2, bytes_per_task: 1 }
+        let one = TaskCountHint { soft: .Some(1.0) }
+        for impossible in [TaskCountHint { hard: .Some(2) }, TaskCountHint { min: .Some(2) }] {
+            request.task_counts = [impossible, one]
+            assert (try prepare_union(tmp.path(), request, options)).is_err()
+        }
+        request.task_counts = [TaskCountHint { hard: .Some(1) }, one]
+        let p = prepare_union(tmp.path(), request, options)?
+        let result = p.execute([])?
+        assert result.scans == 1 && format_rows(result.rows, p.logical) == "0\n3"
+    }
+}

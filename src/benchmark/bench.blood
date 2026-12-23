@@ -96,6 +96,12 @@ priv fn benchmark(dir: str, endpoints: Vec<std.sys.SocketAddr>, reps: u64, scale
     for q in 0..queries.len() {
         let name = queries[q].name
         let sql = queries[q].sql
+        // A grouped workload needs a stable order for full TSV equality.
+        // Validate before starting any engine or collecting timing samples.
+        let plan = parse_sql(sql) catch { SqlError { message } => fail BenchError { message: "$name: $message" } }
+        if !plan.group_by.is_empty() && plan.order.is_empty() {
+            fail BenchError { message: "$name needs ORDER BY for cross-engine result comparison" }
+        }
         let expected = ""
         let blocks = std.num.min(reps, engines.len())
         let timings: Vec<Vec<u64>> = Vec.filled(widths.len() * engines.len(), [])

@@ -18,36 +18,40 @@ priv fn shuffle(stage: StagePlan, count: u64, move replies: Vec<Reply>) -> Vec<T
     tasks
 }
 
+priv fn run_task(dir: str, task: Task, endpoints: Vec<std.sys.SocketAddr>, start: u64) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if endpoints.is_empty() { return execute_task(dir, task) }
+    let request = encode_task_checked(task) catch {
+        RpcError { message } => return Reply { error: message }
+    }
+    let answer = if endpoints.len() == 1 { try rpc(endpoints[0], request) }
+        else { try routed_rpc(endpoints, start, request) }
+    match answer {
+        .Err(e) => Reply { error: e.message.clone() },
+        .Ok(text) => decode_reply(text) ?? Reply { error: "invalid worker reply" },
+    }
+}
+
+priv fn validate_reply(stage: StagePlan, reply: Reply) fails { QueryError } {
+    let plan = stage.expressions
+    if !reply.error.is_empty() { fail QueryError { message: reply.error.clone() } }
+    if stage.operator == .GroupedCount && stage.mode == .Partial {
+        if !reply.rows.is_empty() { fail QueryError { message: "unexpected row block" } }
+    } else if !reply.counts.is_empty() { fail QueryError { message: "unexpected count block" } }
+    if plan.group_by.is_empty() && reply.rows.len() != 1 { fail QueryError { message: "expected one global aggregate" } }
+    for row in reply.rows {
+        if !valid_state_row(plan, row, stage.mode == .Partial) {
+            fail QueryError { message: "invalid aggregate state in worker reply" }
+        }
+    }
+}
+
 priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u64) -> Vec<Reply>
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let indexes: Vec<u64> = []
     for i in 0..tasks.len() { indexes.push(i) }
-    let replies: Vec<Reply> = std.tasks.par_map(indexes) { i =>
-        if endpoints.is_empty() { return execute_task(dir, tasks[i]) }
-        let request = encode_task_checked(tasks[i]) catch {
-            RpcError { message } => return Reply { error: message }
-        }
-        let answer = if endpoints.len() == 1 { try rpc(endpoints[0], request) }
-            else { try routed_rpc(endpoints, offset + i, request) }
-        match answer {
-            .Err(e) => Reply { error: e.message.clone() },
-            .Ok(text) => decode_reply(text) ?? Reply { error: "invalid worker reply for task $i" },
-        }
-    }
-    let stage = tasks[0].stage
-    let plan = stage.expressions
-    for reply in replies {
-        if !reply.error.is_empty() { fail QueryError { message: reply.error.clone() } }
-        if stage.operator == .GroupedCount && stage.mode == .Partial {
-            if !reply.rows.is_empty() { fail QueryError { message: "unexpected row block" } }
-        } else if !reply.counts.is_empty() { fail QueryError { message: "unexpected count block" } }
-        if plan.group_by.is_empty() && reply.rows.len() != 1 { fail QueryError { message: "expected one global aggregate" } }
-        for row in reply.rows {
-            if !valid_state_row(plan, row, stage.mode == .Partial) {
-                fail QueryError { message: "invalid aggregate state in worker reply" }
-            }
-        }
-    }
+    let replies: Vec<Reply> = std.tasks.par_map(indexes) { i => run_task(dir, tasks[i], endpoints, offset + i) }
+    for i in 0..replies.len() { validate_reply(tasks[i].stage, replies[i])? }
     replies
 }
 
@@ -107,21 +111,36 @@ pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, parallelism: u64, sql
 /// when endpoints is empty. The caller may reuse the plan across executions.
 pub fn PhysicalPlan.execute(physical: PhysicalPlan, endpoints: Vec<std.sys.SocketAddr>) -> QueryRows
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
-    let plan = physical.logical
-    if physical.exchange is .Empty {
-        // Global COUNT returns zero even with no input. SUM, MIN and MAX
-        // retain NULL, while grouped aggregates start without any rows.
-        if plan.limit == 0 || !plan.group_by.is_empty() { return QueryRows { rows: [] } }
-        let g = Groups.new(plan)
-        return QueryRows { rows: move g.rows }
-    }
-    let scans = physical.tasks.len()
-    let offset = if endpoints.is_empty() { 0 } else { std.sys.Clock.now() % endpoints.len() }
-    // Wall times at the coordinator include waiting for all tasks in each
-    // stage. TCP encoding and transfer belong to the dispatch that does them.
+    let result = execute_stages(physical, endpoints)?
+    apply_offset(mut result.rows, physical.offset)
+    result
+}
+
+priv fn execute_stages(physical: PhysicalPlan, endpoints: Vec<std.sys.SocketAddr>) -> QueryRows
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    if physical.exchange is .Empty { return empty_aggregate(physical.logical) }
+    let query_id = if endpoints.is_empty() { 0 } else { std.sys.Clock.now() }
+    let offset = stage_contiguous_rand_offset(query_id, 0, 0, endpoints.len()) ?? 0
+    if physical.exchange is .Union(union) { return execute_union(union, physical.logical, endpoints, query_id, offset)? }
+    // Wall time includes waiting for all tasks in a stage and TCP transfers.
     let start = std.sys.Clock.now()
     let parts = dispatch(physical.dir, physical.tasks, endpoints, offset)?
-    let scan_ns = std.sys.Clock.now() - start
+    let reducer_offset = stage_contiguous_rand_offset(query_id, 1, 0, endpoints.len()) ?? 0
+    finish_aggregate(physical, endpoints, reducer_offset, move parts, std.sys.Clock.now() - start)?
+}
+
+priv fn empty_aggregate(plan: Plan) -> QueryRows {
+    // A global aggregate on an empty input still produces its identity row.
+    if plan.limit == 0 || !plan.group_by.is_empty() { return QueryRows { rows: [] } }
+    let g = Groups.new(plan)
+    QueryRows { rows: move g.rows }
+}
+
+priv fn finish_aggregate(physical: PhysicalPlan, endpoints: Vec<std.sys.SocketAddr>, reducer_offset: u64,
+                         move parts: Vec<Reply>, scan_ns: u64) -> QueryRows
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    let plan = physical.logical
+    let scans = physical.tasks.len()
     let partial_rows: u64 = 0
     for part in parts { partial_rows += part.rows.len() + part.counts.len() }
     let reducers: u64 = 0
@@ -142,7 +161,7 @@ pub fn PhysicalPlan.execute(physical: PhysicalPlan, endpoints: Vec<std.sys.Socke
         let merging = std.sys.Clock.now()
         partition_ns = merging - partitioning
         reducers = partitions.len()
-        let reduced = dispatch(physical.dir, partitions, endpoints, offset + 1)?
+        let reduced = dispatch(physical.dir, partitions, endpoints, reducer_offset)?
         rows = collect_partitions(move reduced, plan)
         merge_ns = std.sys.Clock.now() - merging
     }

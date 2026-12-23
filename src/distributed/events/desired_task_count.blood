@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0, src/events/desired_task_count.rs.
+// Blood accepts f64 estimates directly and checks u64 bounds in place of
+// Rust's NonZeroUsize. Handler registration requires an ExecutionPlan tree
+// and is separate from the estimate and restriction logic below.
+namespace bloodfusion
+
+@derive(Copy, Eq)
+priv enum TaskCountRestriction { None, Exact(u64), Min(u64), Max(u64), Range(u64, u64) }
+
+priv fn bounded_tasks(lo: u64, hi: u64) -> TaskCountRestriction {
+    if lo == hi { .Exact(lo) } else { .Range(lo, hi) }
+}
+
+// Intersect restrictions independently of the soft estimates. Retain a
+// single bound when the other side is unconstrained, even at 1 or u64.MAX.
+priv fn TaskCountRestriction.merge(a: TaskCountRestriction, b: TaskCountRestriction) -> TaskCountRestriction
+    fails { QueryError } {
+    match (a, b) {
+        (.None, other) | (other, .None) => other,
+        (.Exact(x), .Exact(y)) => {
+            if x != y { fail QueryError { message: "Incompatible exact task counts $x and $y" } }
+            .Exact(x)
+        }
+        (.Min(x), .Min(y)) => .Min(std.num.max(x, y)),
+        (.Max(x), .Max(y)) => .Max(std.num.min(x, y)),
+        (.Exact(n), .Min(lo)) | (.Min(lo), .Exact(n)) => {
+            if n < lo { fail QueryError { message: "Exact task count $n is below the required minimum $lo" } }
+            .Exact(n)
+        }
+        (.Exact(n), .Max(hi)) | (.Max(hi), .Exact(n)) => {
+            if n > hi { fail QueryError { message: "Exact task count $n is above the required maximum $hi" } }
+            .Exact(n)
+        }
+        (.Exact(n), .Range(lo, hi)) | (.Range(lo, hi), .Exact(n)) => {
+            if n < lo || n > hi {
+                fail QueryError { message: "Exact task count $n is outside of the required range $lo..=$hi" }
+            }
+            .Exact(n)
+        }
+        (.Range(lo, hi), .Min(n)) | (.Min(n), .Range(lo, hi)) => {
+            if n > hi { fail QueryError { message: "Minimum task count $n is above the required maximum $hi" } }
+            bounded_tasks(std.num.max(n, lo), hi)
+        }
+        (.Range(lo, hi), .Max(n)) | (.Max(n), .Range(lo, hi)) => {
+            if n < lo { fail QueryError { message: "Maximum task count $n is below the required minimum $lo" } }
+            bounded_tasks(lo, std.num.min(n, hi))
+        }
+        (.Min(lo), .Max(hi)) | (.Max(hi), .Min(lo)) => {
+            if lo > hi { fail QueryError { message: "Minimum task count $lo is above the required maximum $hi" } }
+            bounded_tasks(lo, hi)
+        }
+        (.Range(lo, hi), .Range(x, y)) => {
+            if lo > y || x > hi {
+                fail QueryError { message: "Incompatible task count ranges of $lo..=$hi and $x..=$y" }
+            }
+            bounded_tasks(std.num.max(lo, x), std.num.min(hi, y))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct TaskCountAnnotation {
+    priv estimate: f64
+    priv restriction: TaskCountRestriction
+}
+
+priv fn nonzero_tasks(n: u64) -> u64 fails { QueryError } {
+    if n == 0 { fail QueryError { message: "Task count must be nonzero" } }
+    n
+}
+
+pub fn TaskCountAnnotation.soft(soft: f64) -> TaskCountAnnotation {
+    TaskCountAnnotation { estimate: soft, restriction: .None }
+}
+
+pub fn TaskCountAnnotation.exact(n: u64, soft: f64) -> TaskCountAnnotation fails { QueryError } {
+    TaskCountAnnotation { estimate: soft, restriction: .Exact(nonzero_tasks(n)?) }
+}
+
+pub fn TaskCountAnnotation.min(n: u64, soft: f64) -> TaskCountAnnotation fails { QueryError } {
+    TaskCountAnnotation { estimate: soft, restriction: .Min(nonzero_tasks(n)?) }
+}
+
+pub fn TaskCountAnnotation.max(n: u64, soft: f64) -> TaskCountAnnotation fails { QueryError } {
+    TaskCountAnnotation { estimate: soft, restriction: .Max(nonzero_tasks(n)?) }
+}
+
+pub fn TaskCountAnnotation.try_range(min: u64, max: u64, soft: f64) -> TaskCountAnnotation fails { QueryError } {
+    nonzero_tasks(min)?
+    nonzero_tasks(max)?
+    if min > max {
+        fail QueryError { message: "Task count range minimum $min must be less than or equal to its maximum $max" }
+    }
+    TaskCountAnnotation { estimate: soft, restriction: bounded_tasks(min, max) }
+}
+
+pub fn TaskCountAnnotation.get_soft(a: TaskCountAnnotation) -> f64 { a.estimate }
+
+pub fn TaskCountAnnotation.get_exact(a: TaskCountAnnotation) -> Option<u64> {
+    if a.restriction is .Exact(n) { return .Some(n) }
+    .None
+}
+
+pub fn TaskCountAnnotation.get_min(a: TaskCountAnnotation) -> Option<u64> {
+    match a.restriction {
+        .Exact(n) | .Min(n) | .Range(n, _) => .Some(n),
+        _ => .None,
+    }
+}
+
+pub fn TaskCountAnnotation.get_max(a: TaskCountAnnotation) -> Option<u64> {
+    match a.restriction {
+        .Exact(n) | .Max(n) | .Range(_, n) => .Some(n),
+        _ => .None,
+    }
+}
+
+// Rust's float-to-usize cast saturates. Handle NaN and values at or above
+// 2^64 explicitly before Blood converts the finite, rounded estimate.
+pub fn TaskCountAnnotation.as_usize(a: TaskCountAnnotation) -> u64 {
+    let tasks = if std.f64.is_nan(a.estimate) || a.estimate <= 1.0 { 1u64 }
+        else if a.estimate >= std.u64.MAX.to_f64() { std.u64.MAX }
+        else { std.f64.ceil(a.estimate).to_u64() }
+    match a.restriction {
+        .None => tasks,
+        .Exact(n) => n,
+        .Min(n) => std.num.max(tasks, n),
+        .Max(n) => std.num.min(tasks, n),
+        .Range(lo, hi) => std.num.clamp(tasks, lo, hi),
+    }
+}
+
+pub fn TaskCountAnnotation.into_sealed(a: TaskCountAnnotation) -> TaskCountAnnotation {
+    TaskCountAnnotation { estimate: a.estimate, restriction: .Exact(a.as_usize()) }
+}
+
+pub fn TaskCountAnnotation.merge(a: TaskCountAnnotation, other: TaskCountAnnotation) -> TaskCountAnnotation
+    fails { QueryError } {
+    TaskCountAnnotation {
+        estimate: std.f64.max(a.estimate, other.estimate),
+        restriction: a.restriction.merge(other.restriction)?,
+    }
+}
+
+@derive(Copy)
+pub struct DesiredTaskCountEventResponse { pub task_count: TaskCountAnnotation }
+
+pub fn DesiredTaskCountEventResponse.soft(soft: f64) -> DesiredTaskCountEventResponse {
+    DesiredTaskCountEventResponse { task_count: TaskCountAnnotation.soft(soft) }
+}
+
+pub fn DesiredTaskCountEventResponse.exact(n: u64, soft: f64) -> DesiredTaskCountEventResponse fails { QueryError } {
+    DesiredTaskCountEventResponse { task_count: TaskCountAnnotation.exact(n, soft)? }
+}
+
+pub fn DesiredTaskCountEventResponse.min(n: u64, soft: f64) -> DesiredTaskCountEventResponse fails { QueryError } {
+    DesiredTaskCountEventResponse { task_count: TaskCountAnnotation.min(n, soft)? }
+}
+
+pub fn DesiredTaskCountEventResponse.max(n: u64, soft: f64) -> DesiredTaskCountEventResponse fails { QueryError } {
+    DesiredTaskCountEventResponse { task_count: TaskCountAnnotation.max(n, soft)? }
+}
+
+pub fn DesiredTaskCountEventResponse.try_range(min: u64, max: u64, soft: f64) -> DesiredTaskCountEventResponse
+    fails { QueryError } {
+    DesiredTaskCountEventResponse { task_count: TaskCountAnnotation.try_range(min, max, soft)? }
+}
+
+pub fn DesiredTaskCountEventResponse.exactly_one() -> DesiredTaskCountEventResponse {
+    DesiredTaskCountEventResponse { task_count: TaskCountAnnotation { estimate: 0.0, restriction: .Exact(1) } }
+}
+
+pub fn DesiredTaskCountEventResponse.unbounded() -> DesiredTaskCountEventResponse {
+    DesiredTaskCountEventResponse.soft(std.f64.MAX)
+}
+
+// Rust's Debug implementation appears in plan snapshots.
+impl std.Show for TaskCountAnnotation {
+    fn show(a: TaskCountAnnotation, mut out: str) {
+        out.push("TaskCountAnnotation: soft=${std.text.fmt_f64_fixed(a.estimate, 2)}")
+        match a.restriction {
+            .None => (),
+            .Exact(n) => out.push(", exact=$n"),
+            .Min(n) => out.push(", min=$n"),
+            .Max(n) => out.push(", max=$n"),
+            .Range(lo, hi) => out.push(", range=$lo..=$hi"),
+        }
+    }
+}

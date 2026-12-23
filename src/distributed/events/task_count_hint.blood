@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bounds follow datafusion-distributed 6.0.0, src/codec/distributed_codec.rs,
+// parse_task_count_annotation. The typed API supplies the fields directly,
+// without a protobuf or a worker round trip.
+namespace bloodfusion
+
+/// Optional per-input sizing for UNION ALL. A missing soft estimate requests
+/// all available capacity. A zero estimate contributes no soft load. Hard
+/// counts must also satisfy the specified lower and upper bounds.
+@derive(Copy)
+pub struct TaskCountHint {
+    pub soft: Option<f64> = .None
+    pub min: Option<u64> = .None
+    pub max: Option<u64> = .None
+    pub hard: Option<u64> = .None
+}
+
+priv fn parse_task_count_annotation(value: TaskCountHint) -> TaskCountAnnotation fails { QueryError } {
+    let response = if value.soft is .Some(soft) {
+        if !std.f64.is_finite(soft) || soft < 0.0 {
+            fail QueryError { message: "task count estimate must be finite and nonnegative" }
+        }
+        DesiredTaskCountEventResponse.soft(soft)
+    } else { DesiredTaskCountEventResponse.unbounded() }
+    let soft = response.task_count.get_soft()
+    let bounded = match (value.min, value.max) {
+        (.Some(lo), .Some(hi)) => DesiredTaskCountEventResponse.try_range(lo, hi, soft)?,
+        (.Some(lo), .None) => DesiredTaskCountEventResponse.min(lo, soft)?,
+        (.None, .Some(hi)) => DesiredTaskCountEventResponse.max(hi, soft)?,
+        (.None, .None) => response,
+    }
+    if value.hard is .Some(n) {
+        return bounded.task_count.merge(DesiredTaskCountEventResponse.exact(n, soft)?.task_count)?
+    }
+    bounded.task_count
+}

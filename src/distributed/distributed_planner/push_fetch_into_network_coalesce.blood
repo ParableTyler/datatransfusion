@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/distributed_planner/push_fetch_into_network_coalesce.rs.
+// Blood's planner applies the GlobalLimitExec rule at its aggregate and union
+// boundaries. MAX represents both absent fetch and checked_add overflow.
+namespace bloodfusion
+
+priv fn fetch_required_from_child(skip: u64, fetch: u64) -> u64 {
+    skip.saturating_add(fetch)
+}
+
+// Only the coordinator discards rows, after completing the global ordering.
+// Move the retained suffix in place, keeping each row's allocated buffers.
+priv fn apply_offset(mut rows: Vec<Row>, skip: u64) {
+    if skip != 0 { rows.drop_front(std.num.min(skip, rows.len())) }
+}

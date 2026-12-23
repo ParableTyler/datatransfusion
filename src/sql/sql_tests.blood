@@ -99,3 +99,29 @@ test "distinct expressions use their own input, output alias and ordering positi
     assert p.order[0].index == 3 && p.order[1].index == 4 && p.order[2].index == 1
     validate_logical(p)?
 }
+
+test "OFFSET belongs to the outer query with or without a finite LIMIT" {
+    let no_skip = parse_sql("SELECT COUNT(*) FROM readings LIMIT 7")?
+    assert no_skip.limit == 7 && no_skip.offset == 0
+    let p = parse_sql("SELECT k, SUM(v) AS s FROM readings GROUP BY k ORDER BY s DESC, k LIMIT 10 OFFSET 100;")?
+    assert p.limit == 10 && p.offset == 100 && p.order.len() == 2
+    let only = parse_sql("select count(*) from readings oFfSeT 18446744073709551615")?
+    assert only.offset == std.u64.MAX && only.limit == std.u64.MAX
+    let zero = parse_sql("select count(*) from readings limit 0 offset 0")?
+    assert zero.limit == 0 && zero.offset == 0
+    let .Union(u) = parse_query("SELECT COUNT(*) AS n FROM a UNION ALL SELECT SUM(x) FROM b ORDER BY n LIMIT 2 OFFSET 3")?
+        else { assert false; return }
+    assert u.order.len() == 1 && u.limit == 2 && u.offset == 3
+    for input in u.inputs {
+        assert input.order.is_empty() && input.limit == std.u64.MAX && input.offset == 0
+    }
+}
+
+test "OFFSET rejects invalid counts, repeated clauses and branch-local pagination" {
+    let sql = "SELECT COUNT(*) FROM measurements"
+    for suffix in ["OFFSET", "OFFSET -1", "OFFSET 1.5", "OFFSET x", "OFFSET 18446744073709551616",
+                   "OFFSET 1 OFFSET 2", "LIMIT 5 OFFSET 1 LIMIT 3", "OFFSET 1 LIMIT 2",
+                   "OFFSET 1 UNION ALL SELECT COUNT(*) FROM more", "UNION ALL SELECT COUNT(*) FROM more OFFSET -1"] {
+        assert (try parse_query("$sql $suffix")).is_err()
+    }
+}

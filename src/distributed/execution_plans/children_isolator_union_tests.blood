@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+// Ported from datafusion-distributed 6.0.0,
+// src/execution_plans/children_isolator_union.rs, mod tests.
+namespace bloodfusion
+
+priv fn assigned(child_index: u64, task_index: u64 = 0, task_count: u64 = 1) -> ChildTask {
+    ChildTask { child_index, context: DistributedTaskContext { task_index, task_count } }
+}
+
+test "equal union weights share one or two slots and isolate with three" {
+    let one = TaskCountAnnotation.soft(1.0)
+    let children: Vec<TaskCountAnnotation> = [one, one, one]
+    assert split_children(children, 3)? == [[assigned(0)], [assigned(1)], [assigned(2)]]
+    assert split_children(children, 2)? == [[assigned(0), assigned(2)], [assigned(1)]]
+    assert split_children(children, 1)? == [[assigned(0), assigned(1), assigned(2)]]
+}
+
+test "weighted children use largest remainders then pack zero shares" {
+    let children: Vec<TaskCountAnnotation> = [
+        TaskCountAnnotation.soft(1.0), TaskCountAnnotation.soft(2.0), TaskCountAnnotation.soft(3.0)
+    ]
+    assert split_children(children, 6)? == [
+        [assigned(0)], [assigned(1, 0, 2)], [assigned(1, 1, 2)],
+        [assigned(2, 0, 3)], [assigned(2, 1, 3)], [assigned(2, 2, 3)]
+    ]
+    assert split_children(children, 5)? == [
+        [assigned(0)], [assigned(1, 0, 2)], [assigned(1, 1, 2)], [assigned(2, 0, 2)], [assigned(2, 1, 2)]
+    ]
+    assert split_children(children, 4)? == [
+        [assigned(0)], [assigned(1)], [assigned(2, 0, 2)], [assigned(2, 1, 2)]
+    ]
+    assert split_children(children, 3)? == [[assigned(0)], [assigned(1)], [assigned(2)]]
+    assert split_children(children, 2)? == [[assigned(1), assigned(0)], [assigned(2)]]
+    assert split_children(children, 1)? == [[assigned(2), assigned(0), assigned(1)]]
+}
+
+test "budgets above total weight favor the larger remainder then lower child index" {
+    let one = TaskCountAnnotation.soft(1.0)
+    assert split_children([one, one], 3)? == [[assigned(0, 0, 2)], [assigned(0, 1, 2)], [assigned(1)]]
+    assert split_children([one, one], 5)? == [
+        [assigned(0, 0, 3)], [assigned(0, 1, 3)], [assigned(0, 2, 3)], [assigned(1, 0, 2)], [assigned(1, 1, 2)]
+    ]
+    assert split_children([one, TaskCountAnnotation.soft(2.0)], 4)? == [
+        [assigned(0)], [assigned(1, 0, 3)], [assigned(1, 1, 3)], [assigned(1, 2, 3)]
+    ]
+}
+
+test "zero-share children round robin over occupied slots without taking a heavy child's slots" {
+    let one = TaskCountAnnotation.soft(1.0)
+    assert split_children([TaskCountAnnotation.soft(10.0), one, one], 3)? == [
+        [assigned(0, 0, 3), assigned(1)], [assigned(0, 1, 3), assigned(2)], [assigned(0, 2, 3)]
+    ]
+}
+
+test "exact union counts allow unused slots, growth by siblings and shared slots" {
+    let one = TaskCountAnnotation.soft(1.0)
+    let exact_one = TaskCountAnnotation.exact(1, 1.0)?
+    let exact_two = TaskCountAnnotation.exact(2, 2.0)?
+    let tiny = TaskCountAnnotation.exact(1, 0.0001)?
+    assert split_children([exact_one, exact_one], 3)? == [[assigned(0)], [assigned(1)], []]
+    assert split_children([tiny, tiny, tiny], 1)? == [[assigned(0), assigned(1), assigned(2)]]
+    assert split_children([exact_one, one], 3)? == [[assigned(0)], [assigned(1, 0, 2)], [assigned(1, 1, 2)]]
+    assert split_children([exact_two, one, one], 6)? == [
+        [assigned(0, 0, 2)], [assigned(0, 1, 2)], [assigned(1, 0, 2)],
+        [assigned(1, 1, 2)], [assigned(2, 0, 2)], [assigned(2, 1, 2)]
+    ]
+    assert split_children([exact_two, exact_one], 3)? == [[assigned(0, 0, 2)], [assigned(0, 1, 2)], [assigned(1)]]
+    assert split_children([TaskCountAnnotation.soft(2.0), TaskCountAnnotation.exact(1, 0.0)?], 2)? == [
+        [assigned(0, 0, 2), assigned(1)], [assigned(0, 1, 2)]
+    ]
+    for sibling in [TaskCountAnnotation.soft(10.0), exact_two] {
+        assert split_children([exact_two, sibling], 3)? == [
+            [assigned(0, 0, 2), assigned(1, 1, 2)], [assigned(0, 1, 2)], [assigned(1, 0, 2)]
+        ]
+    }
+}
+
+test "zero weights divide flexible capacity after subtracting exact counts" {
+    let zero = TaskCountAnnotation.soft(0.0)
+    assert split_children([zero, zero, zero], 3)? == [[assigned(0)], [assigned(1)], [assigned(2)]]
+    assert split_children([zero, TaskCountAnnotation.exact(1, 0.0)?, zero], 4)? == [
+        [assigned(0, 0, 2)], [assigned(0, 1, 2)], [assigned(1)], [assigned(2)]
+    ]
+}
+
+test "union minima allow sharing and growth" {
+    assert split_children([TaskCountAnnotation.min(2, 0.0)?, TaskCountAnnotation.soft(4.0)], 4)? == [
+        [assigned(0, 0, 2), assigned(1, 2, 4)], [assigned(0, 1, 2), assigned(1, 3, 4)],
+        [assigned(1, 0, 4)], [assigned(1, 1, 4)]
+    ]
+    assert split_children([TaskCountAnnotation.min(2, 4.0)?, TaskCountAnnotation.soft(2.0)], 6)? == [
+        [assigned(0, 0, 4)], [assigned(0, 1, 4)], [assigned(0, 2, 4)], [assigned(0, 3, 4)],
+        [assigned(1, 0, 2)], [assigned(1, 1, 2)]
+    ]
+}
+
+test "maximums release slots until every child is capped" {
+    for (a, b) in [(9.0f64, 1.0f64), (0.0, 0.0)] {
+        assert split_children([TaskCountAnnotation.max(1, a)?, TaskCountAnnotation.soft(b)], 4)? == [
+            [assigned(0)], [assigned(1, 0, 3)], [assigned(1, 1, 3)], [assigned(1, 2, 3)]
+        ]
+    }
+    let capped = TaskCountAnnotation.max(1, 1.0)?
+    assert split_children([capped, capped], 4)? == [[assigned(0)], [assigned(1)], [], []]
+}
+
+test "union ranges retain, lower or raise the proportional share" {
+    for first in [TaskCountAnnotation.try_range(2, 4, 1.0)?, TaskCountAnnotation.try_range(2, 3, 9.0)?] {
+        assert split_children([first, TaskCountAnnotation.soft(1.0)], 6)? == [
+            [assigned(0, 0, 3)], [assigned(0, 1, 3)], [assigned(0, 2, 3)],
+            [assigned(1, 0, 3)], [assigned(1, 1, 3)], [assigned(1, 2, 3)]
+        ]
+    }
+    assert split_children([TaskCountAnnotation.try_range(2, 3, 1.0)?, TaskCountAnnotation.soft(9.0)], 6)? == [
+        [assigned(0, 0, 2), assigned(1, 4, 5)], [assigned(0, 1, 2)], [assigned(1, 0, 5)],
+        [assigned(1, 1, 5)], [assigned(1, 2, 5)], [assigned(1, 3, 5)]
+    ]
+}
+
+test "invalid union weights and task requirements fail before allocating" {
+    let one = TaskCountAnnotation.soft(1.0)
+    assert (try split_children([one], 0)).is_err()
+    assert (try split_children([], 1)).is_err()
+    let .Err(minimum) = try split_children([TaskCountAnnotation.min(2, 1.0)?], 1) else { assert false; return }
+    assert minimum.message.contains("requires at least 2 tasks")
+    let .Err(exact) = try split_children([TaskCountAnnotation.exact(3, 3.0)?, one], 2) else { assert false; return }
+    assert exact.message.contains("requires 3 tasks")
+    let .Err(negative) = try split_children([one, TaskCountAnnotation.soft(-1.0), one], 3) else { assert false; return }
+    assert negative.message.contains("negative")
+    for value in [std.f64.NAN, std.f64.INFINITY] {
+        let .Err(bad) = try split_children([one, TaskCountAnnotation.soft(value)], 2) else { assert false; return }
+        assert bad.message.contains("non-finite")
+    }
+}
+
+test "union child widths survive mixed restrictions and reconstruction" {
+    // Running example from the upstream implementation.
+    let tasks = split_children([
+        TaskCountAnnotation.max(1, 4.0)?, TaskCountAnnotation.min(1, 2.0)?,
+        TaskCountAnnotation.exact(1, 0.0)?, TaskCountAnnotation.soft(0.0)
+    ], 4)?
+    assert tasks == [[assigned(0), assigned(3)], [assigned(1, 0, 2)], [assigned(1, 1, 2)], [assigned(2)]]
+    assert child_task_counts(tasks, 4)? == [1, 2, 1, 1]
+    assert child_task_counts([[assigned(1, 0, 2)], [assigned(1)]], 3)? == [0, 2, 0]
+    assert (try child_task_counts(tasks, 3)).is_err()
+    assert (try child_task_counts([[assigned(0, 1, 1)]], 1)).is_err()
+    assert (try child_task_counts([], std.u64.MAX)).is_err()
+    assert (try split_children([TaskCountAnnotation.soft(1.0)], std.u64.MAX)).is_err()
+}
+
+test "union refill recomputes deficits and all-zero exact counts can oversubscribe" {
+    let zero = TaskCountAnnotation.soft(0.0)
+    let capped = TaskCountAnnotation.max(1, 100.0)?
+    assert child_task_counts(split_children([capped, zero, zero], 6)?, 3)? == [1, 3, 2]
+    let exact = TaskCountAnnotation.exact(2, 0.0)?
+    assert split_children([exact, exact, zero], 2)? == [
+        [assigned(0, 0, 2), assigned(1, 0, 2), assigned(2)], [assigned(0, 1, 2), assigned(1, 1, 2)]
+    ]
+}
+
+test "finite union weights can overflow a naive sum or product" {
+    let huge = TaskCountAnnotation.soft(std.f64.MAX)
+    let half = TaskCountAnnotation.soft(std.f64.MAX / 2.0)
+    assert child_task_counts(split_children([huge, half], 6)?, 2)? == [4, 2]
+    assert child_task_counts(split_children([huge], 3)?, 1)? == [3]
+}
+
+// Rank exact fractional parts by integer comparison. A power-of-two total
+// makes every share exactly representable, including ties.
+test "unconstrained union widths match integer largest-remainder apportionment" {
+    for a in 0..17 {
+        for b in 0..(17 - a) {
+            let weights: Vec<u64> = [a, b, 16 - a - b]
+            let children = weights.map { weight => TaskCountAnnotation.soft(weight.to_f64()) }
+            for budget in 1..17 {
+                let widths = child_task_counts(split_children(children, budget)?, 3)?
+                let leftover = budget - budget * a / 16 - budget * b / 16 - budget * weights[2] / 16
+                for i in 0..3 {
+                    let rem = budget * weights[i] % 16
+                    let ahead: u64 = 0
+                    for j in 0..3 {
+                        let other = budget * weights[j] % 16
+                        if other > rem || (other == rem && j < i) { ahead += 1 }
+                    }
+                    let rounded = budget * weights[i] / 16 + (if ahead < leftover { 1 } else { 0 })
+                    assert widths[i] == std.num.max(1, rounded)
+                }
+            }
+        }
+    }
+}
+
+test "each union child context is scheduled once within its bounds" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..40 {
+        let budget = rng.range_u64(1, 17)
+        let n = rng.range_u64(1, 17)
+        let children: Vec<TaskCountAnnotation> = []
+        for _ in 0..n {
+            let lo = rng.range_u64(1, budget + 1)
+            let hi = rng.range_u64(lo, budget + 5)
+            let weight = rng.range_u64(0, 50).to_f64()
+            let child = match rng.range_u64(0, 5) {
+                0 => TaskCountAnnotation.soft(weight),
+                1 => TaskCountAnnotation.min(lo, weight)?,
+                2 => TaskCountAnnotation.max(hi, weight)?,
+                3 => TaskCountAnnotation.exact(lo, weight)?,
+                _ => TaskCountAnnotation.try_range(lo, hi, weight)?,
+            }
+            children.push(child)
+        }
+        let tasks = split_children(children, budget)?
+        assert tasks.len() == budget && tasks == split_children(children, budget)?
+        let widths = child_task_counts(tasks, n)?
+        let seen: Vec<u64> = Vec.filled(n, 0)
+        let unused = false
+        for task in tasks {
+            let present: u64 = 0
+            if task.is_empty() { unused = true }
+            for item in task {
+                let i = item.child_index
+                assert (present & (1u64 << i)) == 0
+                present |= 1u64 << i
+                assert item.context.task_count == widths[i] && item.context.task_index < widths[i]
+                let bit = 1u64 << item.context.task_index
+                assert (seen[i] & bit) == 0
+                seen[i] |= bit
+            }
+        }
+        for i in 0..n {
+            assert widths[i] >= (children[i].get_min() ?? 1) && widths[i] <= budget
+            assert widths[i] <= (children[i].get_max() ?? budget)
+            if unused { assert children[i].get_max() == .Some(widths[i]) }
+            assert seen[i] == (1u64 << widths[i]) - 1
+        }
+    }
+}

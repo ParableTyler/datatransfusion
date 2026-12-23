@@ -1,0 +1,48 @@
+namespace bloodfusion
+
+// Keep the port index auditable without requiring Rust to build BloodFusion.
+// When the reference is present, check every recorded declaration location.
+test "distributed port mappings name production Blood functions and unique Rust declarations" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var_non_empty("BLOODFUSION_DISTRIBUTED_SRC")
+        let table = std.sys.Fs.read_text("docs/distributed-functions.tsv")?
+        let lines = table.lines()
+        assert lines[0] == "path\tline\tfunction\tcategory\tstatus\tblood_path\tblood_symbol"
+        let ids = Set.new<str>()
+        let rust: Vec<str> = []
+        let previous = ""
+        let mapped = 0u64
+        for i in 1..lines.len() {
+            let fields = lines[i].split("\t")
+            assert fields.len() == 7
+            let path = fields[0]
+            assert (path.starts_with("src/") || path.starts_with("tests/")) && path.ends_with(".rs")
+            assert !path.contains("..")
+            assert ids.insert("$path:${fields[1]}")
+            let line = std.num.parse_u64(fields[1])?
+            assert line > 0
+            if root is .Some(dir) {
+                if path != previous {
+                    rust = std.sys.Fs.read_text(std.path.join(dir, path))?.lines()
+                    previous = path.clone()
+                }
+                let parts = fields[2].split("::")
+                let name = parts[parts.len() - 1]
+                assert line <= rust.len() && rust[line - 1].contains("fn $name")
+            }
+            if fields[4] == "unmapped" {
+                assert fields[5] == "-" && fields[6] == "-"
+                continue
+            }
+            assert fields[4] == "ported" || fields[4] == "adapted" || fields[4] == "partial"
+            let source = fields[5]
+            assert source.starts_with("src/") && !source.contains("..") && source.ends_with(".blood")
+            assert !source.ends_with("_tests.blood") && !source.starts_with("src/benchmark/")
+            let body = std.sys.Fs.read_text(source)?
+            let symbol = fields[6]
+            assert body.contains("fn $symbol(") || body.contains("fn $symbol<")
+            mapped += 1
+        }
+        assert mapped > 0 && ids.len() > mapped
+    }
+}

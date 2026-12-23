@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/events/defaults/file_scan_config.rs.
+namespace bloodfusion
+
+test "round robin fixes file group boundary skew" {
+    let groups = rebalance_round_robin<u64>([0, 1, 2, 3, 4, 5, 6, 7], 5)
+    assert groups == [[0, 5], [1, 6], [2, 7], [3], [4]]
+}
+
+test "round robin pads unused groups" {
+    assert rebalance_round_robin<u64>([10, 20, 30], 5) == [[10], [20], [30], [], []]
+}
+
+test "file task estimator accounts for local partitions without rounding" {
+    let files: Vec<Part> = [Part { name: "a", size: 14 }, Part { name: "b", size: 9 }]
+    assert file_scan_config_desired_task_count(files, 4, 2).task_count.get_soft() == 2.875
+    assert file_scan_config_desired_task_count(files, 0, 0).task_count.as_usize() == 23
+    assert file_scan_config_desired_task_count([], 4, 2).task_count.get_soft() == 0.0
+}

@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/events/defaults/file_scan_config.rs.
+namespace bloodfusion
+
+// Fractional estimates survive until the stage has collected all its
+// children. Do not ceil each scan individually before adding their loads.
+priv fn file_scan_config_desired_task_count(files: Vec<Part>, bytes_per_partition: u64,
+                                             target_partitions: u64) -> DesiredTaskCountEventResponse {
+    let bytes = 0.0
+    for part in files { bytes += part.size.to_f64() }
+    let tasks = bytes / std.num.max(1, bytes_per_partition).to_f64() / std.num.max(1, target_partitions).to_f64()
+    DesiredTaskCountEventResponse.soft(tasks)
+}
+
+// Files in group i are read in listing order. Keep empty groups when a
+// caller explicitly requests more partitions than files.
+priv fn rebalance_round_robin<T: std.Clone>(items: Vec<T>, target_groups: u64) -> Vec<Vec<T>> {
+    let groups: Vec<Vec<T>> = []
+    for _ in 0..target_groups { groups.push([]) }
+    for i in 0..items.len() { groups[i % target_groups].push(items[i].clone()) }
+    groups
+}

@@ -1,0 +1,10 @@
+namespace bloodfusion
+
+// datafusion-distributed 6.0.0, src/stage.rs, format_tasks_for_stage_*.
+test "non-hash stages count every task slice" {
+    assert format_tasks_for_stage(2, 3, false) == "tasks=2, partitions=6"
+}
+
+test "hash stages share the same partition range across tasks" {
+    assert format_tasks_for_stage(3, 8, true) == "tasks=3, partitions=8"
+}

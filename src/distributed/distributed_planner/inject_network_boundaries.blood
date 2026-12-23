@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/distributed_planner/inject_network_boundaries.rs.
+// The ChildrenIsolatorUnionExec arms of _inject_network_boundaries and
+// propagate_task_count_until_network_boundaries, for aggregate inputs.
+namespace bloodfusion
+
+priv fn union_task_count(children: Vec<TaskCountAnnotation>) -> TaskCountAnnotation fails { QueryError } {
+    let load = 0.0
+    let minimum: u64 = 0
+    for child in children {
+        load += if child.get_max() is .Some(cap) { std.f64.min(child.get_soft(), cap.to_f64()) }
+            else { child.get_soft() }
+        if child.get_min() is .Some(n) { minimum = std.num.max(minimum, n) }
+    }
+    if minimum == 0 { return TaskCountAnnotation.soft(load) }
+    TaskCountAnnotation.min(minimum, load)?
+}
+
+/// Prepare aggregate inputs for UNION ALL. Each branch uses a disjoint
+/// set of ranges within its own scan. Different branches can read the same
+/// ranges and produce identical rows. Only completed rows cross the union.
+pub fn prepare_union(dir: str, logical: UnionPlan, options: PlannerConfig) -> PhysicalPlan
+    needs { std.sys.Fs } fails { QueryError } {
+    validate_options(options)?
+    if logical.inputs.len() < 2 { fail QueryError { message: "UNION ALL requires at least two inputs" } }
+    let output = logical.inputs[0].clone()
+    output.order = logical.order.clone()
+    output.limit = if logical.limit == 0 { 0 } else { fetch_required_from_child(logical.offset, logical.limit) }
+    validate_logical(output)?
+    let supplied = !logical.task_counts.is_empty()
+    if supplied && logical.task_counts.len() != logical.inputs.len() {
+        fail QueryError { message: "expected one task count per UNION ALL input" }
+    }
+    let names = Set.new<str>()
+    let predicates: Vec<Option<Vec<Filter>>> = []
+    let active: u64 = 0
+    for child in logical.inputs {
+        validate_logical(child)?
+        if !same_output_shape(output, child) { fail QueryError { message: "incompatible UNION ALL outputs" } }
+        if !child.order.is_empty() || child.limit != std.u64.MAX || child.offset != 0 {
+            fail QueryError { message: "UNION ALL expects a global order and limit" }
+        }
+        collect_references(child, mut names)
+        let simplified = simplify_predicates(child.filters)
+        if simplified.is_some() { active += 1 }
+        predicates.push(move simplified)
+    }
+    let files = files_in(dir)?
+    let estimate = file_scan_config_desired_task_count(files, options.bytes_per_task, 1).task_count
+    let split = logical.limit != 0 && active != 0 && options.workers > files.len() &&
+        (supplied || estimate.get_soft() > files.len().to_f64())
+    let groups = inspect_columns(dir, files, move names, split)?
+    // The source can refuse a split at a row group boundary. Tell the
+    // allocator before assignment so it can give spare tasks to siblings.
+    let capacity = files.len()
+    for group in groups { capacity += group.len().saturating_sub(1) }
+    let bound = TaskCountAnnotation.max(capacity, 0.0)?
+    let annotations: Vec<TaskCountAnnotation> = []
+    for i in 0..predicates.len() {
+        let hint = if supplied { parse_task_count_annotation(logical.task_counts[i])? } else { estimate }
+        if predicates[i].is_none() {
+            // Eliminating a scan leaves one empty input with zero soft load.
+            // Validate hard constraints before discarding the scan estimate.
+            let empty = DesiredTaskCountEventResponse.exactly_one().task_count
+            if supplied { let _ = hint.merge(empty)? }
+            annotations.push(empty)
+        } else if logical.limit != 0 { annotations.push(hint.merge(bound)?) }
+    }
+    if logical.limit == 0 {
+        return PhysicalPlan { dir: dir.clone(), logical: output, exchange: .Empty, tasks: [] }
+    }
+    let desired = union_task_count(annotations)?
+    let distribution = desired.merge(TaskCountAnnotation.max(options.workers, 0.0)?)?.into_sealed()
+    let task_idx_map = split_children(annotations, distribution.as_usize())?
+    let widths = child_task_counts(task_idx_map, logical.inputs.len())?
+    let children: Vec<PhysicalPlan> = []
+    for i in 0..logical.inputs.len() {
+        let width = widths[i]
+        if width == 0 { fail QueryError { message: "missing UNION ALL child $i" } }
+        // Top K from each completed input suffices for global top K. Each
+        // child's optimizer remaps these positions in its own projection.
+        let request = logical.inputs[i].clone()
+        request.order = logical.order.clone()
+        request.limit = output.limit
+        let filters = std.mem.replace(mut predicates[i], .None)
+        let child = specialize_scan(dir, request, files, width, options.shuffle_partitions, groups, move filters)
+        if !(child.exchange is .Empty) && child.tasks.len() != width {
+            fail QueryError { message: "inconsistent scan width for UNION ALL child $i" }
+        }
+        children.push(move child)
+    }
+    let union = ChildrenIsolatorUnionExec { children, task_idx_map }
+    PhysicalPlan { dir: dir.clone(), logical: output, exchange: .Union(move union), tasks: [], offset: logical.offset }
+}

@@ -2,17 +2,36 @@
 
 BloodFusion currently implements the scan–aggregate–exchange path. The table
 distinguishes code adapted from upstream from code specific to this project.
-The [upstream inventory](docs/UPSTREAM.md) tracks remaining dependencies and integration tests.
+The [function index](docs/DISTRIBUTED.md) identifies specific Rust to Blood
+translations. The [upstream inventory](docs/UPSTREAM.md) tracks remaining
+dependencies and integration tests.
 
 | Component | Upstream reference | Blood implementation and differences |
 | --- | --- | --- |
-| SQL and logical planning | DataFusion SQL, logical expressions | [Handwritten parser](src/sql/sql.blood) for one relation, integer predicates and aggregates. The [optimizer](src/optimizer/) intersects signed integer ranges, removes redundant predicates and detects contradictions. No general logical optimizer. |
+| SQL and logical planning | DataFusion SQL, logical expressions | [Handwritten parser](src/sql/sql.blood) for one directory, integer predicates, aggregate SELECTs and flat UNION ALL. The [optimizer](src/optimizer/) intersects signed integer ranges, removes redundant predicates and detects contradictions. No general logical optimizer. |
 | Physical planning | [DataFusion Distributed 6.0.0](https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/src) · `events/defaults/file_scan_config.rs`, `routing.rs`, `distributed_planner` | [Planner](src/distributed/planner.blood) adapts the scan size estimator, round-robin file assignment and stage boundaries. One partition per task. [File partitioning](src/distributed/file_groups.blood) adapts DataFusion 56.0.0 `datasource/src/file_groups.rs` to row-group boundaries. A shared stage offset rotates assignments. |
 | Schema and scan | [DataFusion 55.3.0](https://docs.rs/crate/datafusion-datasource-parquet/55.3.0/source/src/) · `access_plan.rs`, `row_group_filter.rs`, `opener/mod.rs`, [schema rewriter](https://docs.rs/crate/datafusion-physical-expr-adapter/55.3.0/source/src/schema_rewriter.rs) | [File binding, pruning and selection](src/datasource_parquet/). Missing nullable fields, signed min/max bounds, skip/scan/selection and full-match proofs. No type-coercion engine or page index. |
 | Columnar reader | [Arrow Rust Parquet 59.3.2](https://docs.rs/crate/parquet/59.3.2/source/src/) · `file/serialized_reader.rs`, `column/reader.rs`, `arrow/record_reader`, `arrow/arrow_reader/selection/algebra.rs` | [BloodArrow](https://github.com/ParableTyler/bloodarrow/tree/54cde467fa697790ce6c35681dee425d23ad918c) adapts page handling, dictionary decoding and null padding. BloodFusion consumes the integer vectors directly. BloodArrow can also return Arrow RecordBatch values. [Access plan](src/datasource_parquet/access_plan.blood) implements run intersection. |
 | Aggregation | DataFusion [primitive](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/native.rs) and [grouped](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/groups.rs) distinct accumulators and [top-K heap](https://docs.rs/crate/datafusion-physical-plan/55.3.0/source/src/aggregates/topk/heap.rs) | [Physical operators](src/physical_plan/) adapt both distinct states and the bounded heap. The compact integer counters and dense sum table are BloodFusion-specific. |
 | Exchange and execution | DataFusion Distributed · `execution_plans/network_shuffle.rs`, `network_coalesce.rs`, `distributed_planner/push_fetch_into_network_coalesce.rs` | [Coordinator](src/distributed/coordinator.blood) and [workers](src/distributed/worker.blood) implement partial and final stages. The coordinator relays states over a [custom binary protocol](src/distributed/wire.blood). The [stage codec](src/distributed/plan_codec.blood) implements the aggregate subset in a private binary format. Peer-to-peer streaming and upstream protobuf compatibility are outstanding. |
 | Physical optimization | DataFusion 55.3.0 · `physical-optimizer/src/aggregate_statistics.rs`, `physical-plan/src/sorts/merge.rs` | [Metadata aggregation](src/physical_plan/statistics.blood) requires exact information for the entire projection. [Ordered merge](src/physical_plan/sort_preserving_merge.blood) uses a stable loser tree over materialized partitions. |
+
+## Distributed unions
+
+[Task-count annotations](src/distributed/events/desired_task_count.blood)
+retain fractional estimates until a stage resolves its task count. The
+[union planner](src/distributed/distributed_planner/inject_network_boundaries.blood)
+sums each child's capped load and honors its largest required minimum.
+The [allocator](src/distributed/execution_plans/children_isolator_union.blood)
+rounds shares by largest remainder, reconciles restrictions, and places
+zero-share children on occupied tasks so their output survives.
+Each [child scan](src/distributed/execution_plans/union.blood) sees its own
+task index and count. A worker slot can process several children. Each
+uses a separate request in the current transport. The coordinator keeps
+their aggregate states separate, finishes each input, then combines the
+ordered runs or concatenates unordered rows. This implements flat unions
+of compatible aggregate plans. General child execution over partitioned
+Arrow streams remains open.
 
 ## Execution contract
 
@@ -58,6 +77,10 @@ The [upstream inventory](docs/UPSTREAM.md) tracks remaining dependencies and int
    [Regression tests](src/distributed/planner_tests.blood) exercise this case.
    The grouped COUNT operator ranks entries directly in the completed hash
    table. Only the retained keys need output rows.
+5. For LIMIT with OFFSET, [push the sum](src/distributed/distributed_planner/push_fetch_into_network_coalesce.blood)
+   to complete inputs and reducers. An overflowing sum or absent limit
+   disables the local bound. The coordinator skips rows once after the
+   global merge. LIMIT 0 still binds all referenced columns.
 
 Use `bloodfusion explain` to inspect file assignment, aggregate selection,
 exchange and limit placement. It reads metadata without executing a worker.
@@ -70,8 +93,10 @@ integers are little-endian u64 values. Only `(0, u64::MAX)` means the whole
 file. A worker validates its range and the footer row count before any
 pushdown and keeps the original absolute page offsets. Workers bind column positions
 per file without parsing SQL. Both ends must use the same protocol version.
-[Routing](src/distributed/transport.blood) can select another worker during
-connection setup. A single deadline covers the distinct addresses. A failure
+[Routing](src/distributed/events/defaults/routing.blood) derives the starting
+worker from the query and stage and rotates consecutive tasks. The dialer
+shuffles alternate workers and bounds same-address backoff. All attempts
+share a deadline. `rpc_with_options` accepts a custom retry budget and delays. A failure
 after connection ends the request without replaying it.
 
 ## Boundaries for future work

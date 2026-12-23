@@ -13,7 +13,7 @@ priv fn bound_addr(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.sys.Net } fa
     std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
 }
 
-test "route selection rotates from the chosen worker and attempts each address once" {
+test "route candidates rotate from the chosen worker and remove duplicate addresses" {
     let a = std.sys.SocketAddr.localhost(1)
     let b = std.sys.SocketAddr.localhost(2)
     let c = std.sys.SocketAddr.localhost_v6(2)
@@ -129,5 +129,59 @@ test "a typed task reaches a loopback or managed worker after connection failove
             let remote = routed_rpc([down, ready(mut child)?], 0, request)?
             assert std.bytes.eq(response, remote)
         }
+    }
+}
+
+priv fn assert_no_pending_rpc(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let extra = std.sys.Net.accept_nonblocking(listener) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        _ => ?
+    }
+    std.sys.Net.close_quiet(move extra)
+    assert false
+}
+
+test "disabling retries leaves a healthy alternate untouched after a refused dial" {
+    provide { std.sys.Host } {
+        let down = refused_port()?
+        defer std.sys.Net.close_quiet(move down)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoints: Vec<std.sys.SocketAddr> = [bound_addr(down)?, bound_addr(listener)?]
+        let options = RpcRoutingOptions { max_retries: 0 }
+        let .Err(failure) = try rpc_with_options(endpoints, 0, "request", options) else { assert false; return }
+        assert failure.message.contains(endpoints[0].text())
+        assert_no_pending_rpc(listener)?
+    }
+}
+
+test "failure after accepting a task opens no connection to a healthy alternate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move first)
+        let backup = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move backup)
+        let endpoints: Vec<std.sys.SocketAddr> = [bound_addr(first)?, bound_addr(backup)?]
+        let (_, result) = all { routing_worker(first, true)?, try routed_rpc(endpoints, 0, "request") }
+        let .Err(failure) = result else { assert false; return }
+        assert failure.message.contains("truncated RPC frame") && failure.message.contains(endpoints[0].text())
+        assert_no_pending_rpc(backup)?
+        assert_no_pending_rpc(first)?
+    }
+}
+
+test "shuffled failover exhausts each distinct refused address once and reports every failure" {
+    provide { std.sys.Host } {
+        let a = refused_port()?
+        defer std.sys.Net.close_quiet(move a)
+        let b = refused_port()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = refused_port()?
+        defer std.sys.Net.close_quiet(move c)
+        let endpoints: Vec<std.sys.SocketAddr> = [bound_addr(a)?, bound_addr(b)?, bound_addr(a)?, bound_addr(c)?]
+        let .Err(failure) = try routed_rpc(endpoints, 1, "request") else { assert false; return }
+        assert failure.message.contains("3 attempt")
+        for endpoint in endpoints { assert failure.message.count(endpoint.text()) == 1 }
     }
 }

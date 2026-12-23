@@ -79,6 +79,11 @@ regular tests run in-process and use loopback sockets.
 * [Typed plan tests](../src/verification/prepared_tests.blood) vary scan
   and reducer widths independently, execute the same plan repeatedly and
   verify recovery after restoring a truncated input.
+* [Distributed union tests](../src/verification/distributed_unions_tests.blood)
+  compare two, three and five children on three workers to independent
+  grouped results. ClickHouse wraps the union in a subquery to apply the
+  same global ordering and limit. The [planner tests](../src/distributed/distributed_planner/)
+  cover constrained task counts, shared slots and coordinator-only OFFSET.
 * [Planning and transport tests](../src/distributed/) exercise typed stage
   round trips, malformed or incompatible frames, missing files, nullable
   keys, duplicate distinct values and the placement of sorting and limits.

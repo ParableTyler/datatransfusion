@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace bloodfusion
+
+// datafusion-distributed 6.0.0, push_fetch_into_network_coalesce.rs:
+// fetch_pushed_into_network_coalesce_input_stage and
+// global_limit_with_offset_pushes_skip_plus_fetch_into_network_coalesce_input_stage.
+test "child fetch includes the skip and disables pushdown on overflow or an absent limit" {
+    assert fetch_required_from_child(0, 7) == 7
+    assert fetch_required_from_child(100, 10) == 110
+    assert fetch_required_from_child(12, 0) == 12
+    assert fetch_required_from_child(101, std.u64.MAX) == std.u64.MAX
+    assert fetch_required_from_child(std.u64.MAX, 2) == std.u64.MAX
+    assert fetch_required_from_child(std.u64.MAX - 1, 3) == std.u64.MAX
+    assert fetch_required_from_child(std.u64.MAX - 8, 7) == std.u64.MAX - 1
+}
+
+test "offset retains row order and owned buffers or removes the entire result" {
+    for skip in [0u64, 1, 2, 3, 4, std.u64.MAX] {
+        let rows: Vec<Row> = [
+            Row { key: .None, cells: [Cell.of(-1)], distinct: [-1, 0] },
+            Row { key: .Some(2), cells: [Cell.of(2)], distinct: [2, 3] },
+            Row { key: .Some(3), cells: [Cell.of(7)], distinct: [7, 8] },
+        ]
+        apply_offset(mut rows, skip)
+        assert rows.len() == 3 - std.num.min(3, skip)
+        if skip == 0 { assert rows[0].key.is_none() && rows[0].distinct == [-1, 0] }
+        if skip <= 1 { assert rows[1 - skip].key == .Some(2) && rows[1 - skip].distinct == [2, 3] }
+        if skip <= 2 { assert rows[2 - skip].cells[0].lo == 7 && rows[2 - skip].distinct == [7, 8] }
+        apply_offset(mut rows, std.u64.MAX)
+        assert rows.is_empty()
+    }
+}
+
+priv fn offset_input(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The last group changes the three winners. Applying the skip before
+    // combining partial aggregates would silently produce different rows.
+    let file = sample_grouped_parquet("k", [1, 2, 3, 4, 5, 6, 1, 3, 5],
+        "v", [1, 10, 2, 20, 4, 40, 99, 28, 46], [3, 3, 3], false)
+    std.sys.Fs.write(std.path.join(dir, "data.parquet"), std.bytes.Bytes.into_vec(move file))?
+}
+
+test "only completed aggregations receive skip plus fetch across the wire" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("offset-stages-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        offset_input(tmp.path())?
+        let sql = "SELECT k, SUM(v) AS s, SUM(v) AS again FROM t GROUP BY k ORDER BY again DESC, k LIMIT 10 OFFSET 100"
+        let one = physical_plan(tmp.path(), sql, 1, 1)?
+        let complete = decode_task(encode_task(one.tasks[0]))?
+        assert one.offset == 100 && complete.stage.mode == .Single
+        assert complete.stage.expressions.limit == 110 && complete.stage.expressions.offset == 0
+        let split = physical_plan(tmp.path(), sql, 3, 1)?
+        assert split.offset == 100 && split.tasks.len() == 3
+        for task in split.tasks {
+            let partial = decode_task(encode_task(task))?
+            assert partial.stage.mode == .Partial && partial.stage.expressions.limit == std.u64.MAX
+            assert partial.stage.expressions.offset == 0 && partial.stage.expressions.order.is_empty()
+        }
+        let .HashShuffle(reducer) = split.exchange else { assert false; return }
+        let final_task = decode_task(encode_task(Task { stage: reducer.clone() }))?
+        let p = final_task.stage.expressions
+        assert p.limit == 110 && p.offset == 0 && p.aggregates.len() == 1 && p.order.len() == 2
+        assert split.explain().contains("LocalLimit 110") && split.explain().contains("Offset 100")
+    }
+}
+
+test "union branches fetch the entire prefix and leave the offset to the coordinator" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("offset-union-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        offset_input(tmp.path())?
+        let part = "SELECT k, SUM(v) AS s FROM t GROUP BY k"
+        let .Union(logical) = parse_query("$part UNION ALL $part ORDER BY s DESC, k LIMIT 3 OFFSET 3")?
+            else { assert false; return }
+        logical.task_counts = [TaskCountHint { hard: .Some(2) }, TaskCountHint { hard: .Some(1) }]
+        let options = PlannerConfig { workers: 3, bytes_per_task: 1 }
+        let physical = prepare_union(tmp.path(), logical, options)?
+        assert physical.offset == 3 && physical.logical.limit == 6
+        let .Union(union) = physical.exchange else { assert false; return }
+        assert union.children[0].tasks.len() == 2 && union.children[1].tasks.len() == 1
+        for child in union.children {
+            assert child.logical.limit == 6 && child.offset == 0
+        }
+        let result = physical.execute([])?
+        assert format_rows(result.rows, physical.logical) == "5\t50\n6\t40\n6\t40"
+        logical.inputs[1].offset = 1
+        assert (try prepare_union(tmp.path(), logical, options)).is_err()
+    }
+}
+
+priv fn check_offset_rows(dir: str, endpoints: Vec<std.sys.SocketAddr>, width: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.tasks.Tasks, std.r#test.Asserts }
+    fails { QueryError } {
+    let part = "SELECT k, SUM(v) AS s FROM t GROUP BY k"
+    let ranked = "$part ORDER BY s DESC, k"
+    let dup = "SELECT k, SUM(v) AS s, SUM(v) AS again FROM t GROUP BY k ORDER BY again DESC, k"
+    let counts = "SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n DESC, k"
+    let scalar = "SELECT COUNT(*) AS n FROM t"
+    let none = "$scalar WHERE k < 1 AND k >= 1"
+    let union = "$part UNION ALL $ranked"
+    let cases: Vec<(str, str)> = [
+        ("$ranked LIMIT 2 OFFSET 2", "6\t40\n3\t30"),
+        ("$ranked OFFSET 4", "4\t20\n2\t10"),
+        ("$ranked LIMIT 2 OFFSET 18446744073709551615", ""),
+        ("$ranked LIMIT 18446744073709551614 OFFSET 4", "4\t20\n2\t10"),
+        ("$dup LIMIT 2 OFFSET 2", "6\t40\t40\n3\t30\t30"),
+        ("$counts LIMIT 2 OFFSET 2", "5\t2\n2\t1"),
+        ("$scalar OFFSET 1", ""),
+        ("$union LIMIT 3 OFFSET 3", "5\t50\n6\t40\n6\t40"),
+        ("$union OFFSET 10", "2\t10\n2\t10"),
+        ("$none UNION ALL $scalar ORDER BY n OFFSET 1", "9"),
+    ]
+    for (sql, expected) in cases {
+        let result = query(dir, endpoints, width, sql, 1)?
+        std.r#test.assert_eq_str(sql, result.tsv, expected)
+    }
+    for sql in ["$ranked LIMIT 0 OFFSET 2", "$union LIMIT 0 OFFSET 3", "$none OFFSET 1"] {
+        let result = query(dir, endpoints, width, sql, 1)?
+        assert result.tsv.is_empty() && result.scans == 0
+    }
+    assert query(dir, endpoints, width, "$none OFFSET 0", 1)?.tsv == "0"
+}
+
+test "offset is applied once after single, reduced, coalesced or union results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("offset-results-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        offset_input(tmp.path())?
+        check_offset_rows(tmp.path(), [], 1)?
+        check_offset_rows(tmp.path(), [], 3)?
+        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+            let workers: Vec<std.sys.SocketAddr> = []
+            let children = Vec.new_linear<std.sys.PipeChild>()
+            defer cleanup(move children)
+            let cmd = std.sys.command(bin)
+            cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
+            cmd.stderr = .Inherit
+            for i in 0..3 {
+                children.push_linear(std.sys.spawn_stdin(cmd)?)
+                workers.push(ready(mut children[i])?)
+            }
+            check_offset_rows(tmp.path(), workers, 3)?
+        }
+    }
+}

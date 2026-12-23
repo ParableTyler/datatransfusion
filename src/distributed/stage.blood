@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/stage.rs. Context is passed by value
+// instead of via a Rust SessionConfig extension.
+namespace bloodfusion
+
+@derive(Copy, Eq)
+pub struct DistributedTaskContext {
+    pub task_index: u64 = 0
+    pub task_count: u64 = 1
+}
+
+// All tasks in a hash shuffle share one partition range. In other stages
+// each task supplies its own slice of the input partitions.
+priv fn stage_partition_count(tasks: u64, input_partitions: u64, hash_shuffle: bool) -> u64 {
+    if hash_shuffle { input_partitions } else { tasks * input_partitions }
+}
+
+priv fn format_tasks_for_stage(tasks: u64, input_partitions: u64, hash_shuffle: bool) -> str {
+    let partitions = stage_partition_count(tasks, input_partitions, hash_shuffle)
+    "tasks=$tasks, partitions=$partitions"
+}

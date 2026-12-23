@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace bloodfusion
+
+// Annotation cases from datafusion-distributed 6.0.0's
+// codec/distributed_codec.rs::test_roundtrip_children_isolator_union.
+// The event module has no standalone upstream tests. Rebuild the bounds
+// using the same min/max merge as parse_task_count_annotation.
+test "task count annotations retain soft estimates and all bounds on reconstruction" {
+    let annotations: Vec<TaskCountAnnotation> = [
+        TaskCountAnnotation.min(4, 3.0)?, TaskCountAnnotation.exact(1, 1.0)?,
+        TaskCountAnnotation.max(1, 9.0)?, TaskCountAnnotation.try_range(2, 3, 2.0)?,
+    ]
+    let expected: Vec<u64> = [4, 1, 1, 2]
+    for i in 0..annotations.len() {
+        let a = annotations[i]
+        let soft = a.get_soft()
+        let copy = TaskCountAnnotation.soft(soft)
+        if a.get_min() is .Some(n) { copy = copy.merge(TaskCountAnnotation.min(n, soft)?)? }
+        if a.get_max() is .Some(n) { copy = copy.merge(TaskCountAnnotation.max(n, soft)?)? }
+        assert copy.get_min() == a.get_min() && copy.get_max() == a.get_max()
+        assert copy.get_exact() == a.get_exact() && copy.get_soft() == soft
+        assert copy.as_usize() == expected[i]
+    }
+}
+
+test "task count rounds up, clamps to the whole unsigned domain and seals without changing soft" {
+    assert TaskCountAnnotation.soft(0.0).as_usize() == 1
+    assert TaskCountAnnotation.soft(-2.0).as_usize() == 1
+    assert TaskCountAnnotation.soft(1.0001).as_usize() == 2
+    assert TaskCountAnnotation.soft(std.f64.NAN).as_usize() == 1
+    assert TaskCountAnnotation.soft(std.f64.NEG_INFINITY).as_usize() == 1
+    assert TaskCountAnnotation.soft(std.f64.INFINITY).as_usize() == std.u64.MAX
+    assert TaskCountAnnotation.soft(std.f64.MAX).as_usize() == std.u64.MAX
+    assert TaskCountAnnotation.soft(std.f64.from_bits(0x43ef_ffff_ffff_ffff)).as_usize() == std.u64.MAX - 2047
+    let soft = TaskCountAnnotation.soft(4.25)
+    let fixed = soft.into_sealed()
+    assert soft.get_exact().is_none()
+    assert fixed.get_exact() == .Some(5) && fixed.get_soft() == 4.25
+    assert fixed.merge(TaskCountAnnotation.soft(19.5))?.as_usize() == 5
+    assert fixed.merge(TaskCountAnnotation.soft(19.5))?.get_soft() == 19.5
+    assert soft.merge(TaskCountAnnotation.soft(std.f64.NAN))?.get_soft() == 4.25
+}
+
+test "task count rejects zero and inverted bounds and normalizes singletons" {
+    assert (try TaskCountAnnotation.min(0, 2.0)).is_err()
+    assert (try TaskCountAnnotation.max(0, 2.0)).is_err()
+    assert (try TaskCountAnnotation.exact(0, 2.0)).is_err()
+    assert (try TaskCountAnnotation.try_range(0, 1, 2.0)).is_err()
+    assert (try TaskCountAnnotation.try_range(1, 0, 2.0)).is_err()
+    assert (try TaskCountAnnotation.try_range(6, 2, 2.0)).is_err()
+    let exact = TaskCountAnnotation.try_range(std.u64.MAX, std.u64.MAX, 1.0)?
+    assert exact.get_exact() == .Some(std.u64.MAX) && exact.as_usize() == std.u64.MAX
+}
+
+// Counts from tests/distributed_unions.rs::nested_union_preserves_exact_task_counts
+// and flat_union_preserves_max_and_range_task_counts, before union allocation.
+test "desired task count responses retain exact, capped and fractional union estimates" {
+    let inner = DesiredTaskCountEventResponse.exact(2, 0.0)?.task_count
+    let sibling = DesiredTaskCountEventResponse.soft(4.0).task_count
+    let merged = inner.merge(sibling)?
+    assert merged.get_soft() == 4.0 && merged.as_usize() == 2
+    let capped = DesiredTaskCountEventResponse.max(1, 4.0)?.task_count
+    let ranged = DesiredTaskCountEventResponse.try_range(3, 4, 0.5)?.task_count
+    let small = DesiredTaskCountEventResponse.soft(0.5).task_count
+    assert capped.get_max() == .Some(1) && capped.as_usize() == 1
+    assert ranged.get_min() == .Some(3) && ranged.get_max() == .Some(4)
+    assert ranged.get_exact().is_none() && ranged.as_usize() == 3
+    assert small.as_usize() == 1 && small.get_soft() == 0.5
+    assert DesiredTaskCountEventResponse.min(4, 0.5)?.task_count.as_usize() == 4
+    let one = DesiredTaskCountEventResponse.exactly_one().task_count
+    assert one.get_exact() == .Some(1) && one.get_soft() == 0.0
+    let unlimited = DesiredTaskCountEventResponse.unbounded().task_count
+    assert unlimited.get_soft() == std.f64.MAX && unlimited.as_usize() == std.u64.MAX
+    assert unlimited.get_min().is_none() && unlimited.get_max().is_none()
+    assert unlimited.merge(capped)?.as_usize() == 1
+    assert (try DesiredTaskCountEventResponse.try_range(3, 2, 1.0)).is_err()
+}
+
+// Test oracle uses zero to denote an absent bound. Enumerate all 26 valid
+// combinations over 1..=5, including unbounded, and all 676 ordered merges.
+@derive(Copy)
+priv struct CountBounds { lo: u64, hi: u64, annotation: TaskCountAnnotation }
+
+test "every pair of task count restrictions intersects or reports an incompatible plan" {
+    let cases: Vec<CountBounds> = []
+    for lo in 0..=5 {
+        for hi in 0..=5 {
+            if hi > 0 && lo > hi { continue }
+            let soft = (lo + hi).to_f64() / 2.0
+            let annotation = if lo == 0 && hi == 0 { TaskCountAnnotation.soft(soft) }
+                else if lo == 0 { TaskCountAnnotation.max(hi, soft)? }
+                else if hi == 0 { TaskCountAnnotation.min(lo, soft)? }
+                else if lo == hi { TaskCountAnnotation.exact(lo, soft)? }
+                else { TaskCountAnnotation.try_range(lo, hi, soft)? }
+            cases.push(CountBounds { lo, hi, annotation })
+        }
+    }
+    assert cases.len() == 26
+    for a in cases {
+        for b in cases {
+            let result = try a.annotation.merge(b.annotation)
+            let lo = std.num.max(a.lo, b.lo)
+            let hi = if a.hi == 0 { b.hi } else if b.hi == 0 { a.hi } else { std.num.min(a.hi, b.hi) }
+            if hi > 0 && lo > hi {
+                assert result.is_err()
+                continue
+            }
+            let .Ok(merged) = result else { assert false; return }
+            assert (merged.get_min() ?? 0) == lo && (merged.get_max() ?? 0) == hi
+            assert (merged.get_exact() ?? 0) == (if lo == hi { lo } else { 0 })
+            let halves = std.num.max(a.lo + a.hi, b.lo + b.hi)
+            assert merged.get_soft() == halves.to_f64() / 2.0
+            let count = std.num.max(std.num.max(1, lo), (halves + 1) / 2)
+            let want = if hi == 0 { count } else { std.num.min(hi, count) }
+            assert merged.as_usize() == want
+            assert merged.into_sealed().get_exact() == .Some(want)
+        }
+    }
+}
+
+test "task count debug output matches upstream planner annotations" {
+    let exact = TaskCountAnnotation.exact(2, 4.0)?
+    let ranged = TaskCountAnnotation.try_range(2, 5, 0.25)?
+    assert "$exact" == "TaskCountAnnotation: soft=4.00, exact=2"
+    assert "$ranged" == "TaskCountAnnotation: soft=0.25, range=2..=5"
+}
+
+test "task count conflicts describe the two incompatible requirements" {
+    let exact = TaskCountAnnotation.exact(4, 0.0)?
+    let low = TaskCountAnnotation.max(3, 3.0)?
+    let high = TaskCountAnnotation.min(5, 5.0)?
+    let left = TaskCountAnnotation.try_range(1, 3, 0.0)?
+    let right = TaskCountAnnotation.try_range(5, 8, 0.0)?
+    let .Err(e1) = try exact.merge(TaskCountAnnotation.exact(3, 1.0)?) else { assert false; return }
+    assert e1.message == "Incompatible exact task counts 4 and 3"
+    let .Err(e2) = try low.merge(exact) else { assert false; return }
+    assert e2.message == "Exact task count 4 is above the required maximum 3"
+    let .Err(e3) = try high.merge(exact) else { assert false; return }
+    assert e3.message == "Exact task count 4 is below the required minimum 5"
+    let .Err(e4) = try exact.merge(left) else { assert false; return }
+    assert e4.message == "Exact task count 4 is outside of the required range 1..=3"
+    let .Err(e5) = try right.merge(low) else { assert false; return }
+    assert e5.message == "Maximum task count 3 is below the required minimum 5"
+    let .Err(e6) = try left.merge(high) else { assert false; return }
+    assert e6.message == "Minimum task count 5 is above the required maximum 3"
+    let .Err(e7) = try left.merge(right) else { assert false; return }
+    assert e7.message == "Incompatible task count ranges of 1..=3 and 5..=8"
+}

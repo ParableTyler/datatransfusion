@@ -8,7 +8,11 @@ The file scan task sizing, round-robin file grouping, stage routing, static plan
 preparation, plan codec, shuffle, coalesce and fetch propagation in src/distributed/ and src/physical_plan/
 are Blood adaptations of datafusion-contrib/datafusion-distributed 6.0.0
 (f20232f5a3ce0ccd724366339ef2466f87e94245), Apache License 2.0.
-The query plan and transport differ from the original Rust implementation.
+Task count restrictions and hints, distributed union allocation, stage
+partition counts, connection retries and global fetch limits adapt the
+same release's events, codec, distributed_planner, stage and execution_plans
+modules. The union tests adapt tests/distributed_unions.rs. The query
+plan and transport differ from the original Rust implementation.
 
 The Parquet access plan, pruning, file stream, schema adaptation, primitive and grouped
 distinct counts, top-K heap, sort-preserving merge, aggregate statistics
