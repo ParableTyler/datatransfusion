@@ -31,7 +31,8 @@ blood build --release -o target/bloodfusion
 
 Point the command at a directory of Parquet files, or [generate the example
 data](bench/README.md#synthetic-checks). The following uses four local worker
-processes. Substitute `local` for `4` to run in the coordinator alone.
+processes. Substitute `local:4` in the query command to run the same plan in
+the coordinator's thread pool, or `local` for a single scan task.
 
 ```sh
 sql='SELECT category, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY category ORDER BY total DESC, category LIMIT 10'
@@ -43,6 +44,17 @@ Results are headerless TSV on stdout. Stage counts and elapsed nanoseconds go
 to stderr. The optional last argument sets target bytes per scan task. The
 default is 16 MiB. Pass `1` to exercise every available worker on small files.
 A single file still goes to one worker.
+
+### Compare engines and worker counts
+
+With the [benchmark binaries and eight ClickBench shards](bench/README.md#reproduce)
+in place, run the following command. It tests 1, 2, 4 and 8 workers on the
+same input. It prints per-query bars on stderr and writes raw samples on
+stdout only after every engine returns matching results.
+
+```sh
+target/bloodfusion scale 8 15 > target/scaling.tsv
+```
 
 ### SQL surface
 
@@ -79,6 +91,7 @@ target/bloodfusion worker bench/data 127.0.0.1:7802
 target/bloodfusion query bench/data 127.0.0.1:7801,127.0.0.1:7802 'SELECT SUM(amount) FROM events'
 ```
 
+Use the same binary everywhere. The current protocol is version 2.
 Use only trusted files and a trusted network. The binary TCP protocol is
 unauthenticated and unencrypted. Workers handle one request at a time.
 Intermediate results are in memory with a 128 MiB limit per message. A failed

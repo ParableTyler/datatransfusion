@@ -10,7 +10,7 @@ are Blood adaptations of datafusion-contrib/datafusion-distributed 6.0.0
 (f20232f5a3ce0ccd724366339ef2466f87e94245), Apache License 2.0.
 The query plan and transport differ from the original Rust implementation.
 
-The Parquet access plan, pruning, schema adaptation, grouped distinct counts
+The Parquet access plan, pruning, schema adaptation, primitive and grouped distinct counts
 and top-K heap are adapted from Apache DataFusion 55.3.0
 (datafusion-datasource-parquet, datafusion-functions-aggregate-common,
 datafusion-physical-expr-adapter and datafusion-physical-plan).

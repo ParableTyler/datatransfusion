@@ -19,11 +19,12 @@ priv fn shuffle(sql: str, move replies: Vec<Reply>) -> Vec<Task> {
     tasks
 }
 
-priv fn dispatch(tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u64, plan: Plan) -> Vec<Reply>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u64, plan: Plan) -> Vec<Reply>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let indexes: Vec<u64> = []
     for i in 0..tasks.len() { indexes.push(i) }
     let replies: Vec<Reply> = std.tasks.par_map(indexes) { i =>
+        if endpoints.is_empty() { return execute_task(dir, tasks[i]) }
         let addr = endpoints[(offset + i) % endpoints.len()]
         let answer = try rpc(addr, encode_task(tasks[i]))
         match answer {
@@ -33,7 +34,7 @@ priv fn dispatch(tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u
     }
     for reply in replies {
         if !reply.error.is_empty() { fail QueryError { message: reply.error.clone() } }
-        if aggregate_exec(plan) == .GroupedCount && !tasks[0].reduce {
+        if aggregate_exec(plan) == .GroupedCount && !tasks[0].reduce && !tasks[0].single {
             if !reply.rows.is_empty() { fail QueryError { message: "unexpected row block" } }
         } else if !reply.counts.is_empty() { fail QueryError { message: "unexpected count block" } }
         if plan.group_by.is_empty() && reply.rows.len() != 1 { fail QueryError { message: "expected one global aggregate" } }
@@ -51,30 +52,23 @@ pub struct Execution {
     pub partial_rows: u64
 }
 
-pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, sql: str, bytes_per_task: u64) -> Execution
+// An empty endpoint list runs the same scan and reduce tasks in the shared
+// thread pool. Results stay in memory and never pass through the wire codec.
+pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, parallelism: u64, sql: str, bytes_per_task: u64) -> Execution
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
-    let physical = physical_plan(dir, sql, endpoints.len(), bytes_per_task)?
+    let width = if endpoints.is_empty() { parallelism } else { endpoints.len() }
+    let physical = physical_plan(dir, sql, width, bytes_per_task)?
     let plan = move physical.logical
     let tasks = move physical.tasks
     let scans = tasks.len()
     let offset = if endpoints.is_empty() { 0 } else { std.sys.Clock.now() % endpoints.len() }
-    let parts: Vec<Reply> = []
-    if endpoints.is_empty() {
-        let local = execute_task(dir, tasks[0])
-        if !local.error.is_empty() { fail QueryError { message: local.error.clone() } }
-        parts.push(move local)
-    } else {
-        parts = dispatch(tasks, endpoints, offset, plan)?
-    }
+    let parts = dispatch(dir, tasks, endpoints, offset, plan)?
     let partial_rows: u64 = 0
     for part in parts { partial_rows += part.rows.len() + part.counts.len() }
     let reducers: u64 = 0
     let rows: Vec<Row> = []
     if physical.exchange == .Single {
-        for part in move parts {
-            if physical.operator == .GroupedCount { rows = final_counts(part.counts, plan) }
-            else { rows = move part.rows }
-        }
+        for part in move parts { rows = move part.rows }
     } else if physical.exchange == .Coalesce {
         let g = Groups.new(plan)
         for part in parts { g.merge(plan, part.rows[0]) }
@@ -82,7 +76,7 @@ pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, sql: str, bytes_per_t
     } else {
         let partitions = shuffle(sql, move parts)
         reducers = partitions.len()
-        let reduced = dispatch(partitions, endpoints, offset + 1, plan)?
+        let reduced = dispatch(dir, partitions, endpoints, offset + 1, plan)?
         for part in move reduced {
             for row in move part.rows { rows.push(move row) }
         }

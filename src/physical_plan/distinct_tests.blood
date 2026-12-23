@@ -1,0 +1,24 @@
+namespace bloodfusion
+
+test "primitive distinct drops nulls and intersects row selections before merging" {
+    let plan = parse_sql("SELECT COUNT(*), COUNT(DISTINCT x), SUM(x), COUNT(x) FROM events")?
+    assert aggregate_exec(plan) == .ScalarAggregate
+    let scan = Scan { aggregates: [std.u64.MAX, 0, 0, 0] }
+    let a = Groups.new(plan)
+    let b = Groups.new(plan)
+    let nullable = bloodarrow.Column { values: [-1, -1, 0, 0, 7], valid: [true, true, false, true, true] }
+    aggregate_batch([nullable.clone()], 0, [], plan, scan, mut a)
+    assert finish(a.rows.clone(), plan) == "0\t0\tNULL\t0"
+    aggregate_batch([nullable.clone()], 3, [0, 2, 4], plan, scan, mut a)
+    assert finish(a.rows.clone(), plan) == "3\t2\t6\t2"
+    aggregate_batch([nullable], 5, [], plan, scan, mut b)
+    aggregate_batch([bloodarrow.Column { values: [9, 7], valid: [] }], 2, [], plan, scan, mut b)
+    assert finish(b.rows.clone(), plan) == "7\t4\t21\t6"
+    let merged = Groups.new(plan)
+    emit_distinct(mut a)
+    emit_distinct(mut b)
+    let partials = decode_reply(encode_reply(Reply { rows: [a.rows[0].clone(), b.rows[0].clone()] }))?
+    assert partials.rows[0].distinct.len() == 2 && partials.rows[1].distinct.len() == 4
+    for row in partials.rows { merged.merge(plan, row) }
+    assert finish(move merged.rows, plan) == "10\t4\t27\t8"
+}

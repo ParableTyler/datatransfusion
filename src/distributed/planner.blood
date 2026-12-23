@@ -9,9 +9,18 @@ priv struct Part { name: str, size: u64 }
 priv struct Task {
     sql: str
     reduce: bool
+    single: bool = false // This scan owns the entire input.
     files: Vec<Part> = []
     rows: Vec<Row> = []
     counts: Vec<Frequency> = []
+}
+
+priv fn valid_task_shape(t: Task) -> bool {
+    if t.reduce {
+        !t.single && t.files.is_empty() && (t.rows.is_empty() || t.counts.is_empty())
+    } else {
+        !t.files.is_empty() && t.rows.is_empty() && t.counts.is_empty()
+    }
 }
 
 priv struct Reply {
@@ -46,7 +55,7 @@ priv fn scan_tasks(sql: str, files: Vec<Part>, workers: u64, budget: u64) -> Vec
     let wanted = if total == 0 { 1 } else { 1 + (total - 1) / std.num.max(1, budget) }
     let count = std.num.min(wanted, std.num.min(workers, files.len()))
     let tasks: Vec<Task> = []
-    for _ in 0..count { tasks.push(Task { sql: sql.clone(), reduce: false }) }
+    for _ in 0..count { tasks.push(Task { sql: sql.clone(), reduce: false, single: count == 1 }) }
     for i in 0..files.len() { tasks[i % count].files.push(files[i].clone()) }
     tasks
 }
@@ -65,7 +74,7 @@ priv fn frequencies_only(plan: Plan) -> bool {
 }
 
 @derive(Copy, Eq, Show)
-priv enum AggregateExec { PushedSum, GroupedCount, HashAggregate }
+priv enum AggregateExec { PushedSum, ScalarAggregate, GroupedCount, HashAggregate }
 
 @derive(Copy, Eq, Show)
 priv enum Exchange { Single, Coalesce, HashShuffle }
@@ -81,6 +90,7 @@ priv struct PhysicalPlan {
 // benchmark name. Each worker derives the same operator from the task SQL.
 priv fn aggregate_exec(plan: Plan) -> AggregateExec {
     if can_push_down(plan) { return .PushedSum }
+    if plan.group_by.is_empty() { return .ScalarAggregate }
     if frequencies_only(plan) { return .GroupedCount }
     .HashAggregate
 }
@@ -108,7 +118,8 @@ pub fn explain(dir: str, sql: str, workers: u64, budget: u64) -> str
         for part in plan.tasks[i].files { names.push(part.name.clone()) }
         text.push("  $i  ${std.text.join(names, ", ")}\n")
     }
-    text.push("PartialAggregate ${plan.operator}\n")
+    let stage = if plan.exchange == .Single { "FinalAggregate" } else { "PartialAggregate" }
+    text.push("$stage ${plan.operator}\n")
     if plan.exchange == .HashShuffle {
         text.push("HashShuffle key=${plan.logical.group_by} partitions=${plan.tasks.len()}\n")
         text.push("FinalAggregate per partition\n")

@@ -1,0 +1,18 @@
+namespace bloodfusion
+
+test "timing bars share a scale and align names and milliseconds" {
+    let chart = timing_chart("Q8", ["duckdb", "clickhouse"], [5_000_000, 10_000_000])
+    assert chart == "Q8 · median time\n  duckdb      ████████████               5.00 ms  fastest\n  clickhouse  ████████████████████████  10.00 ms"
+}
+
+test "all zero timings tie without a division by zero" {
+    let chart = timing_chart("sum", ["a", "b"], [0, 0])
+    assert !chart.contains("█") && !chart.ends_with("\n")
+    assert chart.split("0.00 ms  fastest").len() == 3
+}
+
+test "timings round to hundredths but ties use exact nanoseconds" {
+    let chart = timing_chart("round", ["a", "b", "c", "d", "e"], [4_998, 5_000, 4_998, 4_999, std.u64.MAX])
+    assert chart.split("fastest").len() == 3
+    assert chart.contains("0.01 ms\n") && chart.ends_with("18446744073709.55 ms")
+}

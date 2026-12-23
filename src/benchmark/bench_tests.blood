@@ -15,3 +15,10 @@ test "all published workloads are accepted by the Blood planner" {
         for q in suite { assert (try parse_sql(q.sql)).is_ok() }
     }
 }
+
+test "worker sweep includes powers of two and the requested maximum once" {
+    assert worker_counts(1, true) == [1]
+    assert worker_counts(8, true) == [1, 2, 4, 8]
+    assert worker_counts(6, true) == [1, 2, 4, 6]
+    assert worker_counts(8, false) == [8]
+}

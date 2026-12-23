@@ -21,11 +21,15 @@ test "missing file fields are null when another file provides the column" {
         file[96] = 'b' // SchemaElement.name
         file[117] = 'b' // ColumnMetaData.path_in_schema
         std.sys.Fs.write(tmp.join("b.parquet"), file)?
-        let result = query(tmp.path(), [], "SELECT COUNT(*), COUNT(a), SUM(a), COUNT(DISTINCT b) FROM events", 1)?
+        let result = query(tmp.path(), [], 1, "SELECT COUNT(*), COUNT(a), SUM(a), COUNT(DISTINCT b) FROM events", 1)?
         assert result.tsv == "6\t2\t3\t2"
-        assert query(tmp.path(), [], "SELECT SUM(a), SUM(b), COUNT(*) FROM events", 1)?.tsv == "3\t3\t6"
-        assert query(tmp.path(), [], "SELECT SUM(a), COUNT(*) FROM events WHERE b > 0", 1)?.tsv == "NULL\t1"
-        assert query(tmp.path(), [], "SELECT a, COUNT(*) FROM events GROUP BY a ORDER BY a DESC", 1)?.tsv == "NULL\t4\n4\t1\n-1\t1"
-        assert (try query(tmp.path(), [], "SELECT SUM(nosuch) FROM events", 1)).is_err()
+        assert query(tmp.path(), [], 1, "SELECT SUM(a), SUM(b), COUNT(*) FROM events", 1)?.tsv == "3\t3\t6"
+        assert query(tmp.path(), [], 1, "SELECT SUM(a), COUNT(*) FROM events WHERE b > 0", 1)?.tsv == "NULL\t1"
+        assert query(tmp.path(), [], 1, "SELECT a, COUNT(*) FROM events GROUP BY a ORDER BY a DESC", 1)?.tsv == "NULL\t4\n4\t1\n-1\t1"
+        let grouped = query(tmp.path(), [], 2, "SELECT a, COUNT(*) AS n FROM events GROUP BY a ORDER BY n DESC, a LIMIT 2", 1)?
+        assert grouped.scans == 2 && grouped.reducers == 2
+        assert grouped.tsv == "NULL\t4\n-1\t1"
+        assert query(tmp.path(), [], 2, "SELECT COUNT(*), COUNT(a), SUM(a), COUNT(DISTINCT b) FROM events", 1)?.tsv == result.tsv
+        assert (try query(tmp.path(), [], 1, "SELECT SUM(nosuch) FROM events", 1)).is_err()
     }
 }

@@ -20,11 +20,26 @@ priv fn scan_part(dir: str, part: Part, plan: Plan, mut g: Groups) needs { std.s
     if scanned is .Err(e) { fail QueryError { message: "$path: $e" } }
 }
 
+// Only a sole scan or a reducer sees complete groups. Partial scans must
+// keep every candidate, including the values needed to merge DISTINCT.
+priv fn partition_reply(move g: Groups, plan: Plan, complete: bool) -> Reply {
+    if g.operator == .GroupedCount {
+        if complete { return Reply { rows: finalize_frequencies(g.freq, plan) } }
+        return Reply { counts: frequencies(g.freq) }
+    }
+    if !complete {
+        emit_distinct(mut g)
+    } else if !plan.group_by.is_empty() && plan.limit < g.rows.len() {
+        order_and_limit(mut g.rows, plan)
+    }
+    Reply { rows: move g.rows }
+}
+
 priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs } {
+    if !valid_task_shape(task) { return Reply { error: "invalid task shape" } }
     let plan = parse_sql(task.sql) catch { SqlError { message } => return Reply { error: message } }
     let g = Groups.new(plan)
     if task.reduce {
-        if !task.files.is_empty() { return Reply { error: "unexpected files in reduce task" } }
         if g.operator == .GroupedCount {
             if !task.rows.is_empty() { return Reply { error: "unexpected aggregate rows" } }
             g.freq.counts.reserve(task.counts.len())
@@ -32,23 +47,19 @@ priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs } {
                 if item.key is .Some(k) { count_key(mut g.freq, k, item.count) }
                 else { g.freq.nulls += item.count }
             }
-            return Reply { rows: final_counts(frequencies(g.freq), plan) }
+        } else {
+            if !task.counts.is_empty() { return Reply { error: "unexpected count block" } }
+            for row in task.rows {
+                if row.cells.len() != plan.aggregates.len() { return Reply { error: "invalid aggregate width" } }
+                g.merge(plan, row)
+            }
         }
-        if !task.counts.is_empty() { return Reply { error: "unexpected count block" } }
-        for row in task.rows {
-            if row.cells.len() != plan.aggregates.len() { return Reply { error: "invalid aggregate width" } }
-            g.merge(plan, row)
-        }
-        if plan.limit < g.rows.len() { order_and_limit(mut g.rows, plan) }
     } else {
-        if task.files.is_empty() || !task.rows.is_empty() || !task.counts.is_empty() { return Reply { error: "invalid scan task" } }
         for part in task.files {
             scan_part(dir, part, plan, mut g) catch { QueryError { message } => return Reply { error: message } }
         }
-        if g.operator == .GroupedCount { return Reply { counts: frequencies(g.freq) } }
-        emit_distinct(mut g)
     }
-    Reply { rows: move g.rows }
+    partition_reply(move g, plan, task.single || task.reduce)
 }
 
 priv fn handle_request(dir: str, request: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } {

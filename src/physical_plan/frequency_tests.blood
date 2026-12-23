@@ -1,0 +1,41 @@
+namespace bloodfusion
+
+test "frequency reducer matches a full sort for ties, NULL and signed keys" {
+    let f = Frequencies { counts: Map.new(), nulls: 7 }
+    for key in [std.i64.MIN, -1, 4, 0, std.i64.MAX, -7, 16] {
+        count_key(mut f, key, if key < 0 { 3 } else { 7 })
+    }
+    count_key(mut f, -1, 4)
+    let items = frequencies(f)
+    for order in ["n DESC, k", "n, k DESC", "k DESC", "k", "n DESC", "n"] {
+        let plan = parse_sql("SELECT k, COUNT(*) AS n FROM events GROUP BY k ORDER BY $order")?
+        let expected: Vec<Row> = []
+        for item in items { expected.push(frequency_row(item)) }
+        expected.sort_by { a, b => compare_rows(a, b, plan) }
+        for limit in 0..items.len() {
+            plan.limit = limit
+            let reduced = finalize_frequencies(f, plan)
+            assert reduced.len() == limit
+            for i in 0..limit {
+                assert reduced[i].key == expected[i].key
+                assert reduced[i].cells[0].lo == expected[i].cells[0].lo
+            }
+        }
+    }
+}
+
+test "frequency reducer handles empty, NULL-only and unbounded groups" {
+    let plan = parse_sql("SELECT k, COUNT(*) FROM events GROUP BY k")?
+    let f = Frequencies { counts: Map.new() }
+    assert finalize_frequencies(f, plan).is_empty()
+    f.nulls = 4
+    assert finish(finalize_frequencies(f, plan), plan) == "NULL\t4"
+    count_key(mut f, 0, 2)
+    count_key(mut f, -3, 6)
+    assert finish(finalize_frequencies(f, plan), plan) == "0\t2\n-3\t6\nNULL\t4"
+    plan.limit = 1
+    assert finish(finalize_frequencies(f, plan), plan) == "0\t2"
+    f.nulls = 0
+    let sorted = parse_sql("SELECT k, COUNT(*) FROM events GROUP BY k ORDER BY COUNT(*) DESC LIMIT 1")?
+    assert finish(finalize_frequencies(f, sorted), sorted) == "-3\t6"
+}

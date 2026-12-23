@@ -1,0 +1,36 @@
+namespace bloodfusion
+
+// Round only for display. Rankings and bar lengths use the unrounded medians.
+priv fn hundredths_ms(ns: u64) -> u64 {
+    ns / 10_000 + (if ns % 10_000 >= 5_000 { 1 } else { 0 })
+}
+
+priv fn timing_chart(name: str, engines: Vec<str>, medians: Vec<u64>) -> str {
+    if engines.is_empty() || engines.len() != medians.len() { return "$name · no comparable timings" }
+    let width: u64 = 0
+    let best = std.u64.MAX
+    let longest: u64 = 0
+    for i in 0..engines.len() {
+        width = std.num.max(width, std.text.str_width(engines[i]))
+        best = std.num.min(best, medians[i])
+        longest = std.num.max(longest, medians[i])
+    }
+    let digits = std.text.decimal_len(hundredths_ms(longest) / 100)
+    let out = "$name · median time"
+    for i in 0..engines.len() {
+        let ns = medians[i]
+        let units = hundredths_ms(ns)
+        let blocks: u64 = if ns == 0 { 0 } else {
+            std.num.max(1, (24.0 * ns.to_f64() / longest.to_f64() + 0.5).to_u64())
+        }
+        out.push("\n  ${engines[i]}")
+        out.push(std.text.repeat(" ", width - std.text.str_width(engines[i]) + 2))
+        std.text.push_pad_end(mut out, std.text.repeat("█", blocks), 26, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut out, units / 100, digits, std.text.Char(' '))
+        out.push(".")
+        std.text.push_u64_pad_start(mut out, units % 100, 2, std.text.Char('0'))
+        out.push(" ms")
+        if ns == best { out.push("  fastest") }
+    }
+    out
+}

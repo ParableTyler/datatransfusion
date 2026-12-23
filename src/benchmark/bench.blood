@@ -63,15 +63,15 @@ priv fn median(nanos: Vec<u64>) -> u64 {
     values[hi - 1] + (values[hi] - values[hi - 1]) / 2
 }
 
-priv fn native_samples(dir: str, sql: str, endpoints: Vec<std.sys.SocketAddr>, count: u64) -> Vec<Sample>
+priv fn native_samples(dir: str, sql: str, endpoints: Vec<std.sys.SocketAddr>, width: u64, count: u64) -> Vec<Sample>
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let samples: Vec<Sample> = []
     for _ in 0..count {
         let start = std.sys.Clock.now()
         // Request one task per worker even on a tiny smoke dataset.
-        let result = query(dir, endpoints, sql, 1)?
+        let result = query(dir, endpoints, width, sql, 1)?
         let nanos = std.sys.Clock.now() - start
-        if !endpoints.is_empty() && result.scans != endpoints.len() {
+        if result.scans != width {
             fail QueryError { message: "need at least one Parquet file per worker" }
         }
         samples.push(Sample { nanos, tsv: move result.tsv })
@@ -92,44 +92,64 @@ priv fn check_samples(samples: Vec<Sample>, expected: str, name: str, engine: st
     times
 }
 
-priv fn benchmark(dir: str, endpoints: Vec<std.sys.SocketAddr>, reps: u64)
+priv fn worker_counts(maximum: u64, scale: bool) -> Vec<u64> {
+    let widths: Vec<u64> = []
+    if scale {
+        let n: u64 = 1
+        while n < maximum { widths.push(n); n *= 2 }
+    }
+    widths.push(maximum)
+    widths
+}
+
+priv fn benchmark(dir: str, endpoints: Vec<std.sys.SocketAddr>, reps: u64, scale: bool)
     needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks }
     fails { BenchError, QueryError, std.sys.IoError } {
-    let threads = endpoints.len()
-    let engines: Vec<str> = ["bloodfusion", "clickhouse", "duckdb", "datafusion"]
+    let widths = worker_counts(endpoints.len(), scale)
+    let engines: Vec<str> = ["bloodfusion", "bloodfusion-local", "clickhouse", "duckdb", "datafusion"]
     let report = "query\tengine\tworkers_or_threads\tmedian_ns\tsamples_ns\n"
     let queries = if dir == HITS_DIR { clickbench() } else { workload() }
     for q in 0..queries.len() {
         let name = queries[q].name
         let sql = queries[q].sql
         let expected = ""
-        // Split long runs across four sessions, rotating the first engine
-        // so every engine occupies each slot once. Keep each warmup separate.
         let blocks = std.num.min(reps, engines.len())
-        let timings: Vec<Vec<u64>> = Vec.filled(engines.len(), [])
+        let timings: Vec<Vec<u64>> = Vec.filled(widths.len() * engines.len(), [])
+        // Rotate widths as well as engines. A query has one reference result
+        // across every width, transport, engine, warmup and measured execution.
         for block in 0..blocks {
-            let count = reps / blocks + (if block < reps % blocks { 1 } else { 0 })
-            for j in 0..engines.len() {
-                let index = (q + block + j) % engines.len()
-                let engine = engines[index]
-                let samples = if engine == "bloodfusion" {
-                    native_samples(dir, sql, endpoints, count + 1)?
-                } else {
-                    baseline(engine, dir, threads, count + 1, sql)?
+            let runs = 1 + reps / blocks + (if block < reps % blocks { 1 } else { 0 })
+            for w in 0..widths.len() {
+                let index = (q + block + w) % widths.len()
+                let width = widths[index]
+                let workers = endpoints.slice(0, width)
+                for j in 0..engines.len() {
+                    let i = (q + block + index + j) % engines.len()
+                    let engine = engines[i]
+                    let samples = match engine {
+                        "bloodfusion" => native_samples(dir, sql, workers, width, runs)?
+                        "bloodfusion-local" => native_samples(dir, sql, [], width, runs)?
+                        _ => baseline(engine, dir, width, runs, sql)?
+                    }
+                    if block == 0 && w == 0 && j == 0 { expected = samples[0].tsv.clone() }
+                    let checked = check_samples(samples, expected, name, engine)?
+                    for t in checked { timings[index * engines.len() + i].push(t) }
                 }
-                if block == 0 && j == 0 { expected = samples[0].tsv.clone() }
-                let checked = check_samples(samples, expected, name, engine)?
-                for t in checked { timings[index].push(t) }
             }
         }
-        for i in 0..engines.len() {
-            let engine = engines[i]
-            let times = timings[i]
-            let values: Vec<str> = []
-            for t in times { values.push("$t") }
-            let p50 = median(times)
-            report.push("$name\t$engine\t$threads\t$p50\t${std.text.join(values, ",")}\n")
-            std.sys.Stdio.eprintln("$name $engine ${std.text.fmt_f64_fixed(p50.to_f64() / 1000000.0, 2)} ms")
+        for w in 0..widths.len() {
+            let width = widths[w]
+            let medians: Vec<u64> = []
+            for i in 0..engines.len() {
+                let engine = engines[i]
+                let times = timings[w * engines.len() + i]
+                let values: Vec<str> = []
+                for t in times { values.push("$t") }
+                let p50 = median(times)
+                report.push("$name\t$engine\t$width\t$p50\t${std.text.join(values, ",")}\n")
+                medians.push(p50)
+            }
+            std.sys.Stdio.eprintln(timing_chart("$name · width $width", engines, medians))
         }
     }
     // No report is emitted for a partial or mismatched comparison.

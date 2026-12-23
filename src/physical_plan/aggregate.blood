@@ -52,6 +52,7 @@ priv struct Seen { slot: u64, value: i64 }
 pub struct Groups {
     priv operator: AggregateExec
     priv seen: Set<Seen>
+    priv primitive: PrimitiveDistinct
     priv freq: Frequencies
     slots: Map<Option<i64>, u64>
     rows: Vec<Row>
@@ -68,7 +69,10 @@ pub fn Groups.slot(mut g: Groups, plan: Plan, key: Option<i64>) -> u64 {
 }
 
 pub fn Groups.new(plan: Plan) -> Groups {
-    let g = Groups { operator: aggregate_exec(plan), slots: Map.new(), rows: [], seen: Set.new(), freq: Frequencies { counts: Map.new() } }
+    let g = Groups {
+        operator: aggregate_exec(plan), slots: Map.new(), rows: [], seen: Set.new(),
+        primitive: PrimitiveDistinct { values: Set.new() }, freq: Frequencies { counts: Map.new() },
+    }
     if plan.group_by.is_empty() { let _ = g.slot(plan, .None) }
     g
 }
@@ -77,7 +81,50 @@ priv fn add_distinct(mut g: Groups, slot: u64, j: u64, value: i64) {
     if g.seen.insert(Seen { slot, value }) { g.rows[slot].cells[j].lo += 1 }
 }
 
+priv fn aggregate_batch(columns: Vec<bloodarrow.Column>, n: u64, selected: [u64], plan: Plan, scan: Scan, mut g: Groups) {
+    if n == 0 { return }
+    if plan.group_by.is_empty() {
+        for j in 0..plan.aggregates.len() {
+            let col = scan.aggregates[j]
+            let kind = plan.aggregates[j].kind
+            if kind == .DistinctCount {
+                update_distinct_batch(mut g.primitive, columns[col], selected)
+                g.rows[0].cells[j].lo = g.primitive.values.len()
+            } else if col == std.u64.MAX {
+                combine(mut g.rows[0].cells[j], Cell { valid: true, lo: n }, .Count)
+            } else {
+                for offset in 0..n {
+                    let i = if selected.is_empty() { offset } else { selected[offset] }
+                    if !present(columns[col], i) { continue }
+                    let x: i64 = if kind == .Count { 1 } else { columns[col].values[i] }
+                    combine(mut g.rows[0].cells[j], Cell.of(x), kind)
+                }
+            }
+        }
+        return
+    }
+    for offset in 0..n {
+        let i = if selected.is_empty() { offset } else { selected[offset] }
+        let key: Option<i64> = if present(columns[scan.group], i) {
+            .Some(columns[scan.group].values[i])
+        } else { .None }
+        let slot = g.slot(plan, key)
+        for j in 0..plan.aggregates.len() {
+            let col = scan.aggregates[j]
+            if col != std.u64.MAX && !present(columns[col], i) { continue }
+            let kind = plan.aggregates[j].kind
+            let x: i64 = if kind == .Count { 1 } else { columns[col].values[i] }
+            if kind == .DistinctCount {
+                add_distinct(mut g, slot, j, x)
+            } else {
+                combine(mut g.rows[slot].cells[j], Cell.of(x), kind)
+            }
+        }
+    }
+}
+
 priv fn emit_distinct(mut g: Groups) {
+    if !g.primitive.values.is_empty() { g.rows[0].distinct = g.primitive.values.items() }
     for item in g.seen.items_view() { g.rows[item.slot].distinct.push(item.value) }
 }
 
@@ -85,7 +132,12 @@ pub fn Groups.merge(mut g: Groups, plan: Plan, row: Row) {
     let idx = g.slot(plan, row.key)
     for j in 0..plan.aggregates.len() {
         if plan.aggregates[j].kind == .DistinctCount {
-            for value in row.distinct { add_distinct(mut g, idx, j, value) }
+            if plan.group_by.is_empty() {
+                merge_distinct_batch(mut g.primitive, row.distinct)
+                g.rows[idx].cells[j].lo = g.primitive.values.len()
+            } else {
+                for value in row.distinct { add_distinct(mut g, idx, j, value) }
+            }
         } else {
             combine(mut g.rows[idx].cells[j], row.cells[j], plan.aggregates[j].kind)
         }

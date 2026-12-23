@@ -93,30 +93,6 @@ priv fn matches_filters(columns: Vec<bloodarrow.Column>, i: u64, plan: Plan, sca
     true
 }
 
-priv fn aggregate_batch(columns: Vec<bloodarrow.Column>, n: u64, selected: [u64], plan: Plan, scan: Scan, mut g: Groups) {
-    for offset in 0..n {
-        let i = if selected.is_empty() { offset } else { selected[offset] }
-        let slot: u64 = 0
-        if !plan.group_by.is_empty() {
-            let key: Option<i64> = if present(columns[scan.group], i) {
-                .Some(columns[scan.group].values[i])
-            } else { .None }
-            slot = g.slot(plan, key)
-        }
-        for j in 0..plan.aggregates.len() {
-            let col = scan.aggregates[j]
-            if col != std.u64.MAX && !present(columns[col], i) { continue }
-            let kind = plan.aggregates[j].kind
-            let x: i64 = if kind == .Count { 1 } else { columns[col].values[i] }
-            if kind == .DistinctCount {
-                add_distinct(mut g, slot, j, x)
-            } else {
-                combine(mut g.rows[slot].cells[j], Cell.of(x), kind)
-            }
-        }
-    }
-}
-
 priv fn scan_parquet(file: [u8], plan: Plan, mut g: Groups) fails { parquet.Error } {
     let meta = parquet.read_metadata_slice(file)?
     let scan = bind_scan(meta, plan)?

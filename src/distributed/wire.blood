@@ -1,9 +1,9 @@
 namespace bloodfusion
 
-// Version 1 uses little-endian integers inside the TCP frame. Strings are
+// Version 2 uses little-endian integers inside the TCP frame. Strings are
 // u32-length UTF-8. Both message types end with a rectangular row block.
-priv const TASK_HEADER: str = "BFT\x01"
-priv const REPLY_HEADER: str = "BFR\x01"
+priv const TASK_HEADER: str = "BFT\x02"
+priv const REPLY_HEADER: str = "BFR\x02"
 
 priv fn put_text(mut out: std.bytes.Bytes, s: str) {
     out.push_u32_le(s.len().to_u32())
@@ -122,11 +122,12 @@ priv fn take_counts(mut r: std.bytes.Reader) -> Vec<Frequency> fails { RpcError 
 }
 
 priv fn encode_task(t: Task) -> std.bytes.Bytes {
-    let size = TASK_HEADER.len() + 1 + 4 + t.sql.len() + 4 + 4 + 17 * t.counts.len() + row_block_bytes(t.rows)
+    let size = TASK_HEADER.len() + 2 + 4 + t.sql.len() + 4 + 4 + 17 * t.counts.len() + row_block_bytes(t.rows)
     for file in t.files { size += 12 + file.name.len() }
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_str(TASK_HEADER)
     out.push_byte(if t.reduce { 1 } else { 0 })
+    out.push_byte(if t.single { 1 } else { 0 })
     put_text(mut out, t.sql)
     out.push_u32_le(t.files.len().to_u32())
     for file in t.files {
@@ -143,6 +144,7 @@ priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     if !std.bytes.starts_with(bytes, TASK_HEADER) { fail RpcError { message: "unsupported task format" } }
     let r = std.bytes.Reader.new(bytes[TASK_HEADER.len()..bytes.len()])
     let .Some(reduce) = r.bool() else { fail RpcError { message: "invalid task kind" } }
+    let .Some(single) = r.bool() else { fail RpcError { message: "invalid single partition flag" } }
     let sql = take_text(mut r)?
     let .Some(n) = r.u32_le() else { fail RpcError { message: "missing file count" } }
     // Even an empty file name requires a 4-byte length and 8-byte file size.
@@ -155,7 +157,9 @@ priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     }
     let counts = take_counts(mut r)?
     let rows = take_rows(mut r)?
-    Task { sql, reduce, files, rows, counts }
+    let task = Task { sql, reduce, single, files, rows, counts }
+    if !valid_task_shape(task) { fail RpcError { message: "invalid task shape" } }
+    task
 }
 
 priv fn encode_reply(reply: Reply) -> std.bytes.Bytes {

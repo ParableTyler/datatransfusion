@@ -54,15 +54,31 @@ priv fn frequency_row(item: Frequency) -> Row {
     Row { key: item.key, cells: [Cell { valid: true, lo: item.count }] }
 }
 
-priv fn final_counts(items: Vec<Frequency>, plan: Plan) -> Vec<Row> {
-    let rows: Vec<Row> = []
-    if plan.limit < items.len() && !plan.order.is_empty() {
-        let indices = top_k_indices(items.len(), plan.limit) { i, j =>
-            frequency_before(items[i], items[j], plan)
+// Scan the final groups by index. Only retained heap entries need to become
+// rows. The coordinator still applies the final ORDER BY and LIMIT.
+priv fn select_frequencies(len: u64, plan: Plan, item: u64 -> Frequency) -> Vec<Row> {
+    let keep = std.num.min(len, plan.limit)
+    let rows = Vec.with_capacity<Row>(keep)
+    if keep < len && !plan.order.is_empty() {
+        let indices = top_k_indices(len, keep) { i, j =>
+            frequency_before(item(i), item(j), plan)
         }
-        for i in indices { rows.push(frequency_row(items[i])) }
+        for i in indices { rows.push(frequency_row(item(i))) }
     } else {
-        for i in 0..std.num.min(items.len(), plan.limit) { rows.push(frequency_row(items[i])) }
+        for i in 0..keep { rows.push(frequency_row(item(i))) }
     }
     rows
+}
+
+// Reducers have already merged all counts for each key. Borrow the hash
+// table's parallel arrays and expose the NULL group as the last slot, matching
+// frequencies() without allocating a second full collection of groups.
+priv fn finalize_frequencies(f: Frequencies, plan: Plan) -> Vec<Row> {
+    let keys = f.counts.keys_view()
+    let counts = f.counts.values_view()
+    let len = keys.len() + (if f.nulls > 0 { 1 } else { 0 })
+    select_frequencies(len, plan) { i =>
+        if i == keys.len() { Frequency { key: .None, count: f.nulls } }
+        else { Frequency { key: .Some(keys[i]), count: counts[i] } }
+    }
 }
