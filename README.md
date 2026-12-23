@@ -45,9 +45,10 @@ Results are headerless TSV on stdout. The coordinator reports task counts
 and wall times in nanoseconds on stderr. Scan and merge times include their
 worker calls. Partition time covers the coordinator's hash shuffle. Total
 time also includes planning and TSV formatting. The optional last argument
-sets target bytes per scan task. The
-default is 16 MiB. Pass `1` to exercise every available worker on small files.
-A single file still goes to one worker.
+sets target bytes per scan task. The default is 16 MiB. Pass `1` to request
+the maximum parallelism available on small inputs. When workers outnumber
+files, a single file can supply several tasks. Each owns a contiguous range
+of whole Parquet row groups. The ranges appear in `explain` output.
 
 ### Compare engines and worker counts
 
@@ -102,7 +103,7 @@ target/bloodfusion query bench/data 127.0.0.1:7801,127.0.0.1:7802 'SELECT SUM(am
 ```
 
 Use the same binary everywhere. The coordinator sends typed aggregate stages
-using protocol version 3. Older workers cannot decode these plans.
+using protocol version 4. Older workers cannot decode these plans.
 Use only trusted files and a trusted network. The binary TCP protocol is
 unauthenticated and unencrypted. Workers handle one request at a time.
 Intermediate results are in memory with a 128 MiB limit per message. A failed

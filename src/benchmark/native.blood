@@ -9,7 +9,7 @@ priv fn native_samples(dir: str, sql: str, endpoints: Vec<std.sys.SocketAddr>, w
         let result = query(dir, endpoints, width, sql, 1)?
         let nanos = std.sys.Clock.now() - start
         if result.scans != width {
-            fail QueryError { message: "need at least one Parquet file per worker" }
+            fail QueryError { message: "requested $width scans but the available input produced ${result.scans}" }
         }
         samples.push(Sample { nanos, tsv: move result.tsv })
     }

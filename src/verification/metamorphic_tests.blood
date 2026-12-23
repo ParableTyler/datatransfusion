@@ -127,12 +127,10 @@ test "metamorphic SQL answers survive renaming, shuffled rows and resharding" (s
     }
 }
 
-// The Blood parquet dependency is read-only. This test writer uses one row
-// group with two REQUIRED INT64 columns, each a single uncompressed PLAIN page.
-// Compact Thrift field headers are fixed. Only names, values and sizes vary.
-priv fn sample_integer(mut out: std.bytes.Bytes, value: u64) {
-    // ZigZag for non-negative metadata fields, then unsigned varint.
-    let n = value * 2
+// The Blood parquet dependency is read-only. Each generated row group has
+// two REQUIRED INT64 columns, each with a single uncompressed PLAIN page.
+priv fn sample_varint(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
     while n >= 128 {
         out.push_byte((128 | (n & 127)).to_u8())
         n = n >> 7
@@ -140,7 +138,12 @@ priv fn sample_integer(mut out: std.bytes.Bytes, value: u64) {
     out.push_byte(n.to_u8())
 }
 
-priv fn sample_page(mut out: std.bytes.Bytes, values: Vec<i64>) {
+priv fn sample_integer(mut out: std.bytes.Bytes, value: u64) {
+    // ZigZag for non-negative metadata fields.
+    sample_varint(mut out, value * 2)
+}
+
+priv fn sample_page(mut out: std.bytes.Bytes, values: [i64]) {
     out.push_bytes(b"\x15\x00\x15") // DATA_PAGE, uncompressed and stored byte lengths
     sample_integer(mut out, values.len() * 8)
     out.push_byte(0x15)
@@ -155,7 +158,7 @@ priv fn sample_parquet(a: str, xs: Vec<i64>, b: str, ys: Vec<i64>) -> std.bytes.
     sample_parquet_with_stats(a, xs, b, ys, false)
 }
 
-priv fn sample_bounds(mut out: std.bytes.Bytes, values: Vec<i64>) {
+priv fn sample_bounds(mut out: std.bytes.Bytes, values: [i64]) {
     let lo = values[0]
     let hi = values[0]
     for v in values {
@@ -171,58 +174,77 @@ priv fn sample_bounds(mut out: std.bytes.Bytes, values: Vec<i64>) {
 }
 
 priv fn sample_parquet_with_stats(a: str, xs: Vec<i64>, b: str, ys: Vec<i64>, stats: bool) -> std.bytes.Bytes {
-    assert !xs.is_empty() && xs.len() == ys.len() && a.len() < 128 && b.len() < 128
-    let out = std.bytes.Bytes.new()
-    out.push_str("PAR1")
-    sample_page(mut out, xs)
-    let chunk = out.len() - 4
-    sample_page(mut out, ys)
-    let footer = out.len()
-    // FileMetaData v1, root with two children. Generated names fit one length byte.
-    out.push_bytes(b"\x15\x02\x19\x3c\x48\x04root\x15\x04\x00")
-    let names = [a.clone(), b.clone()]
-    for name in names {
-        out.push_bytes(b"\x15\x04\x25\x00\x18")
-        out.push_byte(name.len().to_u8())
-        out.push_str(name)
-        out.push_byte(0)
+    sample_grouped_parquet(a, xs, b, ys, [xs.len()], stats)
+}
+
+// Append a data page to the file and its ColumnChunk to the separate footer.
+priv fn sample_chunk(mut file: std.bytes.Bytes, mut footer: std.bytes.Bytes,
+                     name: str, values: [i64], stats: bool) {
+    let offset = file.len()
+    sample_page(mut file, values)
+    let size = file.len() - offset
+    // Inline ColumnMetaData, INT64, encodings [PLAIN], one path segment.
+    footer.push_bytes(b"\x26\x00\x1c\x15\x04\x19\x15\x00\x19\x18")
+    sample_varint(mut footer, name.len())
+    footer.push_str(name)
+    footer.push_bytes(b"\x15\x00\x16") // UNCOMPRESSED, num_values
+    sample_integer(mut footer, values.len())
+    for _ in 0..2 {
+        footer.push_byte(0x16)
+        sample_integer(mut footer, size)
     }
-    out.push_byte(0x16)
-    sample_integer(mut out, xs.len())
-    out.push_bytes(b"\x19\x1c\x19\x2c") // one row group, two ColumnChunks
-    let offset: u64 = 4
-    for name in names {
-        // Inline ColumnMetaData, INT64, encodings [PLAIN], one path segment.
-        out.push_bytes(b"\x26\x00\x1c\x15\x04\x19\x15\x00\x19\x18")
-        out.push_byte(name.len().to_u8())
-        out.push_str(name)
-        out.push_bytes(b"\x15\x00\x16") // UNCOMPRESSED, num_values
-        sample_integer(mut out, xs.len())
-        for _ in 0..2 {
-            out.push_byte(0x16)
-            sample_integer(mut out, chunk)
-        }
-        out.push_byte(0x26) // data_page_offset
-        sample_integer(mut out, offset)
-        if stats {
-            if offset == 4 { sample_bounds(mut out, xs) }
-            else { sample_bounds(mut out, ys) }
-        }
-        out.push_bytes(b"\x00\x00")
-        offset += chunk
+    footer.push_byte(0x26) // data_page_offset
+    sample_integer(mut footer, offset)
+    if stats { sample_bounds(mut footer, values) }
+    footer.push_bytes(b"\x00\x00")
+}
+
+priv fn sample_grouped_parquet(a: str, xs: Vec<i64>, b: str, ys: Vec<i64>, sizes: [u64], stats: bool)
+    -> std.bytes.Bytes {
+    assert !sizes.is_empty() && xs.len() == ys.len()
+    let file = std.bytes.Bytes.new()
+    file.push_str("PAR1")
+    let footer = std.bytes.Bytes.new()
+    // FileMetaData v1, root with two children.
+    footer.push_bytes(b"\x15\x02\x19\x3c\x48\x04root\x15\x04\x00")
+    for name in [a.clone(), b.clone()] {
+        footer.push_bytes(b"\x15\x04\x25\x00\x18")
+        sample_varint(mut footer, name.len())
+        footer.push_str(name)
+        footer.push_byte(0)
     }
-    out.push_byte(0x16)
-    sample_integer(mut out, 2 * chunk)
-    out.push_byte(0x16)
-    sample_integer(mut out, xs.len())
-    out.push_byte(0)
+    footer.push_byte(0x16)
+    sample_integer(mut footer, xs.len())
+    footer.push_byte(0x19) // row_groups: list<struct>
+    if sizes.len() < 15 {
+        footer.push_byte((sizes.len() * 16 + 12).to_u8())
+    } else {
+        footer.push_byte(0xfc)
+        sample_varint(mut footer, sizes.len())
+    }
+    let start: u64 = 0
+    for n in sizes {
+        assert n > 0 && n <= xs.len() - start
+        let end = start + n
+        let offset = file.len()
+        footer.push_bytes(b"\x19\x2c") // two ColumnChunks
+        sample_chunk(mut file, mut footer, a, xs[start..end], stats)
+        sample_chunk(mut file, mut footer, b, ys[start..end], stats)
+        footer.push_byte(0x16)
+        sample_integer(mut footer, file.len() - offset)
+        footer.push_byte(0x16)
+        sample_integer(mut footer, n)
+        footer.push_byte(0)
+        start = end
+    }
+    assert start == xs.len()
     if stats {
         // FileMetaData.column_orders contains TYPE_DEFINED_ORDER for both columns.
-        out.push_bytes(b"\x39\x2c\x1c\x00\x00\x1c\x00\x00")
+        footer.push_bytes(b"\x39\x2c\x1c\x00\x00\x1c\x00\x00")
     }
-    out.push_byte(0)
-    let size = out.len() - footer
-    out.push_u32_le(size.to_u32())
-    out.push_str("PAR1")
-    out
+    footer.push_byte(0)
+    file.push_bytes(footer)
+    file.push_u32_le(footer.len().to_u32())
+    file.push_str("PAR1")
+    file
 }

@@ -1,9 +1,11 @@
 namespace bloodfusion
 
-// Version 3 uses little-endian integers inside the TCP frame. Strings are
-// u32-length UTF-8. Both message types end with a rectangular row block.
-priv const TASK_HEADER: str = "BFT\x03"
-priv const REPLY_HEADER: str = "BFR\x03"
+// Version 4 uses little-endian integers inside the TCP frame. Strings are
+// u32-length UTF-8. Each file carries its full size and [first, end) row
+// group assignment. Only (0, MAX) denotes an unsplit file.
+priv const TASK_HEADER: str = "BFT\x04"
+priv const REPLY_HEADER: str = "BFR\x04"
+priv const PART_FIXED_BYTES: u64 = 4 + 3 * 8
 
 priv fn put_text(mut out: std.bytes.Bytes, s: str) {
     out.push_u32_le(s.len().to_u32())
@@ -121,16 +123,22 @@ priv fn take_counts(mut r: std.bytes.Reader) -> Vec<Frequency> fails { RpcError 
     counts
 }
 
-priv fn encode_task(t: Task) -> std.bytes.Bytes {
+priv fn task_bytes(t: Task) -> u64 {
     let size = TASK_HEADER.len() + plan_bytes(t.stage) + 4 + 4 + 17 * t.counts.len() + row_block_bytes(t.rows)
-    for file in t.files { size += 12 + file.name.len() }
-    let out = std.bytes.Bytes.with_capacity(size)
+    for file in t.files { size += PART_FIXED_BYTES + file.name.len() }
+    size
+}
+
+priv fn encode_task(t: Task) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(task_bytes(t))
     out.push_str(TASK_HEADER)
     put_plan(mut out, t.stage)
     out.push_u32_le(t.files.len().to_u32())
     for file in t.files {
         put_text(mut out, file.name)
         out.push_u64_le(file.size)
+        out.push_u64_le(file.first_group)
+        out.push_u64_le(file.end_group)
     }
     put_counts(mut out, t.counts)
     put_rows(mut out, t.rows)
@@ -143,13 +151,18 @@ priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     let r = std.bytes.Reader.new(bytes[TASK_HEADER.len()..bytes.len()])
     let stage = take_plan(mut r)?
     let .Some(n) = r.u32_le() else { fail RpcError { message: "missing file count" } }
-    // Even an empty file name requires a 4-byte length and 8-byte file size.
-    if n.to_u64() > r.remaining() / 12 { fail RpcError { message: "invalid file count" } }
+    // Bound the allocation by the frame, reserving the final three u32
+    // fields for the frequency count, row count and row width.
+    if r.remaining() < 12 || n.to_u64() > (r.remaining() - 12) / PART_FIXED_BYTES {
+        fail RpcError { message: "invalid file count" }
+    }
     let files = Vec.with_capacity<Part>(n.to_u64())
     for _ in 0..n.to_u64() {
         let name = take_text(mut r)?
         let .Some(size) = r.u64_le() else { fail RpcError { message: "truncated file size" } }
-        files.push(Part { name, size })
+        let .Some(first_group) = r.u64_le() else { fail RpcError { message: "truncated first row group" } }
+        let .Some(end_group) = r.u64_le() else { fail RpcError { message: "truncated row group end" } }
+        files.push(Part { name, size, first_group, end_group })
     }
     let counts = take_counts(mut r)?
     let rows = take_rows(mut r)?

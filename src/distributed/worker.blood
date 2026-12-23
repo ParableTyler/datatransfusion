@@ -16,7 +16,7 @@ priv fn scan_part(dir: str, part: Part, plan: Plan, mut g: Groups) needs { std.s
         std.sys.IoError { .. } => fail QueryError { message: "cannot map $path" }
     }
     defer { let _ = try std.ReadMap.close(move mapping) }
-    let scanned = try scan_parquet(mapping.view_of(), plan, mut g)
+    let scanned = try scan_parquet(mapping.view_of(), part.first_group, part.end_group, plan, mut g)
     if scanned is .Err(e) { fail QueryError { message: "$path: $e" } }
 }
 

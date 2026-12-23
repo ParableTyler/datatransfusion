@@ -1,0 +1,78 @@
+namespace bloodfusion
+
+test "scan width respects the bytes budget before capping by available row groups" {
+    let a = Part { name: "a", size: 16 }
+    let b = Part { name: "b", size: 17 }
+    assert scan_width([a.clone(), b.clone()], 8, 16) == 3
+    assert scan_width([a.clone()], 8, 16) == 1
+    assert scan_width([a.clone()], 0, 0) == 1
+    assert scan_width([a.clone(), b.clone()], 2, 1) == 2
+    let huge = Part { name: "c", size: std.u64.MAX }
+    assert scan_width([a.clone(), b.clone(), huge.clone()], 8, 16) == 8
+    assert scan_width([a, b, huge], 8, std.u64.MAX) == 2
+}
+
+test "repartitioning gives larger inputs more ranges and never repeats a row group" {
+    let files: Vec<Part> = [Part { name: "a", size: 30 }, Part { name: "b", size: 5 }, Part { name: "c", size: 1 }]
+    let groups: Vec<Vec<u64>> = [[9, 1, 5, 5, 10], [1, 1], []]
+    let split = repartition_inputs(files, groups, 5)
+    assert split.len() == 5
+    for i in 0..3 { assert split[i].name == "a" && split[i].size == 30 }
+    assert split[0].first_group == 0 && split[0].end_group == 2
+    assert split[1].first_group == 2 && split[1].end_group == 4
+    assert split[2].first_group == 4 && split[2].end_group == 5
+    assert split[3].name == "b" && split[3].end_group == std.u64.MAX
+    assert split[4].name == "c" && split[4].end_group == std.u64.MAX
+    let all = repartition_inputs(files, groups, 100)
+    assert all.len() == 8 && all[7].name == "c"
+    for i in 0..7 {
+        assert all[i].first_group == (if i < 5 { i } else { i - 5 })
+        assert all[i].end_group == all[i].first_group + 1
+    }
+}
+
+test "a scan task cannot read a file twice or accept overlapping ranges" {
+    let p = parse_sql("select count(*) from sample")?
+    let part = Part { name: "a.parquet", size: 30, first_group: 0, end_group: 3 }
+    let task = Task { stage: stage_plan(p, .Partial), files: [part.clone(), part.clone()] }
+    assert !valid_task_shape(task)
+    task.files[1].first_group = 1
+    assert !valid_task_shape(task)
+    task.files[1].name = "b.parquet"
+    assert valid_task_shape(task)
+}
+
+// Exhaustively enumerate every possible cut on these small inputs. The
+// planner should minimize the largest partition while preserving file order.
+priv fn best_range_load(rows: Vec<u64>, start: u64, parts: u64) -> u64 {
+    let sum: u64 = 0
+    let best = std.u64.MAX
+    for i in start..rows.len() {
+        sum += rows[i]
+        if parts > 1 && rows.len() - i >= parts {
+            let tail = best_range_load(rows, i + 1, parts - 1)
+            best = std.num.min(best, std.num.max(sum, tail))
+        }
+    }
+    if parts == 1 { sum } else { best }
+}
+
+test "row group boundaries match the optimal contiguous partition load" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let rows: Vec<u64> = []
+    for _ in 0..rng.range_u64(2, 11) { rows.push(rng.range_u64(0, 18)) }
+    for count in 2..=rows.len() {
+        let parts = repartition_inputs([Part { name: "x", size: 8 }], [rows.clone()], count)
+        let start: u64 = 0
+        let peak: u64 = 0
+        assert parts.len() == count
+        for part in parts {
+            assert start == part.first_group && start < part.end_group && part.end_group <= rows.len()
+            let total: u64 = 0
+            for i in start..part.end_group { total += rows[i] }
+            peak = std.num.max(peak, total)
+            start = part.end_group
+        }
+        assert start == rows.len() && peak == best_range_load(rows, 0, count)
+    }
+}

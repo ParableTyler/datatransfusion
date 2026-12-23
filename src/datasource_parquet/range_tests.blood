@@ -1,0 +1,87 @@
+namespace bloodfusion
+
+test "a worker rejects stale ranges before statistics, predicate exclusion or decoding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scan-range-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_parquet("left_col", [1, 2], "right_col", [4, 6])
+        let part = Part { name: "fragment.parquet", size: file.len(), first_group: 1, end_group: 2 }
+        std.sys.Fs.write(tmp.join(part.name), std.bytes.Bytes.into_vec(move file))?
+        for sql in [
+            "SELECT COUNT(*) FROM logs", "SELECT SUM(left_col) FROM logs",
+            "SELECT MAX(right_col) FROM logs WHERE absent > 0", "SELECT COUNT(DISTINCT left_col) FROM logs"
+        ] {
+            let plan = parse_sql(sql)?
+            let g = Groups.new(plan)
+            assert (try scan_part(tmp.path(), part, plan, mut g)).is_err()
+        }
+    }
+}
+
+test "statistics, pushed predicates and grouped or scalar vectors obey the same half-open interval" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scan-interval-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("k", [9, 1, 1, 2, 2, 1, 8],
+                                         "v", [-20, 3, 4, 3, 5, 6, 100], [1, 3, 2, 1], true)
+        let part = Part { name: "fragment.parquet", size: file.len(), first_group: 1, end_group: 3 }
+        std.sys.Fs.write(tmp.join(part.name), std.bytes.Bytes.into_vec(move file))?
+        for (sql, expected) in [
+            ("SELECT COUNT(*), MIN(v), MAX(v) FROM logs", "5\t3\t6"),
+            ("SELECT COUNT(*), SUM(v) FROM logs WHERE v > 3", "3\t15"),
+            ("SELECT COUNT(DISTINCT v) FROM logs WHERE v > 3", "3"),
+            ("SELECT k, COUNT(*) FROM logs GROUP BY k ORDER BY k", "1\t3\n2\t2"),
+            ("SELECT k, SUM(v) FROM logs GROUP BY k ORDER BY k", "1\t13\n2\t8"),
+            ("SELECT k, COUNT(DISTINCT v) FROM logs WHERE v > 3 GROUP BY k ORDER BY k", "1\t2\n2\t1")
+        ] {
+            let plan = parse_sql(sql)?
+            let g = Groups.new(plan)
+            scan_part(tmp.path(), part, plan, mut g)?
+            let reply = partition_reply(move g, plan, true)
+            std.r#test.assert_eq_str(sql, format_rows(reply.rows, plan), expected)
+        }
+    }
+}
+
+test "narrowing preserves row group order and accounts for zero-row groups" {
+    let sizes: Vec<i64> = [7, 1, 3, 0, 5, 2]
+    for first in 0..sizes.len() {
+        for end in (first + 1)..(sizes.len() + 1) {
+            let meta = plan_fixture(.Int64, sizes)
+            narrow_row_groups(mut meta, first, end)?
+            assert meta.row_groups.len() == end - first
+            let total: i64 = 0
+            for i in first..end {
+                assert meta.row_groups[i - first].num_rows == sizes[i]
+                total += sizes[i]
+            }
+            assert meta.num_rows == total
+        }
+    }
+}
+
+test "only a whole-file scan can address an empty footer" {
+    let meta = plan_fixture(.Int64, [])
+    narrow_row_groups(mut meta, 0, std.u64.MAX)?
+    assert meta.num_rows == 0 && meta.row_groups.is_empty()
+    assert (try narrow_row_groups(mut meta, 0, 0)).is_err()
+    assert (try narrow_row_groups(mut meta, 0, 1)).is_err()
+    let other = plan_fixture(.Int64, [1, 2, 3])
+    for (first, end) in [(1u64, 1u64), (2, 1), (0, 4), (1, std.u64.MAX), (std.u64.MAX, std.u64.MAX)] {
+        assert (try narrow_row_groups(mut other, first, end)).is_err()
+        assert other.num_rows == 6 && other.row_groups.len() == 3 && other.row_groups[0].num_rows == 1
+    }
+}
+
+test "narrowing validates the original footer before discarding unassigned groups" {
+    for total in [-1i64, 2, 4, std.i64.MAX] {
+        let meta = plan_fixture(.Int64, [1, 2])
+        meta.num_rows = total
+        assert (try narrow_row_groups(mut meta, 1, 2)).is_err()
+        assert meta.num_rows == total && meta.row_groups.len() == 2 && meta.row_groups[0].num_rows == 1
+    }
+    let negative = plan_fixture(.Int64, [-1, 3])
+    assert (try narrow_row_groups(mut negative, 1, 2)).is_err()
+    let large = plan_fixture(.Int64, [1, parquet.MAX_RG_ROWS.to_i64() + 1])
+    assert (try narrow_row_groups(mut large, 0, 1)).is_err()
+}

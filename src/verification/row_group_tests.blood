@@ -1,0 +1,148 @@
+namespace bloodfusion
+
+// Exercise Compact Thrift's extended list length, multi-byte page sizes and
+// absolute data offsets. Read every column of every group independently.
+test "generated Parquet preserves unequal row groups across the short list boundary" {
+    let sizes: Vec<u64> = []
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    for i in 0u64..17 {
+        let n = if i == 15 { 135 } else { i + 1 }
+        sizes.push(n)
+        for j in 0..n {
+            xs.push(i.to_i64() - 6)
+            ys.push(9 - j.to_i64())
+        }
+    }
+    let file = sample_grouped_parquet("section", xs, "reading", ys, sizes, true)
+    let meta = parquet.read_metadata_slice(file)?
+    assert meta.row_groups.len() == sizes.len() && meta.num_rows == xs.len().to_i64()
+    let start: u64 = 0
+    for i in 0..sizes.len() {
+        let end = start + sizes[i]
+        assert meta.row_groups[i].num_rows == sizes[i].to_i64()
+        assert bloodarrow.read_column(file, meta, i, 0)?.values == xs.slice(start, end)
+        assert bloodarrow.read_column(file, meta, i, 1)?.values == ys.slice(start, end)
+        start = end
+    }
+}
+
+// Use a unique key per group. The actual partial replies reveal which groups
+// each task read, independently of how the planner represents its ranges.
+test "one Parquet file splits into contiguous nonoverlapping partial inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("group-ranges-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let sizes: Vec<u64> = [5, 1, 31, 2, 7, 3, 18]
+        let keys: Vec<i64> = []
+        let values: Vec<i64> = []
+        for i in 0..sizes.len() {
+            for j in 0..sizes[i] {
+                keys.push(i.to_i64() - 5)
+                values.push(j.to_i64())
+            }
+        }
+        let file = sample_grouped_parquet("slot", keys, "value", values, sizes, false)
+        std.sys.Fs.write(tmp.join("unequal.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let sql = "SELECT slot, COUNT(*) AS n FROM input GROUP BY slot ORDER BY n DESC, slot LIMIT 1"
+        for width in [2u64, 4u64, 12u64] {
+            let plan = physical_plan(tmp.path(), sql, width, 1)?
+            assert plan.tasks.len() == std.num.min(width, sizes.len())
+            let seen = Vec.filled(sizes.len(), false)
+            for task in plan.tasks {
+                assert task.stage.mode == .Partial
+                let reply = execute_task(tmp.path(), task)
+                assert reply.error.is_empty() && !reply.counts.is_empty()
+                let first = sizes.len()
+                let last: u64 = 0
+                for item in reply.counts {
+                    let .Some(k) = item.key else { fail QueryError { message: "missing row group marker" } }
+                    let i = (k + 5).to_u64()
+                    assert i < sizes.len() && !seen[i] && item.count == sizes[i]
+                    seen[i] = true
+                    first = std.num.min(first, i)
+                    last = std.num.max(last, i)
+                }
+                assert last - first + 1 == reply.counts.len()
+            }
+            for present in seen { assert present }
+        }
+        let single = physical_plan(tmp.path(), sql, 12, std.u64.MAX)?
+        assert single.tasks.len() == 1 && single.tasks[0].stage.mode == .Single
+    }
+}
+
+// Repack identical rows into one or two files. The second file reverses
+// physical column order and omits statistics, forcing ordinary page reads.
+test "uneven row group splits preserve aggregates, pruning and global top K" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let table = "input_${rng.next()}"
+        let key = "key_${rng.next()}"
+        let value = "val_${rng.next()}"
+        let sizes: Vec<u64> = [13, 29, 7, 38, 16, 23, 11]
+        rng.shuffle(mut sizes)
+        let keys: Vec<i64> = []
+        let values: Vec<i64> = []
+        let rows: Vec<SamplePair> = []
+        let selected: Vec<SamplePair> = []
+        let cutoff = rng.range_i64(-8, 9)
+        let limit = rng.range_u64(1, 5)
+        for i in 0..sizes.len() {
+            for j in 0..sizes[i] {
+                // Most groups fit direct indexing. One group needs the hash
+                // table, sharing the other keys with previous and later groups.
+                let k = if i == 3 && j == 0 { -9_000_000_001 } else { rng.range_i64(-3, 4) }
+                // Groups are fully excluded, fully included or partially selected.
+                let v = cutoff + match i % 3 {
+                    0 => rng.range_i64(-12, -1),
+                    1 => rng.range_i64(0, 12),
+                    _ => if j % 2 == 0 { 1 } else { -2 },
+                }
+                keys.push(k)
+                values.push(v)
+                rows.push(SamplePair { key: k, value: v })
+                if v >= cutoff { selected.push(SamplePair { key: k, value: v }) }
+            }
+        }
+        let want = sample_answers(rows, cutoff, limit)
+        let kept = sample_answers(selected, cutoff, limit)
+        let cases: Vec<(str, str, bool)> = [
+            ("SELECT COUNT(*) FROM $table", "${rows.len()}", false),
+            ("SELECT SUM($value) FROM $table", want.sum, false),
+            ("SELECT COUNT(DISTINCT $value), SUM($value) FROM $table", want.scalar, false),
+            ("SELECT COUNT(*), COUNT($value), MIN($value), MAX($value) FROM $table", want.metadata, false),
+            ("SELECT COUNT(*), SUM($value) FROM $table WHERE $value >= $cutoff", want.filtered, false),
+            ("SELECT COUNT(*), SUM($value), COUNT(DISTINCT $value) FROM $table WHERE $value > ${cutoff + 12}", "0\tNULL\t0", false),
+            ("SELECT $key, COUNT(*), SUM($value) FROM $table GROUP BY $key ORDER BY $key", want.dense, true),
+            ("SELECT $key, COUNT(*) AS n FROM $table GROUP BY $key ORDER BY n DESC, $key LIMIT $limit", want.top, true),
+            ("SELECT $key, COUNT(*) AS n FROM $table WHERE $value >= $cutoff GROUP BY $key ORDER BY n DESC, $key LIMIT $limit", kept.top, true),
+            ("SELECT $key, COUNT(DISTINCT $value), SUM($value) FROM $table WHERE $value >= $cutoff GROUP BY $key ORDER BY $key", kept.groups, true),
+            ("SELECT $key, COUNT(DISTINCT $value) AS u FROM $table GROUP BY $key ORDER BY u DESC, $key LIMIT $limit", want.ranked, true),
+        ]
+        for files in [1u64, 2u64] {
+            let tmp = std.r#test.TempDir.with_prefix("split-groups-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let split = if files == 1 { sizes.len() } else { rng.range_u64(1, sizes.len()) }
+            let end: u64 = 0
+            for i in 0..split { end += sizes[i] }
+            let first = sample_grouped_parquet(key, keys.slice(0, end), value, values.slice(0, end), sizes[0..split], true)
+            std.sys.Fs.write(tmp.join("a-${rng.next()}.parquet"), std.bytes.Bytes.into_vec(move first))?
+            if files == 2 {
+                let second = sample_grouped_parquet(value, values.slice(end, rows.len()),
+                    key, keys.slice(end, rows.len()), sizes[split..], false)
+                std.sys.Fs.write(tmp.join("b-${rng.next()}.parquet"), std.bytes.Bytes.into_vec(move second))?
+            }
+            for width in [1u64, 2u64, 4u64, 11u64] {
+                let scans = std.num.min(sizes.len(), width)
+                for (sql, expected, grouped) in cases {
+                    let answer = query(tmp.path(), [], width, sql, 1)?
+                    std.r#test.assert_eq_str("$files files, $width workers, $sql", answer.tsv, expected)
+                    assert answer.scans == scans
+                    assert answer.reducers == (if grouped && scans > 1 { scans } else { 0 })
+                    if !grouped { assert answer.partial_rows == scans }
+                }
+            }
+        }
+    }
+}

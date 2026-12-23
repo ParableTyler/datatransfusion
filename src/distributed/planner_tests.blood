@@ -1,10 +1,10 @@
 namespace bloodfusion
 
-test "scan task count rounds up and caps at available files and workers" {
+test "whole file scan tasks cap at available inputs and use round robin" {
     let p = parse_sql("select count(*) from t")?
     let files: Vec<Part> = []
     for i in 0..7 { files.push(Part { name: "$i.parquet", size: 5 }) }
-    let tasks = scan_tasks(p, files, 4, 12)
+    let tasks = scan_tasks(p, files, scan_width(files, 4, 12))
     assert tasks.len() == 3
     let assigned: Vec<str> = []
     for i in 0..tasks.len() {
@@ -12,12 +12,12 @@ test "scan task count rounds up and caps at available files and workers" {
         for part in tasks[i].files { assigned.push(part.name.clone()) }
     }
     assert assigned == ["0.parquet", "3.parquet", "6.parquet", "1.parquet", "4.parquet", "2.parquet", "5.parquet"]
-    assert scan_tasks(p, files, 2, 1).len() == 2
-    assert scan_tasks(p, files, 12, 1).len() == 7
-    let one = scan_tasks(p, files, 12, 35)
+    assert scan_tasks(p, files, scan_width(files, 2, 1)).len() == 2
+    assert scan_tasks(p, files, scan_width(files, 12, 1)).len() == 7
+    let one = scan_tasks(p, files, scan_width(files, 12, 35))
     assert one.len() == 1 && one[0].stage.mode == .Single
-    assert scan_tasks(p, files, 1, 1)[0].stage.mode == .Single
-    assert scan_tasks(p, files.slice(0, 1), 4, 1)[0].stage.mode == .Single
+    assert scan_tasks(p, files, scan_width(files, 1, 1))[0].stage.mode == .Single
+    assert scan_tasks(p, files.slice(0, 1), 4)[0].stage.mode == .Single
 }
 
 priv fn reduce_for_test(sql: str, move replies: Vec<Reply>) -> str needs { std.sys.Fs }
@@ -126,7 +126,7 @@ test "single scalar DISTINCT keeps its cardinality without exporting the set" {
 test "scan and reduce stages see only their own part of a plan" {
     let plan = parse_sql("select k, count(*) as n from logs where v >= -4 group by k order by n desc, k limit 3")?
     let files: Vec<Part> = [Part { name: "a.parquet", size: 5 }, Part { name: "b.parquet", size: 5 }]
-    let physical = plan_stages(plan, files, 2, 1)
+    let physical = plan_stages(plan, files, 2)
     let leaf = decode_task(encode_task(physical.tasks[0]))?
     assert leaf.stage.mode == .Partial && leaf.stage.operator == .GroupedCount
     assert leaf.stage.expressions.filters[0].value == -4
@@ -135,7 +135,7 @@ test "scan and reduce stages see only their own part of a plan" {
     assert reducer.mode == .FinalPartitioned && reducer.operator == .GroupedCount
     assert reducer.expressions.filters.is_empty()
     assert reducer.expressions.order.len() == 2 && reducer.expressions.limit == 3
-    let single = plan_stages(plan, files, 1, 1)
+    let single = plan_stages(plan, files, 1)
     assert single.tasks[0].stage.mode == .Single && single.tasks[0].stage.expressions.limit == 3
     assert single.tasks[0].stage.expressions.filters.len() == 1
 }
@@ -144,8 +144,8 @@ test "equivalent inputs encode the same executable task without SQL or output al
     let file = Part { name: "input.parquet", size: 42 }
     let a = parse_sql("SELECT MAX(x) AS name_a FROM inventory WHERE x > -5 ORDER BY name_a")?
     let b = parse_sql("select max(X) as something_else from raw_data where X > -5 order by max(x);")?
-    let first = encode_task(scan_tasks(a, [file.clone()], 1, 1)[0])
-    let second = encode_task(scan_tasks(b, [file], 1, 1)[0])
+    let first = encode_task(scan_tasks(a, [file.clone()], 1)[0])
+    let second = encode_task(scan_tasks(b, [file], 1)[0])
     assert std.bytes.eq(first, second)
     let task = decode_task(first)?
     assert task.stage.operator == .ScalarAggregate && task.stage.expressions.aggregates[0].kind == .Max

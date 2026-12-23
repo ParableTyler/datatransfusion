@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Based on DataFusion 56.0.0, datasource/src/file_groups.rs,
+// FileGroupPartitioner::repartition_preserving_order. Keep a file's ranges
+// contiguous, aligning each cut to a Parquet row group.
+namespace bloodfusion
+
+// Divide the total by the byte budget as we go. Even if the total size
+// exceeds u64, the quotient need only be accurate up to the worker count.
+priv fn scan_width(files: Vec<Part>, workers: u64, budget: u64) -> u64 {
+    let unit = std.num.max(1, budget)
+    let cap = std.num.max(1, workers)
+    let full: u64 = 0
+    let extra: u64 = 0
+    for file in files {
+        if file.size / unit >= cap - full { return cap }
+        full += file.size / unit
+        let tail = file.size % unit
+        if tail >= unit - extra {
+            extra = tail - (unit - extra)
+            full += 1
+            if full == cap { return cap }
+        } else { extra += tail }
+    }
+    if extra > 0 { full += 1 }
+    std.num.max(1, full)
+}
+
+// For a fixed maximum load, taking the longest possible prefix minimizes
+// the number of contiguous ranges. Binary search the smallest feasible
+// maximum. Group row counts were checked against the footer total.
+priv fn range_load(rows: Vec<u64>, count: u64) -> u64 {
+    let low: u64 = 0
+    let high: u64 = 0
+    for n in rows {
+        low = std.num.max(low, n)
+        high += n
+    }
+    low = std.num.max(low, high / count)
+    while low < high {
+        let bound = low + (high - low) / 2
+        let used: u64 = 1
+        let load: u64 = 0
+        for n in rows {
+            if load + n > bound {
+                used += 1
+                if used > count { break }
+                load = 0
+            }
+            load += n
+        }
+        if used > count { low = bound + 1 } else { high = bound }
+    }
+    low
+}
+
+priv fn split_file(mut result: Vec<Part>, file: Part, rows: Vec<u64>, count: u64) {
+    if count == 1 {
+        result.push(file.clone())
+        return
+    }
+    let bound = range_load(rows, count)
+    let first: u64 = 0
+    for i in 0..count {
+        let end = first
+        let load: u64 = 0
+        // Leave at least one row group for every remaining range.
+        let stop = rows.len() - (count - i - 1)
+        while end < stop && load + rows[end] <= bound {
+            load += rows[end]
+            end += 1
+        }
+        result.push(Part { name: file.name.clone(), size: file.size, first_group: first, end_group: end })
+        first = end
+    }
+}
+
+// Give spare partitions to the largest remaining average file slice.
+// An empty file still needs one task for normal schema and error handling.
+priv fn repartition_inputs(files: Vec<Part>, groups: Vec<Vec<u64>>, width: u64) -> Vec<Part> {
+    let counts = Vec.filled<u64>(files.len(), 1)
+    let allocated = files.len()
+    while allocated < width {
+        let largest = files.len()
+        let score: u64 = 0
+        for i in 0..files.len() {
+            if groups[i].len() <= counts[i] { continue }
+            let size = files[i].size / counts[i]
+            if largest == files.len() || size > score { largest = i; score = size }
+        }
+        if largest == files.len() { break }
+        counts[largest] += 1
+        allocated += 1
+    }
+    let result = Vec.with_capacity<Part>(allocated)
+    for i in 0..files.len() { split_file(mut result, files[i], groups[i], counts[i]) }
+    result
+}

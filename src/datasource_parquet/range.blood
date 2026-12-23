@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Apache DataFusion 55.3.0, datasource-parquet/src/row_group_filter.rs.
+// Workers receive row group ordinals in place of byte offsets.
+namespace bloodfusion
+
+// Narrow the owned footer once for every scan operator. Column chunk offsets
+// remain absolute, so the file mapping is shared unchanged with the decoder.
+priv fn narrow_row_groups(mut meta: parquet.FileMetaData, first: u64, end: u64) fails { parquet.Error } {
+    let n = meta.row_groups.len()
+    let whole_file = first == 0 && end == std.u64.MAX
+    if !whole_file && (first >= end || end > n) {
+        fail .InvalidQuery { msg: "row group interval [$first, $end) outside footer of length $n" }
+    }
+    let stop = if whole_file { n } else { end }
+    // Bound both sums by the declared file count, even for a corrupt footer.
+    let remaining = meta.num_rows
+    let selected: i64 = 0
+    for i in 0..n {
+        let rows = meta.row_groups[i].num_rows
+        if rows < 0 || rows > remaining { fail .InvalidPage }
+        if rows.to_u64() > parquet.MAX_RG_ROWS { fail .SizeLimit }
+        remaining -= rows
+        if i >= first && i < stop { selected += rows }
+    }
+    if remaining != 0 { fail .InvalidPage }
+
+    // Forward swaps preserve order even when source and destination overlap.
+    if first > 0 {
+        for i in first..stop { meta.row_groups.swap(i - first, i) }
+    }
+    meta.row_groups.truncate(stop - first)
+    meta.num_rows = selected
+}

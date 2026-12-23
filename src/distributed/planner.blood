@@ -4,7 +4,14 @@ namespace bloodfusion
 
 pub struct QueryError { pub message: str }
 
-priv struct Part { name: str, size: u64 }
+// Size always describes the complete file. A finite range owns the row
+// groups in [first_group, end_group). (0, MAX) means the entire file.
+priv struct Part {
+    name: str
+    size: u64
+    first_group: u64 = 0
+    end_group: u64 = std.u64.MAX
+}
 
 // A stage contains only the physical expressions its worker needs.
 // Partial aggregation precedes the exchange. Each final partition owns
@@ -48,6 +55,12 @@ priv fn valid_task_shape(t: Task) -> bool {
         }
         true
     } else {
+        let names = Set.new<str>()
+        for part in t.files {
+            if t.files.len() > 1 && !names.insert(part.name.clone()) { return false }
+            if part.first_group >= part.end_group ||
+               (part.end_group == std.u64.MAX && part.first_group != 0) { return false }
+        }
         !t.files.is_empty() && t.rows.is_empty() && t.counts.is_empty()
     }
 }
@@ -76,13 +89,10 @@ priv fn files_in(dir: str) -> Vec<Part> needs { std.sys.Fs } fails { QueryError 
     files
 }
 
-// The upstream estimator divides by bytes per partition and target partitions.
-// A worker here has one scan thread. Whole files are the smallest work unit.
-priv fn scan_tasks(plan: Plan, files: Vec<Part>, workers: u64, budget: u64) -> Vec<Task> {
-    let total: u64 = 0
-    for part in files { total += part.size }
-    let wanted = if total == 0 { 1 } else { 1 + (total - 1) / std.num.max(1, budget) }
-    let count = std.num.min(wanted, std.num.min(workers, files.len()))
+// Files are round-robin assigned when there are more files than workers.
+// A split input already has one non-overlapping range per scan task.
+priv fn scan_tasks(plan: Plan, files: Vec<Part>, width: u64) -> Vec<Task> {
+    let count = std.num.min(width, files.len())
     let tasks: Vec<Task> = []
     let stage = stage_plan(plan, if count == 1 { .Single } else { .Partial })
     for _ in 0..count { tasks.push(Task { stage: stage.clone() }) }
@@ -134,8 +144,8 @@ priv fn stage_plan(plan: Plan, mode: AggregateMode) -> StagePlan {
     StagePlan { mode, operator: aggregate_exec(plan), expressions }
 }
 
-priv fn plan_stages(logical: Plan, files: Vec<Part>, workers: u64, budget: u64) -> PhysicalPlan {
-    let tasks = scan_tasks(logical, files, std.num.max(1, workers), budget)
+priv fn plan_stages(logical: Plan, files: Vec<Part>, width: u64) -> PhysicalPlan {
+    let tasks = scan_tasks(logical, files, width)
     let exchange: Exchange = if tasks.len() == 1 { .Single }
         else if logical.group_by.is_empty() { .Coalesce }
         else { .HashShuffle { reducer: stage_plan(logical, .FinalPartitioned) } }
@@ -148,13 +158,18 @@ priv fn physical_plan(dir: str, sql: str, workers: u64, budget: u64) -> Physical
     let files = files_in(dir)?
     // Validate the original projection and filter inputs first. A contradiction
     // may remove every scan, but cannot turn an unknown column into a valid one.
-    validate_columns(dir, files, logical)?
+    let width = scan_width(files, workers, budget)
+    let groups = inspect_inputs(dir, files, logical, width > files.len() && logical.limit > 0)?
     if logical.limit == 0 { return PhysicalPlan { logical, exchange: .Empty, tasks: [] } }
     let .Some(filters) = simplify_predicates(logical.filters) else {
         return PhysicalPlan { logical, exchange: .Empty, tasks: [] }
     }
     logical.filters = move filters
-    plan_stages(logical, files, workers, budget)
+    if width > files.len() {
+        let ranges = repartition_inputs(files, groups, width)
+        return plan_stages(logical, ranges, width)
+    }
+    plan_stages(logical, files, width)
 }
 
 /// Inspect the same stage plan used by query without starting workers or decoding pages.
@@ -168,7 +183,10 @@ pub fn explain(dir: str, sql: str, workers: u64, budget: u64) -> str
     let text = "ParquetScan tasks=${plan.tasks.len()} predicates=${plan.logical.filters.len()}\n"
     for i in 0..plan.tasks.len() {
         let names: Vec<str> = []
-        for part in plan.tasks[i].files { names.push(part.name.clone()) }
+        for part in plan.tasks[i].files {
+            if part.end_group == std.u64.MAX { names.push(part.name.clone()) }
+            else { names.push("${part.name} groups=[${part.first_group},${part.end_group})") }
+        }
         text.push("  $i  ${std.text.join(names, ", ")}\n")
     }
     let stage = if plan.exchange is .Single { "FinalAggregate" } else { "PartialAggregate" }

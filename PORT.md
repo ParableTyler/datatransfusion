@@ -7,7 +7,7 @@ The [upstream inventory](docs/UPSTREAM.md) tracks remaining dependencies and int
 | Component | Upstream reference | Blood implementation and differences |
 | --- | --- | --- |
 | SQL and logical planning | DataFusion SQL, logical expressions | [Handwritten parser](src/sql/sql.blood) for one relation, integer predicates and aggregates. The [optimizer](src/optimizer/) intersects signed integer ranges, removes redundant predicates and detects contradictions. No general logical optimizer. |
-| Physical planning | [DataFusion Distributed 6.0.0](https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/src) · `events/defaults/file_scan_config.rs`, `routing.rs`, `distributed_planner` | [Planner](src/distributed/planner.blood) adapts the scan size estimator, round-robin file assignment and stage boundaries. One partition per task, whole files only. A shared stage offset rotates assignments. |
+| Physical planning | [DataFusion Distributed 6.0.0](https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/src) · `events/defaults/file_scan_config.rs`, `routing.rs`, `distributed_planner` | [Planner](src/distributed/planner.blood) adapts the scan size estimator, round-robin file assignment and stage boundaries. One partition per task. [File partitioning](src/distributed/file_groups.blood) adapts DataFusion 56.0.0 `datasource/src/file_groups.rs` to row-group boundaries. A shared stage offset rotates assignments. |
 | Schema and scan | [DataFusion 55.3.0](https://docs.rs/crate/datafusion-datasource-parquet/55.3.0/source/src/) · `access_plan.rs`, `row_group_filter.rs`, `opener/mod.rs`, [schema rewriter](https://docs.rs/crate/datafusion-physical-expr-adapter/55.3.0/source/src/schema_rewriter.rs) | [File binding, pruning and selection](src/datasource_parquet/). Missing nullable fields, signed min/max bounds, skip/scan/selection and full-match proofs. No type-coercion engine or page index. |
 | Columnar reader | [Arrow Rust Parquet 59.3.2](https://docs.rs/crate/parquet/59.3.2/source/src/) · `file/serialized_reader.rs`, `column/reader.rs`, `arrow/record_reader`, `arrow/arrow_reader/selection/algebra.rs` | [BloodArrow](https://github.com/ParableTyler/bloodarrow/tree/54cde467fa697790ce6c35681dee425d23ad918c) adapts page handling, dictionary decoding and null padding. BloodFusion consumes the integer vectors directly. BloodArrow can also return Arrow RecordBatch values. [Access plan](src/datasource_parquet/access_plan.blood) implements run intersection. |
 | Aggregation | DataFusion [primitive](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/native.rs) and [grouped](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/groups.rs) distinct accumulators and [top-K heap](https://docs.rs/crate/datafusion-physical-plan/55.3.0/source/src/aggregates/topk/heap.rs) | [Physical operators](src/physical_plan/) adapt both distinct states and the bounded heap. The compact integer counters and dense sum table are BloodFusion-specific. |
@@ -20,9 +20,12 @@ The [upstream inventory](docs/UPSTREAM.md) tracks remaining dependencies and int
    schemas. Simplify predicates after binding. Contradictions and LIMIT 0
    dispatch no tasks. Empty global aggregates retain SQL count and null
    semantics. Choose an aggregate implementation from the expressions.
-   Estimate scan tasks as the
-   ceiling of total bytes divided by the task budget, capped by file count and
-   worker count. Assign each sorted file name to exactly one task.
+   Estimate scan tasks as the ceiling of total bytes divided by the task
+   budget, capped by worker count. Assign sorted files round-robin. If
+   more tasks are available, give extra partitions to the largest average
+   file slices. Within a split file, minimize the maximum row count across
+   its assigned ranges while preserving row group order. Each row group
+   belongs to exactly one task. Empty files keep a single whole-file scan.
 2. The coordinator builds a typed plan per stage. Partial scans receive
    predicates without final sorting or limits. Reducers receive aggregate
    and ordering expressions without scan predicates. Single scans see the
@@ -50,8 +53,12 @@ Use `bloodfusion explain` to inspect file assignment, aggregate selection,
 exchange and limit placement. It reads metadata without executing a worker.
 The coordinator uses the same physical plan and task handler for both
 `local:N` and `N`. In-process tasks share memory and return typed results.
-Protocol version 3 sends the physical operator, mode, typed expressions
-and either file assignments or partial states. Workers bind column positions
+Protocol version 4 sends the physical operator, mode, typed expressions
+and either file assignments or partial states. Each assignment carries its
+file name, full file size, first group and exclusive end group. The three
+integers are little-endian u64 values. Only `(0, u64::MAX)` means the whole
+file. A worker validates its range and the footer row count before any
+pushdown and keeps the original absolute page offsets. Workers bind column positions
 per file without parsing SQL. Both ends must use the same protocol version.
 
 ## Boundaries for future work
