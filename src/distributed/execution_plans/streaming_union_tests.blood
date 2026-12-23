@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/execution_plans/children_isolator_union.rs.
+namespace bloodfusion
+
+test "streaming union wraps child contexts and subtracts unequal partition counts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("union-projected-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        for i in 0..4 {
+            let k = i.to_i64()
+            let rows: Vec<DistinctInput> = [
+                DistinctInput { key: k, a: .Some(50 - k), b: .Some(1) },
+                DistinctInput { key: k + 10, a: .None, b: .Some(-1) }
+            ]
+            let file = distinct_parquet(["k", "v", "gate"], rows, [2])
+            std.sys.Fs.write(tmp.join("$i.parquet"), std.bytes.Bytes.into_vec(move file))?
+        }
+        let two = TaskCountAnnotation.exact(2, 2.0)?
+        let tasks = split_children([two, two], 3)?
+        let projection: Vec<str> = ["v", "k", "v"]
+        let left = prepare_parquet_scan(tmp.path(), projection, [Filter { column: "gate", op: .Gt, value: 0 }], 2, 2)?
+        let right = prepare_parquet_scan(tmp.path(), projection, [Filter { column: "gate", op: .Lt, value: 0 }], 2, 1)?
+        let union = StreamingUnionExec.try_new([move left, move right], move tasks)?
+        assert union.properties().partition_count == 3
+        let schema = union.properties().schema
+        assert schema.fields.len() == 3
+        for i in 0..3 { assert schema.fields[i] == arrow.Field.new(projection[i], .Int64, true) }
+
+        // c1's second task wraps to slot 0, after both partitions of c0.
+        // Check each partition by address, in a different order from planning.
+        let expected: Vec<Vec<Vec<i64>>> = [
+            [[0], [1], [11, 13]], [[2], [3], []], [[10, 12], [], []]
+        ]
+        for slot in [2u64, 0, 1] {
+            let context = DistributedTaskContext { task_index: slot, task_count: 3 }
+            for p in [2u64, 1, 0] {
+                let stream = union.execute(tmp.path(), p, context)?
+                defer ObservedStream.close(move stream)
+                assert stream.schema() == schema
+                let actual: Vec<i64> = []
+                while stream.next()? is .Some(batch) {
+                    assert batch.schema() == schema && batch.num_rows() > 0
+                    let .Primitive(keys) = batch.column(1) else { assert false; return }
+                    for j in 0..batch.num_rows() {
+                        let key = keys.i64_at(j)
+                        actual.push(key)
+                        for col in [0u64, 2] {
+                            let .Primitive(values) = batch.column(col) else { assert false; return }
+                            assert values.is_valid(j) == (key < 10)
+                            if key < 10 { assert values.i64_at(j) == 50 - key }
+                        }
+                    }
+                }
+                assert actual == expected[slot][p] && stream.output_rows() == actual.len()
+                assert stream.next()?.is_none()
+            }
+        }
+    }
+}
+
+test "streaming union packs identical single-task scans beside a three-task row group scan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("union-mixed-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("k", [1, 2, 3, 4, 5, 6], "v", [7, 8, 9, 10, 11, 12], [1, 2, 3], true)
+        std.sys.Fs.write(tmp.join("input.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let one = TaskCountAnnotation.soft(1.0)
+        let tasks = split_children([TaskCountAnnotation.soft(10.0), one, one], 3)?
+        let counts = child_task_counts(tasks, 3)?
+        let children: Vec<DistributedLeafExec> = []
+        for width in counts { children.push(prepare_parquet_scan(tmp.path(), ["k"], [], width, 1)?) }
+        let union = StreamingUnionExec.try_new(move children, move tasks)?
+        assert union.properties().partition_count == 2
+        let expected: Vec<Vec<Vec<i64>>> = [
+            [[1], [1, 2, 3, 4, 5, 6]], [[2, 3], [1, 2, 3, 4, 5, 6]], [[4, 5, 6], []]
+        ]
+        for slot in 0..3 {
+            let context = DistributedTaskContext { task_index: slot, task_count: 3 }
+            for p in 0..2 {
+                let stream = union.execute(tmp.path(), p, context)?
+                defer ObservedStream.close(move stream)
+                let keys: Vec<i64> = []
+                while stream.next()? is .Some(batch) {
+                    let .Primitive(column) = batch.column(0) else { assert false; return }
+                    for i in 0..batch.num_rows() { keys.push(column.i64_at(i)) }
+                }
+                assert keys == expected[slot][p]
+            }
+        }
+    }
+}
+
+test "streaming union preserves duplicate zero-column rows and pads a fully idle task" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("union-no-columns-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = sample_grouped_parquet("k", [-1, 2, 2, 3], "v", [6, 7, 8, 9], [2, 2], false)
+        let b = sample_parquet("k", [4, 5], "v", [0, 1])
+        std.sys.Fs.write(tmp.join("a.parquet"), std.bytes.Bytes.into_vec(move a))?
+        std.sys.Fs.write(tmp.join("b.parquet"), std.bytes.Bytes.into_vec(move b))?
+        let filter: Vec<Filter> = [Filter { column: "k", op: .Gt, value: 0 }]
+        let left = prepare_parquet_scan(tmp.path(), [], filter, 1, 2)?
+        let right = prepare_parquet_scan(tmp.path(), [], filter, 1, 1)?
+        let one = TaskCountAnnotation.exact(1, 1.0)?
+        let tasks = split_children([one, one], 3)?
+        let union = StreamingUnionExec.try_new([move left, move right], move tasks)?
+        assert union.properties().schema.fields.is_empty() && union.properties().partition_count == 2
+        let expected: Vec<Vec<u64>> = [[3, 2], [5, 0], [0, 0]]
+        for slot in 0..3 {
+            let context = DistributedTaskContext { task_index: slot, task_count: 3 }
+            for p in 0..2 {
+                let stream = union.execute(tmp.path(), p, context)?
+                defer ObservedStream.close(move stream)
+                assert stream.schema() == union.properties().schema
+                let rows: u64 = 0
+                while stream.next()? is .Some(batch) {
+                    assert batch.num_rows() > 0 && batch.num_columns() == 0
+                    rows += batch.num_rows()
+                }
+                assert rows == expected[slot][p]
+                if rows == 0 { assert stream.output_batches() == 0 }
+            }
+        }
+    }
+}
+
+test "duplicate union inputs stream independently through cancellation and a late page error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("union-cancel-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = broken_middle_page()?
+        std.sys.Fs.write(tmp.join("input.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let leaf = prepare_parquet_scan(tmp.path(), ["k"], [], 1, 1)?
+        let one = TaskCountAnnotation.soft(1.0)
+        let tasks = split_children([one, one], 1)?
+        let union = StreamingUnionExec.try_new([leaf.clone(), move leaf], move tasks)?
+        let first = union.execute(tmp.path(), 0, DistributedTaskContext {})?
+        defer ObservedStream.close(move first)
+        let second = union.execute(tmp.path(), 1, DistributedTaskContext {})?
+        defer ObservedStream.close(move second)
+        assert first.next()?.is_some()
+        first.cancel()
+        first.cancel()
+        assert first.next()?.is_none()
+        let .Some(batch) = second.next()? else { assert false; return }
+        let .Primitive(keys) = batch.column(0) else { assert false; return }
+        assert batch.num_rows() == 1 && keys.i64_at(0) == 9
+        assert (try second.next()).is_err() && second.next()?.is_none()
+        assert first.output_rows() == 1 && second.output_rows() == 1
+    }
+}
+
+test "streaming union requires every child task exactly once and at most one per outer slot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("union-map-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("k", [1, 2], "v", [3, 4], [1, 1], false)
+        std.sys.Fs.write(tmp.join("input.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let leaf = prepare_parquet_scan(tmp.path(), ["k"], [], 2, 1)?
+        let tasks = split_children([TaskCountAnnotation.exact(2, 2.0)?], 2)?
+        let a = tasks[0][0]
+        let b = tasks[1][0]
+        let invalid: Vec<Vec<Vec<ChildTask>>> = [
+            [], [[], []], [[a], []], [[a], [a]], [[a, b], []],
+            [[a], [assigned(1, 1, 2)]], [[a], [assigned(0, 2, 2)]],
+            [[a], [assigned(0)]], [[a], [assigned(0, 1, 3)]], [[assigned(0, 0, 0)], [b]]
+        ]
+        for map in move invalid { assert (try StreamingUnionExec.try_new([leaf.clone()], move map)).is_err() }
+        assert (try StreamingUnionExec.try_new([], [[]])).is_err()
+        assert (try StreamingUnionExec.try_new([leaf.clone(), leaf.clone()], tasks.clone())).is_err()
+        let union = StreamingUnionExec.try_new([move leaf], move tasks)?
+        assert union.properties().partition_count == 1
+        for (slot, width, partition) in [(0u64, 1u64, 0u64), (0, 0, 0), (0, 3, 0), (2, 2, 0), (0, 2, 1),
+                                         (std.u64.MAX, 2, 0), (1, 2, std.u64.MAX)] {
+            let ctx = DistributedTaskContext { task_index: slot, task_count: width }
+            let stream = union.execute(tmp.path(), partition, ctx) catch { QueryError { .. } => continue }
+            ObservedStream.close(move stream)
+            assert false
+        }
+    }
+}
+
+test "streaming union checks scan layouts and schema and keeps the common sort prefix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("union-properties-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_parquet("k", [1, 2], "v", [3, 4])
+        std.sys.Fs.write(tmp.join("input.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let leaf = prepare_parquet_scan(tmp.path(), ["k", "v"], [], 1, 1)?
+        let reverse = prepare_parquet_scan(tmp.path(), ["v", "k"], [], 1, 1)?
+        let one = TaskCountAnnotation.soft(1.0)
+        let tasks = split_children([one, one], 1)?
+        assert (try StreamingUnionExec.try_new([leaf.clone(), move reverse], tasks.clone())).is_err()
+        for change in 0..5 {
+            let original = leaf.original().to_owned()
+            let variant = original.clone()
+            match change {
+                0 => original.properties.partition_count = 2,
+                1 => original.properties.schema.fields[0].nullable = false,
+                2 => variant.file_groups.clear(),
+                3 => { variant.properties.partition_count = 0; variant.file_groups.clear() },
+                _ => variant.properties.partition_count = std.u64.MAX,
+            }
+            let bad = DistributedLeafExec.try_new(move original, [move variant])?
+            assert (try StreamingUnionExec.try_new([leaf.clone(), move bad], tasks.clone())).is_err()
+        }
+        let left = leaf.original().to_owned()
+        let right = leaf.original().to_owned()
+        let key = SortKey { index: 0, descending: false }
+        left.properties.output_ordering = [key, SortKey { index: 1, descending: false }]
+        right.properties.output_ordering = [key, SortKey { index: 1, descending: true }]
+        let l = DistributedLeafExec.try_new(left.clone(), [move left])?
+        let r = DistributedLeafExec.try_new(right.clone(), [move right])?
+        let union = StreamingUnionExec.try_new([move l, move r], move tasks)?
+        assert union.properties().output_ordering == [key]
+    }
+}

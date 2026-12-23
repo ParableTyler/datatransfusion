@@ -128,10 +128,14 @@ priv fn take_counts(mut r: std.bytes.Reader) -> Vec<Frequency> fails { RpcError 
     counts
 }
 
-priv fn task_bytes(t: Task) -> u64 {
-    let size = TASK_HEADER.len() + plan_bytes(t.stage) + 4 + 4 + 17 * t.counts.len() + row_block_bytes(t.rows)
-    for file in t.files { size += PART_FIXED_BYTES + file.name.len() }
+priv fn files_bytes(files: Vec<Part>) -> u64 {
+    let size = 4u64
+    for file in files { size += PART_FIXED_BYTES + file.name.len() }
     size
+}
+
+priv fn task_bytes(t: Task) -> u64 {
+    TASK_HEADER.len() + plan_bytes(t.stage) + files_bytes(t.files) + 4 + 17 * t.counts.len() + row_block_bytes(t.rows)
 }
 
 // Check the exact payload size before allocating a second copy of the state.
@@ -141,17 +145,39 @@ priv fn frame_buffer(size: u64) -> std.bytes.Bytes fails { RpcError } {
     std.bytes.Bytes.with_capacity(size)
 }
 
-priv fn encode_task_checked(t: Task) -> std.bytes.Bytes fails { RpcError } {
-    let out = frame_buffer(task_bytes(t))?
-    out.push_str(if t.analyze { ANALYZE_HEADER } else { TASK_HEADER })
-    put_plan(mut out, t.stage)
-    out.push_u32_le(t.files.len().to_u32())
-    for file in t.files {
+priv fn put_files(mut out: std.bytes.Bytes, files: Vec<Part>) {
+    out.push_u32_le(files.len().to_u32())
+    for file in files {
         put_text(mut out, file.name)
         out.push_u64_le(file.size)
         out.push_u64_le(file.first_group)
         out.push_u64_le(file.end_group)
     }
+}
+
+priv fn take_files(mut r: std.bytes.Reader, trailing_bytes: u64) -> Vec<Part> fails { RpcError } {
+    let .Some(n) = r.u32_le() else { fail RpcError { message: "missing file count" } }
+    // Aggregate tasks reserve three trailing u32 fields for the frequency
+    // count, row count and row width. A scan ends with its file block.
+    if r.remaining() < trailing_bytes || n.to_u64() > (r.remaining() - trailing_bytes) / PART_FIXED_BYTES {
+        fail RpcError { message: "invalid file count" }
+    }
+    let files = Vec.with_capacity<Part>(n.to_u64())
+    for _ in 0..n.to_u64() {
+        let name = take_text(mut r)?
+        let .Some(size) = r.u64_le() else { fail RpcError { message: "truncated file size" } }
+        let .Some(first_group) = r.u64_le() else { fail RpcError { message: "truncated first row group" } }
+        let .Some(end_group) = r.u64_le() else { fail RpcError { message: "truncated row group end" } }
+        files.push(Part { name, size, first_group, end_group })
+    }
+    files
+}
+
+priv fn encode_task_checked(t: Task) -> std.bytes.Bytes fails { RpcError } {
+    let out = frame_buffer(task_bytes(t))?
+    out.push_str(if t.analyze { ANALYZE_HEADER } else { TASK_HEADER })
+    put_plan(mut out, t.stage)
+    put_files(mut out, t.files)
     put_counts(mut out, t.counts)
     put_rows(mut out, t.rows)
     out
@@ -163,20 +189,7 @@ priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     if !analyze && !std.bytes.starts_with(bytes, TASK_HEADER) { fail RpcError { message: "unsupported task format" } }
     let r = std.bytes.Reader.new(bytes[TASK_HEADER.len()..bytes.len()])
     let stage = take_plan(mut r)?
-    let .Some(n) = r.u32_le() else { fail RpcError { message: "missing file count" } }
-    // Bound the allocation by the frame, reserving the final three u32
-    // fields for the frequency count, row count and row width.
-    if r.remaining() < 12 || n.to_u64() > (r.remaining() - 12) / PART_FIXED_BYTES {
-        fail RpcError { message: "invalid file count" }
-    }
-    let files = Vec.with_capacity<Part>(n.to_u64())
-    for _ in 0..n.to_u64() {
-        let name = take_text(mut r)?
-        let .Some(size) = r.u64_le() else { fail RpcError { message: "truncated file size" } }
-        let .Some(first_group) = r.u64_le() else { fail RpcError { message: "truncated first row group" } }
-        let .Some(end_group) = r.u64_le() else { fail RpcError { message: "truncated row group end" } }
-        files.push(Part { name, size, first_group, end_group })
-    }
+    let files = take_files(mut r, 12)?
     let counts = take_counts(mut r)?
     let rows = take_rows(mut r)?
     let task = Task { stage, files, rows, counts, analyze }

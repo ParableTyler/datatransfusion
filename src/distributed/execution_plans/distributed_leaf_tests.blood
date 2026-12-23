@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/execution_plans/distributed_leaf.rs.
+namespace bloodfusion
+
+priv fn leaf_test_scan(first: u64, count: u64) -> ParquetExec {
+    let schema = arrow.Schema.new([arrow.Field.new("temperature", .Int64, true), arrow.Field.new("day", .Int64, false)])
+    let file_groups: Vec<Vec<Part>> = []
+    for i in first..(first + count) {
+        file_groups.push([Part { name: "segment-$i.parquet", size: i + 10 }])
+    }
+    ParquetExec { properties: PlanProperties { schema, partition_count: count }, file_groups }
+}
+
+test "DistributedLeafExec exposes the original and task variants in order with the variants' partition count" {
+    let original = leaf_test_scan(0, 4)
+    let first = leaf_test_scan(0, 2)
+    let second = leaf_test_scan(2, 2)
+    let order = SortKey { index: 1, descending: true }
+    first.properties.output_ordering = [order]
+    second.properties.output_ordering = [order]
+    let leaf = DistributedLeafExec.try_new(move original, [move first, move second])?
+    assert leaf.original().properties.partition_count == 4
+    assert leaf.original().properties.output_ordering.is_empty()
+    assert leaf.properties().partition_count == 2
+    assert leaf.properties().output_ordering == [order]
+    assert leaf.properties().schema == leaf.original().properties.schema
+    let variants = leaf.variants()
+    assert variants.len() == 2
+    assert variants[0].file_groups[1][0].name == "segment-1.parquet"
+    assert variants[1].file_groups[0][0].name == "segment-2.parquet"
+    for i in 0..2 {
+        let selected = leaf.to_task_specialized(i)?
+        let dispatched = leaf.for_context(DistributedTaskContext { task_index: i, task_count: 2 })?
+        assert selected.file_groups[0][0].size == 10 + i * 2
+        assert dispatched.file_groups[1][0].size == 11 + i * 2
+    }
+}
+
+test "DistributedLeafExec one task falls back to original even with a different variant layout" {
+    let original = leaf_test_scan(0, 2)
+    let leaf = DistributedLeafExec.try_new(move original, [leaf_test_scan(0, 1), leaf_test_scan(1, 1)])?
+    let local = leaf.for_context(DistributedTaskContext {})?
+    assert local.file_groups.len() == 2 && local.file_groups[1][0].name == "segment-1.parquet"
+    let specialized = leaf.to_task_specialized(0)?
+    assert specialized.file_groups.len() == 1
+    let one = leaf_test_scan(0, 1)
+    let expanded = DistributedLeafExec.try_new(move one, [leaf_test_scan(0, 2)])?
+    assert expanded.properties().partition_count == 2
+    assert expanded.for_context(DistributedTaskContext {})?.properties.partition_count == 1
+}
+
+test "DistributedLeafExec rejects an empty list and incompatible variant partition counts" {
+    let .Err(empty) = try DistributedLeafExec.try_new(leaf_test_scan(0, 3), []) else { assert false; return }
+    assert empty.message == "Empty list of variants was provided to DistributedLeafExec"
+    let variants: Vec<ParquetExec> = [leaf_test_scan(0, 1), leaf_test_scan(1, 1), leaf_test_scan(2, 2)]
+    let .Err(count) = try DistributedLeafExec.try_new(leaf_test_scan(0, 4), move variants) else { assert false; return }
+    assert count.message.contains("Different partition count") && count.message.contains("1 vs 2")
+}
+
+test "DistributedLeafExec compares complete Arrow schemas including metadata and field order" {
+    for change in 0..6 {
+        let second = leaf_test_scan(1, 1)
+        match change {
+            0 => second.properties.schema.fields[0].name = "humidity",
+            1 => second.properties.schema.fields[0].data_type = .UInt64,
+            2 => second.properties.schema.fields[0].nullable = false,
+            3 => second.properties.schema.fields.swap(0, 1),
+            4 => second.properties.schema.metadata.push(arrow.MetadataEntry { key: "source", value: "field" }),
+            _ => second.properties.schema.fields[0].metadata.push(arrow.MetadataEntry { key: "unit", value: "C" }),
+        }
+        let variants: Vec<ParquetExec> = [leaf_test_scan(0, 1), move second]
+        let .Err(error) = try DistributedLeafExec.try_new(leaf_test_scan(0, 2), move variants)
+            else { assert false; return }
+        assert error.message.contains("Different schemas")
+    }
+}
+
+test "DistributedLeafExec rejects output ordering differences including direction and key order" {
+    let a = SortKey { index: 0, descending: false }
+    let b = SortKey { index: 1, descending: true }
+    let changed = SortKey { index: 1, descending: false }
+    let alternatives: Vec<Vec<SortKey>> = [[], [a], [b, a], [a, changed]]
+    for order in move alternatives {
+        let first = leaf_test_scan(0, 1)
+        let second = leaf_test_scan(1, 1)
+        first.properties.output_ordering = [a, b]
+        second.properties.output_ordering = move order
+        let .Err(error) = try DistributedLeafExec.try_new(leaf_test_scan(0, 2), [move first, move second])
+            else { assert false; return }
+        assert error.message.contains("Different output orderings")
+    }
+}
+
+test "DistributedLeafExec reports invalid task indexes without indexing the vector" {
+    let leaf = DistributedLeafExec.try_new(leaf_test_scan(0, 2), [leaf_test_scan(0, 1), leaf_test_scan(1, 1)])?
+    for i in [2u64, std.u64.MAX] {
+        let .Err(error) = try leaf.to_task_specialized(i) else { assert false; return }
+        assert error.message == "Task index $i out of range for a per_task vector of length 2"
+        let ctx = DistributedTaskContext { task_count: 3, task_index: i }
+        assert (try leaf.for_context(ctx)).is_err()
+    }
+}
+
+// exposes_original_leaf_expressions. The variant carries a different
+// filter so visiting either the variant or both plans would fail.
+test "DistributedLeafExec exposes only original leaf expressions and respects visitor control" {
+    let original = leaf_test_scan(0, 1)
+    original.filters = [Filter { column: "temperature", op: .Gt, value: 20 },
+                        Filter { column: "day", op: .Le, value: 31 }]
+    let variant = leaf_test_scan(0, 1)
+    variant.filters = [Filter { column: "temperature", op: .Lt, value: 3 }]
+    let leaf = DistributedLeafExec.try_new(move original, [move variant])?
+    let visited: Vec<i64> = []
+    let status = leaf.apply_expressions { filter =>
+        visited.push(filter.value)
+        if filter.op == .Gt { .Jump } else { .Continue }
+    }
+    assert status == .Continue && visited == [20, 31]
+    visited.clear()
+    let stopped = leaf.apply_expressions { filter => visited.push(filter.value); .Stop }
+    assert stopped == .Stop && visited == [20]
+    let failed = try leaf.apply_expressions { filter =>
+        if filter.column == "day" { fail QueryError { message: "visitor failed" } }
+        .Continue
+    }
+    assert failed.is_err()
+}
+
+// Common single-input test setup for the typed batch API.
+priv fn prepare_parquet_scan(dir: str, projection: Vec<str>, filters: Vec<Filter>,
+                             tasks: u64, partitions: u64) -> DistributedLeafExec
+    needs { std.sys.Fs } fails { QueryError } {
+    let listing = ParquetListing.open(dir)?
+    let input = ProjectionInput { columns: projection.clone(), filters: filters.clone() }
+    let scans = listing.prepare_scans([move input], [tasks], partitions)?
+    let .Ok(scan) = try scans.pop() else { fail QueryError { message: "missing prepared scan" } }
+    move scan
+}
+
+test "Parquet listing binds every projected input to the same files and rejects invalid task counts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("listing-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("k", [10, 20, 30], "v", [5, 6, 7], [1, 2], true)
+        std.sys.Fs.write(tmp.join("a.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let listing = ParquetListing.open(tmp.path())?
+        let later = sample_parquet("z", [99], "v", [88])
+        std.sys.Fs.write(tmp.join("b.parquet"), std.bytes.Bytes.into_vec(move later))?
+        let input = ProjectionInput { columns: ["v"] }
+        let other = ProjectionInput { columns: [], filters: [Filter { column: "k", op: .Gt, value: 10 }] }
+        let inputs: Vec<ProjectionInput> = [input.clone(), other]
+        let scans = listing.prepare_scans(inputs, [1, 2], 1)?
+        assert scans.len() == 2 && scans[0].original().file_groups[0].len() == 1
+        assert scans[1].variants().len() == 2
+        assert scans[1].variants()[1].file_groups[0][0].first_group == 1
+        let extra = ProjectionInput { columns: ["z"] }
+        assert (try listing.prepare_scans([input, extra], [1, 1], 1)).is_err()
+        assert (try listing.prepare_scans(inputs, [1], 1)).is_err()
+        assert (try listing.prepare_scans(inputs, [1, 0], 1)).is_err()
+        assert (try listing.prepare_scans(inputs, [1, 2], 0)).is_err()
+        assert (try listing.prepare_scans(inputs, [1, std.u64.MAX], 2)).is_err()
+    }
+}

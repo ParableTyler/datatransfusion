@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+// Typed construction and execution of a DataFusion Distributed Parquet
+// leaf. Aggregate and Arrow consumers share the same file groups.
+namespace bloodfusion
+
+priv fn parquet_properties(projection: Vec<str>, partitions: u64) -> PlanProperties {
+    let fields = Vec.with_capacity<arrow.Field>(projection.len())
+    for name in projection { fields.push(arrow.Field.new(name, .Int64, true)) }
+    PlanProperties { schema: arrow.Schema.new(move fields), partition_count: partitions }
+}
+
+priv fn aggregate_projection_columns(plan: Plan) -> Vec<str> {
+    let columns: Vec<str> = []
+    if !plan.group_by.is_empty() { columns.push(plan.group_by.clone()) }
+    for agg in plan.aggregates {
+        if !agg.column.is_empty() && !columns.contains(agg.column) { columns.push(agg.column.clone()) }
+    }
+    columns
+}
+
+/// One immutable file listing shared by sizing, binding and every scan.
+pub struct ParquetListing {
+    priv dir: str
+    priv files: Vec<Part>
+}
+
+pub fn ParquetListing.open(dir: str) -> ParquetListing needs { std.sys.Fs } fails { QueryError } {
+    ParquetListing { dir: dir.clone(), files: files_in(dir)? }
+}
+
+/// Bind projected scans together. Inspect each footer at most once during
+/// planning even when a UNION ALL repeats an input. Outputs are nullable
+/// Int64 in projection order, independent of hidden predicate columns.
+pub fn ParquetListing.prepare_scans(listing: ParquetListing, inputs: Vec<ProjectionInput>,
+                                    task_counts: Vec<u64>, partitions_per_task: u64) -> Vec<DistributedLeafExec>
+    needs { std.sys.Fs } fails { QueryError } {
+    if inputs.is_empty() || inputs.len() != task_counts.len() || partitions_per_task == 0 {
+        fail QueryError { message: "expected a task count and positive partition count for each input" }
+    }
+    let names = Set.new<str>()
+    let split = false
+    for i in 0..inputs.len() {
+        let tasks = task_counts[i]
+        if tasks == 0 || tasks > std.i64.MAX.to_u64() / std.mem.size_of<ParquetExec>() / partitions_per_task {
+            fail QueryError { message: "invalid scan partition count" }
+        }
+        if tasks > 1 && tasks * partitions_per_task > listing.files.len() { split = true }
+        for name in inputs[i].columns {
+            if !valid_identifier(name) { fail QueryError { message: "invalid projection name '$name'" } }
+            names.insert(name.clone())
+        }
+        for filter in inputs[i].filters {
+            if !valid_identifier(filter.column) { fail QueryError { message: "invalid predicate name" } }
+            names.insert(filter.column.clone())
+        }
+    }
+    let file_groups = rebalance_round_robin(listing.files, partitions_per_task)
+    // The scaler consumes metadata in flattened file-group order. After
+    // round robin this can differ from the original directory listing.
+    let groups = if split {
+        let ordered = Vec.with_capacity<Part>(listing.files.len())
+        for group in file_groups {
+            for part in group { ordered.push(part.clone()) }
+        }
+        inspect_columns(listing.dir, ordered, move names, true)?
+    } else { inspect_columns(listing.dir, listing.files, move names, false)? }
+    let scans = Vec.with_capacity<DistributedLeafExec>(inputs.len())
+    for i in 0..inputs.len() {
+        let properties = parquet_properties(inputs[i].columns, partitions_per_task)
+        let original = ParquetExec { properties, file_groups: file_groups.clone(), filters: inputs[i].filters.clone() }
+        scans.push(file_scan_config_scale_up_leaf_node(move original, task_counts[i], groups)?)
+    }
+    scans
+}
+
+// DistributedLeafExec::execute selects the original for a single-task
+// context and the task-specific source otherwise.
+pub fn DistributedLeafExec.execute(leaf: DistributedLeafExec, dir: str, partition: u64,
+                                   context: DistributedTaskContext) -> RecordBatchStream
+    fails { QueryError } {
+    let scan = leaf.for_context(context)?
+    scan.execute(dir, partition)?
+}
+
+priv struct ScanStage {
+    plan: StagePlan
+    leaf: DistributedLeafExec
+}
+
+/// Return the input of this aggregate, before grouping or reduction.
+/// Empty plans and the root of a union have no scan of their own.
+pub fn PhysicalPlan.scan_leaf(physical: PhysicalPlan) -> Option<view DistributedLeafExec> from { physical } {
+    if physical.scan is .Some(scan) { return .Some(scan.leaf) }
+    .None
+}
+
+priv fn scan_count(physical: PhysicalPlan) -> u64 {
+    if physical.scan is .Some(scan) { return scan.leaf.variants().len() }
+    0
+}
+
+// Private aggregate frames carry a single partition. Bind the task-local
+// variant before encoding so no other task's assignments can cross the wire.
+priv fn specialize_task(scan: ScanStage, context: DistributedTaskContext, analyze: bool) -> Task fails { QueryError } {
+    let source = scan.leaf.for_context(context)?
+    if source.file_groups.len() != 1 || source.file_groups[0].is_empty() {
+        fail QueryError { message: "aggregate task requires one nonempty input partition" }
+    }
+    Task { stage: scan.plan.clone(), files: source.file_groups[0].clone(), analyze }
+}
+
+priv fn scan_tasks(physical: PhysicalPlan, analyze: bool = false) -> Vec<Task> fails { QueryError } {
+    let .Some(scan) = physical.scan else { fail QueryError { message: "missing input stage" } }
+    let task_count = scan.leaf.variants().len()
+    let tasks = Vec.with_capacity<Task>(task_count)
+    for i in 0..task_count {
+        tasks.push(specialize_task(scan, DistributedTaskContext { task_index: i, task_count }, analyze)?)
+    }
+    tasks
+}

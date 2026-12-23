@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, execution_plans/children_isolator_union.rs
+// (ObservedStream), and DataFusion 56, physical-plan/src/limit.rs (LimitStream).
+namespace bloodfusion
+
+// Keep ownership of the Arrow buffers, including the validity bitmap and
+// the explicit row count of a zero-column batch.
+priv fn window_batch(move batch: arrow.RecordBatch, offset: u64, count: u64)
+    -> arrow.RecordBatch fails { QueryError } {
+    if offset == 0 && count == batch.num_rows() { return move batch }
+    arrow.RecordBatch.into_slice(move batch, offset, count) catch {
+        e => fail QueryError { message: "cannot slice Arrow batch: $e" }
+    }
+}
+
+/// Observe the rows and batches actually returned by a union input. An
+/// optional fetch bounds this stream before any enclosing limit or offset.
+pub linear struct ObservedStream {
+    priv inner: RecordBatchStream
+    priv fetch: Option<u64>
+    priv produced: u64 = 0
+    priv batches: u64 = 0
+}
+
+pub fn ObservedStream.new(move inner: RecordBatchStream, fetch: Option<u64>) -> ObservedStream {
+    let stream = ObservedStream { inner: move inner, fetch }
+    if fetch == .Some(0) { stream.cancel() }
+    move stream
+}
+
+pub fn ObservedStream.schema(stream: ObservedStream) -> view arrow.Schema from { stream } {
+    stream.inner.schema()
+}
+
+pub fn ObservedStream.output_rows(stream: ObservedStream) -> u64 { stream.produced }
+pub fn ObservedStream.output_batches(stream: ObservedStream) -> u64 { stream.batches }
+
+pub fn ObservedStream.cancel(mut stream: ObservedStream) {
+    stream.fetch = .Some(stream.produced)
+    stream.inner.cancel()
+}
+
+pub fn ObservedStream.close(move stream: ObservedStream) {
+    let ObservedStream { inner, .. } = move stream
+    RecordBatchStream.close(move inner)
+}
+
+// Check the fetch before pulling, so even a zero fetch cannot open the
+// next file. Subtracting the produced count avoids overflow on large caps.
+pub fn ObservedStream.next(mut stream: ObservedStream) -> Option<arrow.RecordBatch>
+    needs { std.sys.Fs } fails { QueryError } {
+    if stream.fetch is .Some(fetch) && stream.produced >= fetch { return .None }
+    errdefer stream.cancel()
+    let .Some(batch) = stream.inner.next()? else { return .None }
+    let count = if stream.fetch is .Some(fetch) { std.num.min(batch.num_rows(), fetch - stream.produced) }
+        else { batch.num_rows() }
+    let result = window_batch(move batch, 0, count)?
+    stream.produced = stream.produced.saturating_add(count)
+    stream.batches += 1
+    if stream.fetch == .Some(stream.produced) { stream.inner.cancel() }
+    .Some(move result)
+}
+
+/// Skip rows across batch boundaries and return at most fetch rows.
+/// Defer LimitStream.close(move stream) after constructing the stream.
+pub linear struct LimitStream {
+    priv inner: ObservedStream
+    priv skip: u64
+    priv fetch: u64
+    priv produced: u64 = 0
+    priv batches: u64 = 0
+}
+
+pub fn LimitStream.new(move inner: ObservedStream, skip: u64, fetch: Option<u64>) -> LimitStream {
+    let stream = LimitStream { inner: move inner, skip, fetch: fetch ?? std.u64.MAX }
+    if stream.fetch == 0 { stream.cancel() }
+    move stream
+}
+
+pub fn LimitStream.schema(stream: LimitStream) -> view arrow.Schema from { stream } {
+    stream.inner.schema()
+}
+
+pub fn LimitStream.input_rows(stream: LimitStream) -> u64 { stream.inner.output_rows() }
+pub fn LimitStream.input_batches(stream: LimitStream) -> u64 { stream.inner.output_batches() }
+pub fn LimitStream.output_rows(stream: LimitStream) -> u64 { stream.produced }
+pub fn LimitStream.output_batches(stream: LimitStream) -> u64 { stream.batches }
+
+pub fn LimitStream.cancel(mut stream: LimitStream) {
+    stream.fetch = 0
+    stream.inner.cancel()
+}
+
+pub fn LimitStream.close(move stream: LimitStream) {
+    let LimitStream { inner, .. } = move stream
+    ObservedStream.close(move inner)
+}
+
+// Whole batches disappear without allocating an empty batch. Keep the
+// residual offset for stream_limit so both ends need only one Arrow slice.
+priv fn poll_and_skip(mut stream: LimitStream) -> Option<arrow.RecordBatch>
+    needs { std.sys.Fs } fails { QueryError } {
+    while stream.inner.next()? is .Some(batch) {
+        if batch.num_rows() > stream.skip { return .Some(move batch) }
+        stream.skip -= batch.num_rows()
+    }
+    .None
+}
+
+priv fn stream_limit(mut stream: LimitStream, move batch: arrow.RecordBatch) -> arrow.RecordBatch
+    fails { QueryError } {
+    let count = std.num.min(batch.num_rows() - stream.skip, stream.fetch)
+    let result = window_batch(move batch, stream.skip, count)?
+    stream.skip = 0
+    stream.fetch -= count
+    stream.produced += count
+    stream.batches += 1
+    if stream.fetch == 0 { stream.inner.cancel() }
+    move result
+}
+
+pub fn LimitStream.next(mut stream: LimitStream) -> Option<arrow.RecordBatch>
+    needs { std.sys.Fs } fails { QueryError } {
+    if stream.fetch == 0 { return .None }
+    errdefer stream.cancel()
+    let .Some(batch) = poll_and_skip(mut stream)? else { return .None }
+    .Some(stream_limit(mut stream, move batch)?)
+}

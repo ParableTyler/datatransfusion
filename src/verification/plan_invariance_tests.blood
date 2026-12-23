@@ -35,7 +35,8 @@ priv fn check_named_plan(dir: str, width: u64, sizes: Vec<u64>, want: PlanCheck)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, std.r#test.Asserts }
     fails { QueryError, std.sys.IoError, parquet.Error } {
     let physical = physical_plan(dir, want.sql, width, 1)?
-    assert physical.tasks.len() == width
+    let tasks = scan_tasks(physical)?
+    assert tasks.len() == width
     let grouped = want.operator == .GroupedCount || want.operator == .HashAggregate
     if width == 1 {
         assert physical.exchange is .Single
@@ -45,7 +46,7 @@ priv fn check_named_plan(dir: str, width: u64, sizes: Vec<u64>, want: PlanCheck)
         assert reducer.expressions.limit == want.limit && reducer.expressions.order.len() == want.order_keys
     } else { assert physical.exchange is .Coalesce }
     for i in 0..width {
-        let task = physical.tasks[i]
+        let task = tasks[i]
         let stage = task.stage
         std.r#test.assert_eq(want.sql, stage.operator, want.operator)
         if width == 1 {

@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+// DataFusion 56, physical-plan/src/execution_plan.rs, PlanProperties and
+// datasource-physical-plan's file groups. Only bounded Parquet inputs are
+// supported here. An empty projection still has an explicit row count.
+namespace bloodfusion
+
+pub struct PlanProperties {
+    pub schema: arrow.Schema
+    pub partition_count: u64
+    pub output_ordering: Vec<SortKey> = []
+}
+
+pub struct ParquetExec {
+    priv properties: PlanProperties
+    priv file_groups: Vec<Vec<Part>>
+    priv filters: Vec<Filter> = []
+}
+
+pub fn ParquetExec.properties(scan: ParquetExec) -> view PlanProperties from { scan } {
+    scan.properties
+}
+
+pub fn ParquetExec.filters(scan: ParquetExec) -> [Filter] from { scan } {
+    scan.filters.view_of()
+}

@@ -1,0 +1,159 @@
+namespace bloodfusion
+
+// Consume one source row per result, including duplicates and empty tuples.
+// Only the partition sizes are sorted. No task or batch order is assumed.
+priv fn check_leaf_rows(dir: str, leaf: DistributedLeafExec, tasks: u64, expected: Vec<Vec<Option<i64>>>)
+    -> Vec<u64> needs { std.sys.Fs, std.r#test.Asserts } fails { QueryError } {
+    let partitions = if tasks == 1 { leaf.original().properties().partition_count }
+        else { leaf.properties().partition_count }
+    assert partitions > 0
+    let remaining = expected.clone()
+    let counts: Vec<u64> = []
+    for task_index in 0..tasks {
+        let context = DistributedTaskContext { task_index, task_count: tasks }
+        for partition in 0..partitions {
+            let before = remaining.len()
+            let stream = leaf.execute(dir, partition, context)?
+            defer RecordBatchStream.close(move stream)
+            assert stream.schema() == leaf.properties().schema
+            while stream.next()? is .Some(batch) {
+                assert batch.schema() == stream.schema()
+                assert batch.num_rows() > 0 && batch.num_columns() == stream.schema().fields.len()
+                for i in 0..batch.num_rows() {
+                    let row: Vec<Option<i64>> = []
+                    for c in 0..batch.num_columns() {
+                        let .Primitive(values) = batch.column(c) else {
+                            fail QueryError { message: "expected an Int64 array" }
+                        }
+                        row.push(if values.is_valid(i) { .Some(values.i64_at(i)) } else { .None })
+                    }
+                    let .Ok(slot) = try remaining.index_of(row) else {
+                        fail QueryError { message: "unexpected row $row in task $task_index partition $partition" }
+                    }
+                    let _ = remaining.try_remove(slot)
+                }
+            }
+            assert stream.next()?.is_none()
+            counts.push(before - remaining.len())
+        }
+    }
+    assert remaining.is_empty()
+    counts.sort()
+    counts
+}
+
+// With more partitions than row groups, each group gets its own partition.
+priv fn padded_leaf_counts(sizes: Vec<u64>, width: u64) -> Vec<u64> {
+    let padded = sizes.clone()
+    while padded.len() < width { padded.push(0) }
+    padded.sort()
+    padded
+}
+
+priv fn check_leaf_scan(dir: str, projection: Vec<str>, filters: Vec<Filter>, tasks: u64,
+                        partitions: u64, expected: Vec<Vec<Option<i64>>>) -> Vec<u64>
+    needs { std.sys.Fs, std.r#test.Asserts } fails { QueryError } {
+    let leaf = prepare_parquet_scan(dir, projection, filters, tasks, partitions)?
+    assert leaf.variants().len() == tasks && leaf.properties().partition_count == partitions
+    let fields: Vec<arrow.Field> = []
+    for name in projection { fields.push(arrow.Field.new(name, .Int64, true)) }
+    assert leaf.properties().schema == arrow.Schema.new(move fields)
+    assert leaf.original().properties().schema == leaf.properties().schema
+    for variant in leaf.variants() { assert variant.properties().partition_count == partitions }
+    let counts = check_leaf_rows(dir, leaf, tasks, expected)?
+    // Reuse the same prepared leaf. Variant zero alone covers only part of the input.
+    if tasks > 1 { let _ = check_leaf_rows(dir, leaf, 1, expected)? }
+    counts
+}
+
+test "distributed Parquet leaf preserves row multisets and filters on an unprojected nullable field" (seed: u64) {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("leaf-rows-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let rng = std.rand.seeded(seed)
+        let key = "k_${rng.next()}"
+        let gate = "g_${rng.next()}"
+        let cutoff = rng.range_i64(-9, -1)
+        let wide = 8_589_934_592 + rng.range_i64(1, 999)
+        let layout: Vec<Vec<u64>> = [[1, 13, 4], [19, 2], [3, 5, 23, 8]]
+        let sizes: Vec<u64> = []
+        let all: Vec<Vec<Option<i64>>> = []
+        let selected: Vec<Vec<Option<i64>>> = []
+        for shard in 0..layout.len() {
+            let keys: Vec<i64> = []
+            let values: Vec<i64> = []
+            let rows: Vec<DistinctInput> = []
+            for n in layout[shard] {
+                sizes.push(n)
+                for i in 0..n {
+                    // Repeat a wide key across groups. Zero passes both predicates,
+                    // so substituting it for a stored or missing NULL changes the result.
+                    let k = if i == 0 { -wide } else { rng.range_i64(-25, 26) }
+                    let v = match i { 0 => cutoff, 1 => 0, 2 => wide, 3 => 4, _ => rng.range_i64(-12, 12) }
+                    let g: Option<i64> = if shard == 2 || (shard == 1 && i % 5 == 1) { .None } else { .Some(v) }
+                    keys.push(k)
+                    values.push(v)
+                    rows.push(DistinctInput { key: k, a: g, b: .Some(v) })
+                    all.push([.Some(k), g])
+                    if g is .Some(x) {
+                        if x >= cutoff && x < 4 { selected.push([.Some(k)]) }
+                    }
+                }
+            }
+            let file = match shard {
+                0 => sample_grouped_parquet(gate, values, key, keys, layout[shard], true),
+                1 => distinct_parquet([key.clone(), gate.clone(), "other"], rows, layout[shard]),
+                _ => sample_grouped_parquet(key, keys, "other", values, layout[shard], false),
+            }
+            std.sys.Fs.write(tmp.join("part-$shard.parquet"), std.bytes.Bytes.into_vec(move file))?
+        }
+        let filters: Vec<Filter> = [Filter { column: gate.clone(), op: .Ge, value: cutoff },
+                                    Filter { column: gate.clone(), op: .Lt, value: 4 }]
+        for (tasks, partitions) in [(1u64, 3u64), (2, 1), (3, 2), (11, 2)] {
+            let counts = check_leaf_scan(tmp.path(), [key.clone(), gate.clone()], [], tasks, partitions, all)?
+            if tasks * partitions > sizes.len() {
+                assert counts == padded_leaf_counts(sizes, tasks * partitions)
+            } else {
+                assert counts[0] > 0
+            }
+            let _ = check_leaf_scan(tmp.path(), [key.clone()], filters, tasks, partitions, selected)?
+        }
+    }
+}
+
+// empty_columns_between_workers.rs exercises a literal-only projection.
+// Count the tuples directly from Arrow, including groups with no survivors.
+test "distributed zero-column batches retain cardinality after filtering on two hidden fields" (seed: u64) {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("leaf-empty-columns-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let rng = std.rand.seeded(seed)
+        let sizes: Vec<u64> = [3, 19, 1, 7, 14]
+        let xs: Vec<i64> = []
+        let ys: Vec<i64> = []
+        let survivors: Vec<u64> = []
+        let kept: u64 = 0
+        for group in 0..sizes.len() {
+            let before = kept
+            for i in 0..sizes[group] {
+                let x = if group == 0 { -1 } else { (i % 3).to_i64() }
+                let y = match i { 0 => 8, 1 => -7, _ => rng.range_i64(-7, 9) }
+                xs.push(x)
+                ys.push(y)
+                if x >= 0 && y != 8 { kept += 1 }
+            }
+            survivors.push(kept - before)
+        }
+        let file = sample_grouped_parquet("x", xs, "y", ys, sizes, true)
+        std.sys.Fs.write(tmp.join("input.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let filters: Vec<Filter> = [Filter { column: "x", op: .Ge, value: 0 }, Filter { column: "y", op: .Ne, value: 8 }]
+        for (tasks, partitions) in [(3u64, 1u64), (4, 2)] {
+            let _ = check_leaf_scan(tmp.path(), [], [], tasks, partitions, Vec.filled(xs.len(), []))?
+            let counts = check_leaf_scan(tmp.path(), [], filters, tasks, partitions, Vec.filled(kept, []))?
+            if tasks * partitions > sizes.len() {
+                assert counts == padded_leaf_counts(survivors, tasks * partitions)
+            }
+            let _ = check_leaf_scan(tmp.path(), [], [Filter { column: "x", op: .Gt, value: 2 }], tasks, partitions, [])?
+        }
+    }
+}

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace bloodfusion
+
+// Read the two frames independently. An eager worker that failed before
+// sending any output would otherwise also pass the RPC error assertion.
+priv fn check_late_scan_frames(scan: ParquetExec, worker: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.r#test.Asserts }
+    fails { RpcError, std.sys.IoError, arrow.Error } {
+    let (fd, _) = dial_with_failover([worker], 0, RpcRoutingOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    send_frame(fd, encode_scan_request(scan, 0, 0, .None)?)?
+    let first = receive_frame(fd, REPLY_TIMEOUT_NS)?
+    let reader = arrow.StreamReader.new(first)?
+    assert reader.schema() == scan.properties().schema
+    let .Some(batch) = reader.next_batch(first)? else { assert false; return }
+    assert batch.num_rows() == 1 && batch.num_columns() == 1
+    let .Primitive(keys) = batch.column(0) else { assert false; return }
+    assert keys.is_valid(0) && keys.i64_at(0) == 9
+    assert reader.next_batch(first)?.is_none()
+    let failure = receive_frame(fd, REPLY_TIMEOUT_NS)?
+    assert std.bytes.starts_with(failure, SCAN_ERROR)
+    let body = std.bytes.Reader.new(failure.view_range(SCAN_ERROR.len(), failure.len()))
+    assert take_text(mut body)?.contains("damaged.parquet") && body.is_empty()
+}
+
+test "TCP scan discards an Arrow prefix on a late error and reuses the worker for empty and zero-column outputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scan-channel-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = broken_middle_page()?
+        std.sys.Fs.write(tmp.join("damaged.parquet"), std.bytes.Bytes.into_vec(move file))?
+        // Establish the local failure and compare its diagnostic with the
+        // worker's. The footer must bind and the first pull must succeed.
+        let keys = prepare_parquet_scan(tmp.path(), ["k"], [], 1, 1)?
+        let local = keys.original().execute(tmp.path(), 0)?
+        defer RecordBatchStream.close(move local)
+        let .Some(first) = local.next()? else { assert false; return }
+        assert first.num_rows() == 1
+        let .Err(problem) = try local.next() else { assert false; return }
+        assert problem.message.contains("damaged.parquet") && local.next()?.is_none()
+
+        let .Some(bin) = std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") else { return }
+        let cmd = std.sys.command(bin)
+        cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
+        cmd.stderr = .Inherit
+        let child = std.sys.spawn_stdin(cmd)?
+        defer std.sys.PipeChild.abort(move child)
+        let worker = ready(mut child)?
+        let workers: Vec<std.sys.SocketAddr> = [worker]
+
+        // Only k in the second row group is damaged. Both collection
+        // modes must observe the failure after the first valid batch.
+        check_late_scan_frames(keys.original(), worker)?
+        for analyze in [false, true] {
+            let .Err(error) = try remote_projection(keys.original(), 0, workers, 0, ScanWindow {}, analyze)
+                else { assert false; return }
+            assert error.message.contains(worker.text()) && error.message.contains(problem.message)
+        }
+        let prefix = remote_projection(keys.original(), 0, workers, 0, ScanWindow { fetch: .Some(1) }, false)?
+        assert std.bytes.eq(prefix.tsv, b"9")
+        assert prefix.counts.input_rows == 1 && prefix.counts.output_batches == 1
+
+        // A padded partition returns just its terminal counters. The
+        // neighboring partition can still read all three good v pages.
+        let values = prepare_parquet_scan(tmp.path(), ["v"], [], 1, 2)?
+        let empty = remote_projection(values.original(), 1, workers, 0, ScanWindow {}, false)?
+        assert empty.tsv.is_empty() && empty.counts.input_rows == 0 && empty.counts.input_batches == 0
+        assert empty.counts.output_rows == 0 && empty.counts.output_batches == 0
+        let full = remote_projection(values.original(), 0, workers, 0, ScanWindow {}, false)?
+        assert std.bytes.eq(full.tsv, b"17\n0\n1\n15\n16")
+        assert full.counts.output_rows == 5 && full.counts.output_batches == 3
+
+        // Hidden v > 0 leaves batches of lengths 1, 1 and 2. Skip the
+        // first and take two rows across the remaining zero-column batches.
+        let filters: Vec<Filter> = [Filter { column: "v", op: .Gt, value: 0 }]
+        let tuples = prepare_parquet_scan(tmp.path(), [], filters, 1, 1)?
+        let page = ScanWindow { skip: 1, fetch: .Some(2) }
+        for analyze in [false, true] {
+            let result = remote_projection(tuples.original(), 0, workers, 0, page, analyze)?
+            assert result.counts.input_rows == 4 && result.counts.input_batches == 3
+            assert result.counts.output_rows == 2 && result.counts.output_batches == 2
+        }
+    }
+}
+
+test "scan terminal counters must match delivered IPC frames and the requested window" {
+    let page = ScanWindow { skip: 2, fetch: .Some(3) }
+    let frame = scan_end(StreamCounts { input_rows: 7, input_batches: 3, output_rows: 3, output_batches: 2 }, 2)
+    assert check_scan_end(frame, page, 3, 2)?.input_rows == 7
+    assert (try check_scan_end(frame, page, 2, 2)).is_err()
+    assert (try check_scan_end(frame, page, 3, 1)).is_err()
+    assert (try check_scan_end(frame, ScanWindow {}, 3, 2)).is_err()
+    for i in 0..frame.len() { assert (try check_scan_end(frame.view_range(0, i), page, 3, 2)).is_err() }
+    frame.push_byte(0)
+    assert (try check_scan_end(frame, page, 3, 2)).is_err()
+}

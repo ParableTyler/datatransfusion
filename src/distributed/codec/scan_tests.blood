@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: Apache-2.0
+// Specialized scan round trips for datafusion-distributed's physical plan codec.
+namespace bloodfusion
+
+priv fn codec_test_scan() -> ParquetExec {
+    let schema = arrow.Schema.new([arrow.Field.new("x", .Int64, true)])
+    let properties = PlanProperties { schema, partition_count: 3 }
+    let file_groups: Vec<Vec<Part>> = [
+        [Part { name: "unused.parquet", size: 99 }],
+        [Part { name: "a.parquet", size: 41, first_group: 1, end_group: 3 }],
+        []
+    ]
+    ParquetExec { properties, file_groups, filters: [Filter { column: "z", op: .Ge, value: -7 }] }
+}
+
+test "scan frames specialize one partition and preserve v4 aggregate filter and file bytes" {
+    let scan = codec_test_scan()
+    let bytes = encode_scan_request(scan, 1, 4, .Some(9))?
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("BFS\x04")
+    expected.push_u64_le(4)
+    expected.push_byte(1)
+    expected.push_u64_le(9)
+    expected.push_bytes(b"\x01\0\0\0\x01\0\0\0x") // One projected field.
+    expected.push_bytes(b"\x01\0\0\0\x05\x01\0\0\0z") // One >= predicate.
+    expected.push_u64_le((-7i64).to_u64())
+    expected.push_bytes(b"\x01\0\0\0\x09\0\0\0a.parquet")
+    expected.push_u64_le(41)
+    expected.push_u64_le(1)
+    expected.push_u64_le(3)
+    assert bytes.len() == 89 && std.bytes.eq(bytes, expected)
+    let request = decode_scan_request(bytes)?
+    assert request.skip == 4 && request.fetch == .Some(9)
+    assert request.scan.properties.partition_count == 1 && request.scan.file_groups.len() == 1
+    assert request.scan.properties.schema == scan.properties.schema
+    assert request.scan.file_groups[0].len() == 1 && request.scan.file_groups[0][0].name == "a.parquet"
+    let copy = encode_scan_request(request.scan, 0, request.skip, request.fetch)?
+    assert std.bytes.eq(copy, expected)
+    // Existing BFT v4 frame for a scalar COUNT(*) using the same predicate
+    // and part. Compare the two shared blocks against the literal bytes.
+    let plan = Plan { group_by: "", aggregates: [Aggregate { kind: .Count, column: "" }],
+                      filters: scan.filters.clone(), order: [], limit: std.u64.MAX }
+    let task = Task { stage: stage_plan(plan, .Single), files: scan.file_groups[1].clone() }
+    let aggregate = encode_task_checked(task)?
+    assert aggregate.len() == 102 && std.bytes.starts_with(aggregate, b"BFT\x04")
+    assert std.bytes.eq(aggregate.view_range(19, 37), expected.view_range(30, 48))
+    assert std.bytes.eq(aggregate.view_range(49, 90), expected.view_range(48, 89))
+    assert (try decode_scan_request(aggregate)).is_err()
+    assert (try decode_task(bytes)).is_err() && (try decode_reply(bytes)).is_err()
+}
+
+test "scan codec round trips repeated projections, signed predicates and distinct optional fetch values" {
+    let scan = codec_test_scan()
+    scan.properties.schema.fields.push(arrow.Field.new("_k2", .Int64, true))
+    scan.properties.schema.fields.push(arrow.Field.new("x", .Int64, true))
+    scan.file_groups[1].push(Part { name: "météo.parquet", size: std.u64.MAX })
+    scan.filters.clear()
+    for op in [Compare.Eq, Compare.Ne, Compare.Lt, Compare.Le, Compare.Gt, Compare.Ge] {
+        scan.filters.push(Filter { column: "hidden", op, value: if op == .Lt { std.i64.MIN } else { std.i64.MAX } })
+    }
+    let cases: Vec<Option<u64>> = [.None, .Some(0), .Some(std.u64.MAX)]
+    for fetch in cases {
+        let bytes = encode_scan_request(scan, 1, std.u64.MAX, fetch)?
+        let request = decode_scan_request(bytes)?
+        assert request.skip == std.u64.MAX && request.fetch == fetch
+        let out = request.scan
+        assert out.properties.schema == scan.properties.schema && out.filters.len() == 6
+        for i in 0..out.filters.len() {
+            assert out.filters[i].op == scan.filters[i].op && out.filters[i].value == scan.filters[i].value
+            assert out.filters[i].column == "hidden"
+        }
+        assert out.file_groups[0].len() == 2
+        let part = out.file_groups[0][1]
+        assert part.name == "météo.parquet" && part.size == std.u64.MAX
+        assert part.first_group == 0 && part.end_group == std.u64.MAX
+        assert std.bytes.eq(encode_scan_request(out, 0, request.skip, request.fetch)?, bytes)
+    }
+    scan.properties.schema.fields.clear()
+    scan.filters.clear()
+    let empty = encode_scan_request(scan, 2, 0, .None)?
+    assert empty.len() == 25
+    let input = decode_scan_request(empty)?
+    assert input.scan.file_groups.len() == 1 && input.scan.file_groups[0].is_empty()
+    assert input.scan.properties.schema.fields.is_empty() && input.scan.filters.is_empty()
+}
+
+test "scan encoder refuses unsupported Arrow properties and mismatched partition counts" {
+    let scan = codec_test_scan()
+    for index in [3u64, std.u64.MAX] { assert (try encode_scan_request(scan, index, 0, .None)).is_err() }
+    for change in 0..8 {
+        let bad = scan.clone()
+        match change {
+            0 => bad.properties.partition_count = 4,
+            1 => bad.properties.partition_count = 1,
+            2 => bad.properties.output_ordering.push(SortKey { index: 0, descending: true }),
+            3 => bad.properties.schema.fields[0].nullable = false,
+            4 => bad.properties.schema.fields[0].data_type = .UInt64,
+            5 => bad.properties.schema.fields[0].dict_id = .Some(7),
+            6 => bad.properties.schema.fields[0].metadata.push(arrow.MetadataEntry { key: "a", value: "b" }),
+            _ => bad.properties.schema.metadata.push(arrow.MetadataEntry { key: "c", value: "d" }),
+        }
+        assert (try encode_scan_request(bad, 0, 0, .None)).is_err()
+    }
+    for name in ["", "select", "9first", "a.b", "X", "x\0", "ñ"] {
+        let bad = scan.clone()
+        bad.properties.schema.fields[0].name = name.clone()
+        assert (try encode_scan_request(bad, 1, 0, .None)).is_err()
+        bad.properties.schema.fields[0].name = "x"
+        bad.filters[0].column = name.clone()
+        assert (try encode_scan_request(bad, 1, 0, .None)).is_err()
+    }
+}
+
+test "scan requests reject paths, duplicate parts and invalid half-open ranges in either direction" {
+    let scan = codec_test_scan()
+    for name in ["", "../a.parquet", "/a.parquet", "p\\a.parquet", "a\0.parquet", "a.csv"] {
+        scan.file_groups[0][0].name = name.clone()
+        assert (try encode_scan_request(scan, 0, 0, .None)).is_err()
+        // Unselected groups are never sent.
+        assert (try encode_scan_request(scan, 1, 0, .None)).is_ok()
+    }
+    let bytes = encode_scan_request(scan, 1, 4, .Some(9))?
+    for (first, end) in [(0u64, 0u64), (4, 4), (2, 1), (1, std.u64.MAX), (std.u64.MAX, std.u64.MAX)] {
+        scan.file_groups[1][0].first_group = first
+        scan.file_groups[1][0].end_group = end
+        assert (try encode_scan_request(scan, 1, 4, .Some(9))).is_err()
+        bytes.put_u64_le(73, first)
+        bytes.put_u64_le(81, end)
+        assert (try decode_scan_request(bytes)).is_err()
+    }
+    let bad = codec_test_scan()
+    let duplicate = bad.file_groups[1][0].clone()
+    bad.file_groups[1].push(move duplicate)
+    assert (try encode_scan_request(bad, 1, 0, .None)).is_err()
+    let repeated = encode_scan_request(codec_test_scan(), 1, 4, .Some(9))?
+    let part = repeated.view_range(52, 89).to_vec()
+    repeated.put_u32_le(48, 2)
+    repeated.push_bytes(part)
+    assert (try decode_scan_request(repeated)).is_err()
+}
+
+test "scan request rejects truncation, corrupt lengths, invalid tags and trailing bytes" {
+    let scan = codec_test_scan()
+    let bytes = encode_scan_request(scan, 1, 4, .Some(9))?
+    for i in 0..bytes.len() {
+        assert (try decode_scan_request(bytes.view_range(0, i))).is_err()
+    }
+    for position in [21u64, 25, 30, 35, 48, 52] {
+        let bad = encode_scan_request(scan, 1, 4, .Some(9))?
+        bad.put_u32_le(position, std.u32.MAX)
+        assert (try decode_scan_request(bad)).is_err()
+    }
+    // Frame type/version, optional fetch, projection, filter tag/column,
+    // file separator, invalid UTF-8 and suffix.
+    for (at, byte) in [(2u64, 0u8), (3, 3), (12, 2), (29, 'X'), (34, 6), (39, '1'),
+                       (56, '/'), (56, '\\'), (56, 0), (56, 255), (64, 'w')] {
+        let bad = encode_scan_request(scan, 1, 4, .Some(9))?
+        bad.set(at, byte)
+        assert (try decode_scan_request(bad)).is_err()
+    }
+    bytes.push_byte(0)
+    assert (try decode_scan_request(bytes)).is_err()
+}
+
+test "decoded scan executes its assigned groups, hidden filters and local offset over real Arrow batches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codec-scan-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let data = sample_grouped_parquet("k", [1, 2, 3, 4, 5, 6], "v", [10, 20, 30, 40, 50, 60], [1, 4, 1], false)
+        let scan = codec_test_scan()
+        scan.file_groups[1][0].size = data.len()
+        scan.file_groups[1][0].end_group = 2
+        scan.filters = [Filter { column: "k", op: .Ge, value: 3 }]
+        std.sys.Fs.write(tmp.join("a.parquet"), std.bytes.Bytes.into_vec(move data))?
+        for projection in [true, false] {
+            scan.properties.schema.fields.clear()
+            if projection {
+                for _ in 0..2 { scan.properties.schema.fields.push(arrow.Field.new("v", .Int64, true)) }
+            }
+            let request = decode_scan_request(encode_scan_request(scan, 1, 1, .None)?)?
+            let input = ObservedStream.new(request.scan.execute(tmp.path(), 0)?, .None)
+            let limited = LimitStream.new(move input, request.skip, request.fetch)
+            defer LimitStream.close(move limited)
+            let .Some(batch) = limited.next()? else { assert false; return }
+            assert batch.schema() == scan.properties.schema && batch.num_rows() == 2 && limited.next()?.is_none()
+            assert batch.num_columns() == (if projection { 2 } else { 0 })
+            for i in 0..batch.num_columns() {
+                let .Primitive(col) = batch.column(i) else { assert false; return }
+                assert col.i64_at(0) == 40 && col.i64_at(1) == 50
+            }
+        }
+    }
+}

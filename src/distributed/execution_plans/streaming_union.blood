@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from datafusion-distributed 6.0.0,
+// src/execution_plans/children_isolator_union.rs.
+namespace bloodfusion
+
+/// A UNION ALL of distributed Parquet scans. Each output partition
+/// belongs to one child partition or is empty padding for a shorter task.
+pub struct StreamingUnionExec {
+    priv children: Vec<DistributedLeafExec>
+    priv task_idx_map: Vec<Vec<ChildTask>>
+    priv properties: PlanProperties
+}
+
+// split_children may wrap a child's task indices across the end of the
+// map. Check coverage by index, independently of the order of the slots.
+priv fn streaming_union_partition_count(children: Vec<DistributedLeafExec>, task_idx_map: Vec<Vec<ChildTask>>)
+    -> u64 fails { QueryError } {
+    let seen: Vec<Vec<bool>> = []
+    let last_slot = Vec.filled(children.len(), task_idx_map.len())
+    for child in children {
+        let width = child.variants().len()
+        if width == 0 || width > task_idx_map.len() {
+            fail QueryError { message: "invalid child task count $width for ${task_idx_map.len()} union tasks" }
+        }
+        seen.push(Vec.filled(width, false))
+    }
+    let maximum: u64 = 0
+    for slot in 0..task_idx_map.len() {
+        let count: u64 = 0
+        for assignment in task_idx_map[slot] {
+            let i = assignment.child_index
+            let ctx = assignment.context
+            if i >= children.len() || ctx.task_count != seen[i].len() || ctx.task_index >= ctx.task_count {
+                fail QueryError { message: "invalid task context for union child $i in slot $slot" }
+            }
+            if last_slot[i] == slot || seen[i][ctx.task_index] {
+                fail QueryError { message: "duplicate placement for union child $i in slot $slot" }
+            }
+            last_slot[i] = slot
+            seen[i][ctx.task_index] = true
+            let width = children[i].properties().partition_count
+            if width > std.u64.MAX - count {
+                fail QueryError { message: "union partition count overflow in slot $slot" }
+            }
+            count += width
+        }
+        maximum = std.num.max(maximum, count)
+    }
+    for i in 0..seen.len() {
+        if seen[i].contains(false) {
+            fail QueryError { message: "missing task placement for union child $i" }
+        }
+    }
+    maximum
+}
+
+/// ChildrenIsolatorUnionExec::from_children_and_annotations after
+/// split_children and leaf scaling. Each scan already projects the union
+/// schema, so the stream can pass through its Arrow batches unchanged.
+pub fn StreamingUnionExec.try_new(move children: Vec<DistributedLeafExec>, move task_idx_map: Vec<Vec<ChildTask>>)
+    -> StreamingUnionExec fails { QueryError } {
+    if children.is_empty() || task_idx_map.is_empty() {
+        fail QueryError { message: "a streaming union requires children and tasks" }
+    }
+    let partition_count = streaming_union_partition_count(children, task_idx_map)?
+    let properties = children[0].properties().to_owned()
+    properties.partition_count = partition_count
+    for i in 0..children.len() {
+        let child = children[i]
+        let input = child.properties()
+        if input.schema != properties.schema {
+            fail QueryError { message: "incompatible schema for union child $i" }
+        }
+        let partitions = input.partition_count
+        if partitions == 0 {
+            fail QueryError { message: "union child $i has no partitions" }
+        }
+        for variant in child.variants() {
+            if variant.file_groups.len() != partitions {
+                fail QueryError { message: "inconsistent partition count for union child $i" }
+            }
+        }
+        // A one-task context executes the original. DistributedLeafExec
+        // otherwise permits it to have a different layout from the variants.
+        if child.variants().len() == 1 {
+            let local = child.original()
+            if local.properties.schema != input.schema || local.properties.partition_count != partitions ||
+               local.file_groups.len() != partitions || local.properties.output_ordering != input.output_ordering {
+                fail QueryError { message: "incompatible single-task scan for union child $i" }
+            }
+        }
+        // As in UnionExec, each partition retains the common sort prefix.
+        let common: u64 = 0
+        while common < properties.output_ordering.len() && common < input.output_ordering.len() &&
+              properties.output_ordering[common] == input.output_ordering[common] { common += 1 }
+        properties.output_ordering.truncate(common)
+    }
+    StreamingUnionExec { children: move children, task_idx_map: move task_idx_map, properties }
+}
+
+pub fn StreamingUnionExec.properties(union: StreamingUnionExec) -> view PlanProperties from { union } {
+    union.properties
+}
+
+// The in-process batch stream and remote plan encoder must select the
+// same child variant and the same partition within that variant.
+priv fn union_partition(union: StreamingUnionExec, partition: u64, context: DistributedTaskContext)
+    -> Option<(ChildTask, u64)> fails { QueryError } {
+    if context.task_count != union.task_idx_map.len() || context.task_index >= context.task_count {
+        fail QueryError { message: "invalid outer task context for streaming union" }
+    }
+    if partition >= union.properties.partition_count {
+        fail QueryError { message: "streaming union partition $partition out of range" }
+    }
+    let remaining = partition
+    for assignment in union.task_idx_map[context.task_index] {
+        let child = union.children[assignment.child_index]
+        let count = child.properties().partition_count
+        if remaining < count {
+            return .Some((assignment, remaining))
+        }
+        remaining -= count
+    }
+    .None
+}
+
+/// ChildrenIsolatorUnionExec::execute. A child can occupy several partitions,
+/// and the task index within a child can differ from the caller's task index.
+pub fn StreamingUnionExec.execute(union: StreamingUnionExec, dir: str, partition: u64, context: DistributedTaskContext)
+    -> ObservedStream fails { QueryError } {
+    if union_partition(union, partition, context)? is .Some((assignment, local)) {
+        let inner = union.children[assignment.child_index].execute(dir, local, assignment.context)?
+        return ObservedStream.new(move inner, .None)
+    }
+    ObservedStream.new(RecordBatchStream.empty(union.properties.schema), .None)
+}

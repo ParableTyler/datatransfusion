@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Apache DataFusion 56, datasource/src/file_stream/mod.rs.
+// Use real Parquet files and Arrow batches in place of mock file openers.
+namespace bloodfusion
+
+priv fn file_stream_scan(move groups: Vec<Vec<Part>>, names: [str], move filters: Vec<Filter>) -> ParquetExec {
+    let fields: Vec<arrow.Field> = []
+    for name in names { fields.push(arrow.Field.new(name, .Int64, true)) }
+    let properties = PlanProperties { schema: arrow.Schema.new(move fields), partition_count: groups.len() }
+    ParquetExec { properties, file_groups: move groups, filters: move filters }
+}
+
+priv fn stream_part(dir: str, name: str, move bytes: std.bytes.Bytes) -> Part
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = bytes.len()
+    std.sys.Fs.write(std.path.join(dir, name), std.bytes.Bytes.into_vec(move bytes))?
+    Part { name: name.clone(), size }
+}
+
+priv fn check_stream_column(batch: arrow.RecordBatch, index: u64, expected: [Option<i64>])
+    needs { std.r#test.Asserts } {
+    assert batch.num_rows() == expected.len() && index < batch.num_columns()
+    let .Primitive(col) = batch.column(index) else { assert false; return }
+    assert col.len() == expected.len()
+    for i in 0..expected.len() {
+        if expected[i] is .Some(n) { assert col.is_valid(i) && col.i64_at(i) == n }
+        else { assert !col.is_valid(i) }
+    }
+}
+
+test "file stream applies hidden predicates and emits owned projected nullable batches across files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("file-stream-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let raw = distinct_parquet(["key", "x", "y"], [
+            DistinctInput { key: 9, a: .None, b: .Some(-1) },
+            DistinctInput { key: 3, a: .Some(2), b: .None },
+            DistinctInput { key: 7, a: .Some(3), b: .Some(10) },
+            DistinctInput { key: 5, a: .Some(4), b: .Some(-2) }
+        ], [2, 2])
+        let a = stream_part(tmp.path(), "a.parquet", move raw)?
+        let b = stream_part(tmp.path(), "b.parquet", sample_parquet("x", [2, 1], "key", [8, 7]))?
+        let c = stream_part(tmp.path(), "c.parquet", sample_parquet("key", [11], "y", [17]))?
+        let scan = file_stream_scan([[a, b, c]], ["y", "key"], [
+            Filter { column: "x", op: .Ge, value: 2 }, Filter { column: "x", op: .Ne, value: 3 }
+        ])
+        let stream = scan.execute(tmp.path(), 0)?
+        defer RecordBatchStream.close(move stream)
+        assert stream.schema() == scan.properties.schema
+        let .Some(one) = stream.next()? else { assert false; return }
+        // An already-open file survives removal. No second open or footer read.
+        std.sys.Fs.remove(tmp.join("a.parquet"))?
+        let .Some(two) = stream.next()? else { assert false; return }
+        let .Some(three) = stream.next()? else { assert false; return }
+        assert stream.next()?.is_none() && stream.next()?.is_none()
+        assert one.schema() == stream.schema() && two.schema() == one.schema() && three.schema() == one.schema()
+        check_stream_column(one, 0, [.None])
+        check_stream_column(one, 1, [.Some(3)])
+        check_stream_column(two, 0, [.Some(-2)])
+        check_stream_column(two, 1, [.Some(5)])
+        check_stream_column(three, 0, [.None])
+        check_stream_column(three, 1, [.Some(8)])
+    }
+}
+
+test "file stream preserves zero-column counts with and without filtering and respects partition ranges" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("file-stream-ranges-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let whole = stream_part(tmp.path(), "groups.parquet", broken_middle_page()?)?
+        let suffix = whole.clone()
+        suffix.first_group = 1
+        suffix.end_group = 3
+        let scan = file_stream_scan([[], [whole]], [], [])
+        let empty = scan.execute(tmp.path(), 0)?
+        defer RecordBatchStream.close(move empty)
+        assert empty.next()?.is_none()
+        let all = scan.execute(tmp.path(), 1)?
+        defer RecordBatchStream.close(move all)
+        for count in [1u64, 2, 2] {
+            let .Some(batch) = all.next()? else { assert false; return }
+            assert batch.num_columns() == 0 && batch.num_rows() == count
+        }
+        assert all.next()?.is_none()
+        let filtered = file_stream_scan([[suffix]], [], [Filter { column: "v", op: .Gt, value: 0 }])
+        let stream = filtered.execute(tmp.path(), 0)?
+        defer RecordBatchStream.close(move stream)
+        for count in [1u64, 2] {
+            let .Some(batch) = stream.next()? else { assert false; return }
+            assert batch.num_columns() == 0 && batch.num_rows() == count
+        }
+        assert stream.next()?.is_none()
+    }
+}
+
+test "file stream defers page errors, stops after failure and cancels without decoding further" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("file-stream-errors-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let part = stream_part(tmp.path(), "bad.parquet", broken_middle_page()?)?
+        let scan = file_stream_scan([[part]], ["k"], [])
+        for stop in [true, false] {
+            let stream = scan.execute(tmp.path(), 0)?
+            defer RecordBatchStream.close(move stream)
+            let .Some(batch) = stream.next()? else { assert false; return }
+            if stop {
+                stream.cancel()
+                stream.cancel()
+            } else { assert (try stream.next()).is_err() }
+            assert stream.next()?.is_none() && stream.next()?.is_none()
+            check_stream_column(batch, 0, [.Some(9)])
+        }
+    }
+}
+
+test "file stream opens later files on demand and never resumes after an open error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("file-stream-open-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let good = stream_part(tmp.path(), "good.parquet", sample_parquet("k", [1, 2], "v", [2, 3]))?
+        let bad = Part { name: "missing.parquet", size: 20 }
+        let scan = file_stream_scan([[good.clone(), bad, good]], ["v"], [])
+        let stream = scan.execute(tmp.path(), 0)?
+        defer RecordBatchStream.close(move stream)
+        let .Some(batch) = stream.next()? else { assert false; return }
+        assert (try stream.next()).is_err() && stream.next()?.is_none()
+        check_stream_column(batch, 0, [.Some(2), .Some(3)])
+    }
+}
+
+test "file stream skips empty inputs and filtered groups before decoding repeated output columns" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("file-stream-skip-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let empty = sample_grouped_parquet("k", [], "v", [], [], false)
+        let a = stream_part(tmp.path(), "empty.parquet", move empty)?
+        let b = stream_part(tmp.path(), "groups.parquet", broken_middle_page()?)?
+        // Neither predicate alone excludes the middle group by statistics.
+        // Both together eliminate every row before the damaged k page.
+        let scan = file_stream_scan([[a, b]], ["k", "v", "k"], [
+            Filter { column: "v", op: .Ne, value: 0 }, Filter { column: "v", op: .Ne, value: 1 }
+        ])
+        let stream = scan.execute(tmp.path(), 0)?
+        defer RecordBatchStream.close(move stream)
+        let .Some(first) = stream.next()? else { assert false; return }
+        let .Some(last) = stream.next()? else { assert false; return }
+        assert stream.next()?.is_none()
+        for slot in [0u64, 2] {
+            check_stream_column(first, slot, [.Some(9)])
+            check_stream_column(last, slot, [.Some(7), .Some(10)])
+        }
+        check_stream_column(first, 1, [.Some(17)])
+        check_stream_column(last, 1, [.Some(15), .Some(16)])
+    }
+}
+
+priv fn check_stream_partition(scan: ParquetExec, partition: u64) fails { QueryError } {
+    let stream = scan.execute("unused", partition)?
+    RecordBatchStream.close(move stream)
+}
+
+test "file stream validates partition, type, file size and range before yielding any data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("file-stream-checks-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let good = stream_part(tmp.path(), "sample.parquet", sample_parquet("k", [1], "v", [3]))?
+        let scan = file_stream_scan([[good.clone()]], ["v"], [])
+        assert (try check_stream_partition(scan, 1)).is_err()
+        assert (try check_stream_partition(scan, std.u64.MAX)).is_err()
+        let empty = RecordBatchStream.empty(scan.properties.schema)
+        defer RecordBatchStream.close(move empty)
+        assert empty.schema() == scan.properties.schema && empty.next()?.is_none()
+        scan.properties.schema = arrow.Schema.new([arrow.Field.new("v", .Int32, true)])
+        assert (try check_stream_partition(scan, 0)).is_err()
+        for part in [
+            Part { name: "sample.parquet", size: good.size + 1 },
+            Part { name: "sample.parquet", size: good.size, first_group: 1, end_group: 2 },
+            Part { name: "../sample.parquet", size: good.size }
+        ] {
+            let stale = file_stream_scan([[part.clone()]], [], [])
+            let stream = stale.execute(tmp.path(), 0)?
+            defer RecordBatchStream.close(move stream)
+            assert (try stream.next()).is_err() && stream.next()?.is_none()
+        }
+    }
+}

@@ -67,7 +67,7 @@ pub fn prepare_union(dir: str, logical: UnionPlan, options: PlannerConfig) -> Ph
         } else if logical.limit != 0 { annotations.push(hint.merge(bound)?) }
     }
     if logical.limit == 0 {
-        return PhysicalPlan { dir: dir.clone(), logical: output, exchange: .Empty, tasks: [] }
+        return PhysicalPlan { dir: dir.clone(), logical: output, exchange: .Empty }
     }
     let desired = union_task_count(annotations)?
     let distribution = desired.merge(TaskCountAnnotation.max(options.workers, 0.0)?)?.into_sealed()
@@ -83,12 +83,12 @@ pub fn prepare_union(dir: str, logical: UnionPlan, options: PlannerConfig) -> Ph
         request.order = logical.order.clone()
         request.limit = output.limit
         let filters = std.mem.replace(mut predicates[i], .None)
-        let child = specialize_scan(dir, request, files, width, options.shuffle_partitions, groups, move filters)
-        if !(child.exchange is .Empty) && child.tasks.len() != width {
+        let child = specialize_scan(dir, request, files, width, options.shuffle_partitions, groups, move filters)?
+        if !(child.exchange is .Empty) && scan_count(child) != width {
             fail QueryError { message: "inconsistent scan width for UNION ALL child $i" }
         }
         children.push(move child)
     }
     let union = ChildrenIsolatorUnionExec { children, task_idx_map }
-    PhysicalPlan { dir: dir.clone(), logical: output, exchange: .Union(move union), tasks: [], offset: logical.offset }
+    PhysicalPlan { dir: dir.clone(), logical: output, exchange: .Union(move union), offset: logical.offset }
 }

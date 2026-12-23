@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/execution_plans/distributed_leaf.rs.
+namespace bloodfusion
+
+/// A Parquet leaf and the scans to send to its tasks, in task order. The
+/// original remains available for local execution and expression traversal.
+pub struct DistributedLeafExec {
+    priv original: ParquetExec
+    priv variants: Vec<ParquetExec>
+}
+
+/// Every task must expose the same properties. Scaling may change the
+/// partition count relative to the original, in either direction.
+pub fn DistributedLeafExec.try_new(move original: ParquetExec, move variants: Vec<ParquetExec>)
+    -> DistributedLeafExec fails { QueryError } {
+    if variants.is_empty() {
+        fail QueryError { message: "Empty list of variants was provided to DistributedLeafExec" }
+    }
+    let first = variants[0].properties
+    for i in 1..variants.len() {
+        let other = variants[i].properties
+        if first.partition_count != other.partition_count {
+            fail QueryError { message: "Different partition counts for DistributedLeafExec variants 0 and $i: ${first.partition_count} vs ${other.partition_count}" }
+        }
+        if first.schema != other.schema {
+            fail QueryError { message: "Different schemas for DistributedLeafExec variants 0 and $i: ${first.schema} vs ${other.schema}" }
+        }
+        if first.output_ordering != other.output_ordering {
+            fail QueryError { message: "Different output orderings for DistributedLeafExec variants 0 and $i" }
+        }
+    }
+    DistributedLeafExec { original: move original, variants: move variants }
+}
+
+pub fn DistributedLeafExec.original(leaf: DistributedLeafExec) -> view ParquetExec from { leaf } {
+    leaf.original
+}
+
+pub fn DistributedLeafExec.variants(leaf: DistributedLeafExec) -> [ParquetExec] from { leaf } {
+    leaf.variants.view_of()
+}
+
+// The constructor guarantees a nonempty list, so the first variant owns
+// the shared properties for the lifetime of the leaf.
+pub fn DistributedLeafExec.properties(leaf: DistributedLeafExec) -> view PlanProperties from { leaf } {
+    leaf.variants[0].properties
+}
+
+pub fn DistributedLeafExec.to_task_specialized(leaf: DistributedLeafExec, task_i: u64)
+    -> view ParquetExec from { leaf } fails { QueryError } {
+    if task_i >= leaf.variants.len() {
+        fail QueryError { message: "Task index $task_i out of range for a per_task vector of length ${leaf.variants.len()}" }
+    }
+    leaf.variants[task_i]
+}
+
+/// The task selection in DistributedLeafExec::execute. In a local context
+/// the original covers every file, even if a distributed variant exists.
+pub fn DistributedLeafExec.for_context(leaf: DistributedLeafExec, context: DistributedTaskContext)
+    -> view ParquetExec from { leaf } fails { QueryError } {
+    if context.task_count == 1 { return leaf.original }
+    leaf.to_task_specialized(context.task_index)?
+}
+
+@derive(Copy, Eq)
+pub enum TreeNodeRecursion { Continue, Jump, Stop }
+
+/// Visit the original scan predicates, once each. Filters are siblings,
+/// so a jump skips descendants and only Stop ends the traversal early.
+pub fn DistributedLeafExec.apply_expressions(leaf: DistributedLeafExec, visit: Filter -> TreeNodeRecursion fails E)
+    -> TreeNodeRecursion fails E {
+    let status: TreeNodeRecursion = .Continue
+    for filter in leaf.original.filters {
+        status = visit(filter)?
+        if status == .Stop { break }
+    }
+    status
+}

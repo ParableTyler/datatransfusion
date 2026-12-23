@@ -20,3 +20,95 @@ priv fn rebalance_round_robin<T: std.Clone>(items: Vec<T>, target_groups: u64) -
     for i in 0..items.len() { groups[i % target_groups].push(items[i].clone()) }
     groups
 }
+
+// Metadata follows the listing in flattened file-group order. It is
+// optional when the caller only needs whole-file assignments.
+priv fn validate_scale_inputs(scan: ParquetExec, task_count: u64, groups: Vec<Vec<u64>>) fails { QueryError } {
+    let partitions = scan.properties.partition_count
+    if task_count == 0 || partitions == 0 || partitions != scan.file_groups.len() {
+        fail QueryError { message: "invalid task or partition count for distributed file scan" }
+    }
+    let max_bytes = std.i64.MAX.to_u64()
+    if task_count > max_bytes / std.mem.size_of<ParquetExec>() ||
+       task_count > max_bytes / std.mem.size_of<Vec<Part>>() / partitions {
+        fail QueryError { message: "distributed file scan exceeds addressable memory" }
+    }
+    let i: u64 = 0
+    for group in scan.file_groups {
+        for file in group {
+            if file.first_group >= file.end_group || (file.end_group == std.u64.MAX && file.first_group != 0) {
+                fail QueryError { message: "invalid row group range for ${file.name}" }
+            }
+            if groups.is_empty() { continue }
+            if i >= groups.len() { fail QueryError { message: "missing row group metadata for ${file.name}" } }
+            if file.end_group != std.u64.MAX && file.end_group > groups[i].len() {
+                fail QueryError { message: "row group range exceeds footer for ${file.name}" }
+            }
+            let total: u64 = 0
+            for n in groups[i] {
+                if n > std.u64.MAX - total { fail QueryError { message: "row count overflow for ${file.name}" } }
+                total += n
+            }
+            i += 1
+        }
+    }
+    if i != groups.len() { fail QueryError { message: "unexpected row group metadata for distributed file scan" } }
+}
+
+// A footer permits cuts at row-group boundaries. Already sliced inputs
+// stay indivisible so another scale-up never reintroduces excluded rows.
+priv fn scale_scan_parts(move files: Vec<Part>, groups: Vec<Vec<u64>>, start: u64, width: u64) -> Vec<Part> {
+    if groups.is_empty() || width <= files.len() { return move files }
+    let rows = groups.slice(start, start + files.len())
+    for i in 0..files.len() {
+        if files[i].end_group != std.u64.MAX { rows[i].clear() }
+    }
+    repartition_inputs(files, rows, width)
+}
+
+priv fn file_scan_config_scale_up_leaf_node(move original: ParquetExec, task_count: u64, groups: Vec<Vec<u64>>)
+    -> DistributedLeafExec fails { QueryError } {
+    validate_scale_inputs(original, task_count, groups)?
+    if task_count == 1 {
+        let local = original.clone()
+        return DistributedLeafExec.try_new(move original, [move local])?
+    }
+    let partitions = original.properties.partition_count
+    let variants = Vec.with_capacity<ParquetExec>(task_count)
+    for _ in 0..task_count {
+        variants.push(ParquetExec { properties: original.properties.clone(), filters: original.filters.clone(),
+                                   file_groups: Vec.with_capacity<Vec<Part>>(partitions) })
+    }
+    if original.properties.output_ordering.is_empty() {
+        // Rebalance globally. Consecutive output groups go to different
+        // tasks before advancing the partition number within each task.
+        let files: Vec<Part> = []
+        for group in original.file_groups {
+            for file in group { files.push(file.clone()) }
+        }
+        let width = task_count * partitions
+        let parts = scale_scan_parts(move files, groups, 0, width)
+        let rebalanced = rebalance_round_robin(parts, width)
+        let i: u64 = 0
+        for group in move rebalanced {
+            variants[i % task_count].file_groups.push(move group)
+            i += 1
+        }
+    } else {
+        // Each task gets one contiguous fragment of each ordered input
+        // partition. Trailing empty fragments keep all task shapes equal.
+        let start: u64 = 0
+        for group in original.file_groups {
+            let parts = scale_scan_parts(group.clone(), groups, start, task_count)
+            let first: u64 = 0
+            for i in 0..task_count {
+                let end = first + parts.len() / task_count
+                if i < parts.len() % task_count { end += 1 }
+                variants[i].file_groups.push(parts.slice(first, end))
+                first = end
+            }
+            start += group.len()
+        }
+    }
+    DistributedLeafExec.try_new(move original, move variants)?
+}

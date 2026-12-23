@@ -18,7 +18,7 @@ priv fn check_hint_plan(dir: str, item: UnionCase, hints: Vec<TaskCountHint>, wi
     let scans: u64 = 0
     let reducers: u64 = 0
     for i in 0..widths.len() {
-        assert union.children[i].tasks.len() == widths[i]
+        assert scan_count(union.children[i]) == widths[i]
         scans += widths[i]
         if widths[i] > 1 { reducers += widths[i] }
     }

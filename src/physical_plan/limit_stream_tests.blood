@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from DataFusion 56, physical-plan/src/limit.rs, mod tests.
+// Each batch is a real Parquet row group with a sequential and a nullable
+// column. Checking the values catches off-by-one errors at both slice ends.
+namespace bloodfusion
+
+priv fn limit_source(dir: str, layout: Vec<u64>, empty_projection: bool = false) -> ParquetExec
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<DistinctInput> = []
+    for size in layout {
+        for _ in 0..size {
+            let i = rows.len().to_i64()
+            rows.push(DistinctInput { key: i, a: if i % 3 == 0 { .None } else { .Some(-i) }, b: .None })
+        }
+    }
+    let file = distinct_parquet(["k", "x", "y"], rows, layout)
+    let part = Part { name: "input.parquet", size: file.len() }
+    std.sys.Fs.write(std.path.join(dir, part.name), std.bytes.Bytes.into_vec(move file))?
+    let fields: Vec<arrow.Field> = []
+    if !empty_projection {
+        fields.push(arrow.Field.new("k", .Int64, false))
+        fields.push(arrow.Field.new("x", .Int64, true))
+    }
+    let properties = PlanProperties { schema: arrow.Schema.new(move fields), partition_count: 1 }
+    ParquetExec { properties, file_groups: [[part]] }
+}
+
+priv fn check_limit_batch(batch: arrow.RecordBatch, start: u64, count: u64) needs { std.r#test.Asserts } {
+    assert batch.num_rows() == count && batch.num_columns() == 2
+    let .Primitive(keys) = batch.column(0) else { assert false; return }
+    let .Primitive(values) = batch.column(1) else { assert false; return }
+    for j in 0..count {
+        let i = (start + j).to_i64()
+        assert keys.i64_at(j) == i
+        if i % 3 == 0 { assert !values.is_valid(j) }
+        else { assert values.is_valid(j) && values.i64_at(j) == -i }
+    }
+}
+
+test "LimitStream skip and fetch across four 100-row batches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("limit-stream-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let scan = limit_source(tmp.path(), [100, 100, 100, 100])?
+        let cases: Vec<(u64, Option<u64>, u64, u64)> = [
+            (0, .None, 400, 4), (0, .Some(50), 50, 1), (3, .None, 397, 4), (3, .Some(10), 10, 1),
+            (400, .None, 0, 4), (400, .Some(1), 0, 4), (401, .None, 0, 4),
+            (100, .Some(100), 100, 2), (199, .Some(102), 102, 4), (398, .Some(10), 2, 4),
+            (398, .Some(std.u64.MAX), 2, 4), (std.u64.MAX, .Some(2), 0, 4), (200, .Some(0), 0, 0)
+        ]
+        for (skip, fetch, expected, reads) in cases {
+            let input = ObservedStream.new(scan.execute(tmp.path(), 0)?, .None)
+            let stream = LimitStream.new(move input, skip, fetch)
+            defer LimitStream.close(move stream)
+            assert stream.schema() == scan.properties.schema && stream.input_batches() == 0
+            let n = 0u64
+            let batches = 0u64
+            while stream.next()? is .Some(batch) {
+                assert batch.num_rows() > 0 && batch.schema() == stream.schema()
+                check_limit_batch(batch, skip + n, batch.num_rows())
+                n += batch.num_rows()
+                batches += 1
+            }
+            assert stream.next()?.is_none()
+            assert n == expected && stream.output_rows() == n && stream.output_batches() == batches
+            assert stream.input_batches() == reads && stream.input_rows() == reads * 100
+            assert stream.schema() == scan.properties.schema
+        }
+    }
+}
+
+test "LimitStream shuts down on partial and exact boundaries including zero-column batches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("limit-early-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        for empty in [false, true] {
+            // limit_early_shutdown, limit_equals_batch_size and limit_no_column
+            for exact in [false, true] {
+                let layout: Vec<u64> = if exact { [6, 6, 6] } else { [5, 10, 15, 20, 25] }
+                let scan = limit_source(tmp.path(), layout, empty)?
+                let input = ObservedStream.new(scan.execute(tmp.path(), 0)?, .None)
+                let stream = LimitStream.new(move input, 0, .Some(6))
+                defer LimitStream.close(move stream)
+                let .Some(first) = stream.next()? else { assert false; return }
+                assert first.num_rows() == (if exact { 6 } else { 5 })
+                if !exact {
+                    let .Some(second) = stream.next()? else { assert false; return }
+                    assert second.num_rows() == 1
+                    if empty { assert second.num_columns() == 0 } else { check_limit_batch(second, 5, 1) }
+                }
+                assert stream.next()?.is_none() && stream.next()?.is_none()
+                assert stream.output_rows() == 6
+                assert stream.input_rows() == (if exact { 6 } else { 15 })
+                assert stream.input_batches() == (if exact { 1 } else { 2 })
+                assert stream.output_batches() == stream.input_batches()
+                if empty { assert first.num_columns() == 0 } else { check_limit_batch(first, 0, first.num_rows()) }
+            }
+        }
+    }
+}
+
+test "ObservedStream fetch slices the final batch and the outer skip sees only observed rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("observed-stream-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let scan = limit_source(tmp.path(), [5, 10, 15])?
+        let observed = ObservedStream.new(scan.execute(tmp.path(), 0)?, .Some(13))
+        defer ObservedStream.close(move observed)
+        assert observed.schema() == scan.properties.schema && observed.output_rows() == 0
+        let .Some(one) = observed.next()? else { assert false; return }
+        assert observed.output_rows() == 5 && observed.output_batches() == 1
+        let .Some(two) = observed.next()? else { assert false; return }
+        assert observed.next()?.is_none() && observed.next()?.is_none()
+        assert observed.output_rows() == 13 && observed.output_batches() == 2
+        check_limit_batch(one, 0, 5)
+        check_limit_batch(two, 5, 8)
+        let source = ObservedStream.new(scan.execute(tmp.path(), 0)?, .Some(13))
+        let limited = LimitStream.new(move source, 7, .Some(10))
+        defer LimitStream.close(move limited)
+        let .Some(window) = limited.next()? else { assert false; return }
+        assert limited.next()?.is_none()
+        assert limited.input_rows() == 13 && limited.input_batches() == 2
+        assert limited.output_rows() == 6 && limited.output_batches() == 1
+        check_limit_batch(window, 7, 6)
+    }
+}
+
+test "zero fetch avoids opening files and cancellation stops both wrappers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("limit-cancel-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let scan = limit_source(tmp.path(), [3, 7])?
+        let source = ObservedStream.new(scan.execute(tmp.path(), 0)?, .None)
+        let limited = LimitStream.new(move source, 1, .None)
+        defer LimitStream.close(move limited)
+        let .Some(first) = limited.next()? else { assert false; return }
+        limited.cancel()
+        limited.cancel()
+        assert limited.next()?.is_none() && limited.input_rows() == 3 && limited.output_rows() == 2
+        check_limit_batch(first, 1, 2)
+        std.sys.Fs.remove(tmp.join("input.parquet"))?
+        let zero = ObservedStream.new(scan.execute(tmp.path(), 0)?, .Some(0))
+        defer ObservedStream.close(move zero)
+        assert zero.next()?.is_none() && zero.output_batches() == 0
+        let other = ObservedStream.new(scan.execute(tmp.path(), 0)?, .None)
+        let empty = LimitStream.new(move other, std.u64.MAX, .Some(0))
+        defer LimitStream.close(move empty)
+        assert empty.next()?.is_none() && empty.input_batches() == 0
+        let missing = ObservedStream.new(scan.execute(tmp.path(), 0)?, .None)
+        defer ObservedStream.close(move missing)
+        assert (try missing.next()).is_err() && missing.next()?.is_none()
+        assert missing.output_batches() == 0 && missing.output_rows() == 0
+    }
+}
+
+test "a page error is visible while skipping but never after either fetch is satisfied" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("limit-errors-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = broken_middle_page()?
+        let part = Part { name: "error.parquet", size: file.len() }
+        std.sys.Fs.write(tmp.join("error.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let schema = arrow.Schema.new([arrow.Field.new("k", .Int64, false)])
+        let scan = ParquetExec { properties: PlanProperties { schema, partition_count: 1 }, file_groups: [[part]] }
+        for outer in [false, true] {
+            let inner = ObservedStream.new(scan.execute(tmp.path(), 0)?, if outer { .None } else { .Some(1) })
+            let limited = LimitStream.new(move inner, 0, if outer { .Some(1) } else { .None })
+            defer LimitStream.close(move limited)
+            let .Some(batch) = limited.next()? else { assert false; return }
+            assert batch.num_rows() == 1 && limited.next()?.is_none()
+            assert limited.input_rows() == 1 && limited.output_rows() == 1
+        }
+        let observed = ObservedStream.new(scan.execute(tmp.path(), 0)?, .None)
+        let stream = LimitStream.new(move observed, 2, .Some(1))
+        defer LimitStream.close(move stream)
+        assert (try stream.next()).is_err() && stream.next()?.is_none()
+        assert stream.input_batches() == 1 && stream.output_batches() == 0
+    }
+}
+
+test "nested stream limits preserve the same window under arbitrary row-group boundaries" (seed: u64) {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nested-limits-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let rng = std.rand.seeded(seed)
+        let layout: Vec<u64> = []
+        let rows = 0u64
+        for _ in 0..rng.range_u64(2, 10) {
+            let n = rng.range_u64(1, 40)
+            layout.push(n)
+            rows += n
+        }
+        let scan = limit_source(tmp.path(), layout)?
+        for _ in 0..8 {
+            let cap = rng.range_u64(0, rows + 16)
+            let skip = rng.range_u64(0, rows + 4)
+            let fetch = rng.range_u64(0, rows + 8)
+            let observed = ObservedStream.new(scan.execute(tmp.path(), 0)?, .Some(cap))
+            let stream = LimitStream.new(move observed, skip, .Some(fetch))
+            defer LimitStream.close(move stream)
+            // Model a flat row sequence, then find the shortest group prefix
+            // containing its last requested position.
+            let stop = std.num.min(rows, std.num.min(cap, skip + fetch))
+            let expected = stop.saturating_sub(skip)
+            let consumed = 0u64
+            let reads = 0u64
+            for n in layout {
+                if fetch == 0 || consumed >= stop { break }
+                consumed += n
+                reads += 1
+            }
+            let actual = 0u64
+            while stream.next()? is .Some(batch) {
+                check_limit_batch(batch, skip + actual, batch.num_rows())
+                actual += batch.num_rows()
+            }
+            assert actual == expected && stream.output_rows() == expected
+            assert stream.input_batches() == reads && stream.input_rows() == std.num.min(cap, consumed)
+        }
+    }
+}

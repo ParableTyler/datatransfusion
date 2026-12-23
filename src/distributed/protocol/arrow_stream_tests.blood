@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+// Apache Arrow IPC streaming format. Each TCP payload is independently readable.
+namespace bloodfusion
+
+priv fn ipc_example() -> arrow.RecordBatch fails { arrow.Error } {
+    let schema = arrow.Schema.new([arrow.Field.new("id", .Int64, false), arrow.Field.new("value", .Int64, true)])
+    let ids = arrow.Array.from_i64s([99, std.i64.MIN, 0, std.i64.MAX, 101])
+    let values = arrow.Array.from_i64_options([.Some(1), .None, .Some(-42), .Some(7), .None])
+    let batch = arrow.RecordBatch.new(move schema, [move ids, move values])?
+    arrow.RecordBatch.into_slice(move batch, 1, 3)?
+}
+
+priv fn check_ipc_example(batch: arrow.RecordBatch) needs { std.r#test.Asserts } {
+    assert batch.num_rows() == 3 && batch.num_columns() == 2
+    let .Primitive(id) = batch.column(0) else { assert false; return }
+    let .Primitive(value) = batch.column(1) else { assert false; return }
+    assert id.i64_at(0) == std.i64.MIN && id.i64_at(1) == 0 && id.i64_at(2) == std.i64.MAX
+    assert !value.is_valid(0) && value.is_valid(1) && value.is_valid(2)
+    assert value.i64_at(1) == -42 && value.i64_at(2) == 7
+}
+
+test "IPC payload is an Arrow stream with a schema, one sliced nullable batch and explicit EOS" {
+    let batch = ipc_example()?
+    let bytes = encode_ipc_batch(batch)?
+    assert std.bytes.starts_with(bytes, b"\xff\xff\xff\xff")
+    assert std.bytes.ends_with(bytes, b"\xff\xff\xff\xff\0\0\0\0")
+    let reader = arrow.StreamReader.new(bytes)?
+    assert reader.schema() == batch.schema()
+    let .Some(value) = reader.next_batch(bytes)? else { assert false; return }
+    check_ipc_example(value)
+    assert reader.next_batch(bytes)?.is_none() && reader.next_batch(bytes)?.is_none()
+    check_ipc_example(decode_ipc_batch(bytes, batch.schema())?)
+}
+
+test "IPC preserves zero-column row counts and distinguishes a zero-row batch from EOF" {
+    let schema = arrow.Schema.new([])
+    for count in [0u64, 1, 123456, std.i64.MAX.to_u64()] {
+        let batch = arrow.RecordBatch.with_row_count(schema.clone(), [], count)?
+        let bytes = encode_ipc_batch(batch)?
+        let result = decode_ipc_batch(bytes, schema)?
+        assert result.num_rows() == count && result.num_columns() == 0
+    }
+    let too_many = arrow.RecordBatch.with_row_count(schema.clone(), [], std.u64.MAX)?
+    assert (try encode_ipc_batch(too_many)).is_err()
+    let empty = arrow.RecordBatch.new_empty(arrow.Schema.new([arrow.Field.new("n", .Int64, true)]))?
+    let got = decode_ipc_batch(encode_ipc_batch(empty)?, empty.schema())?
+    assert got.num_rows() == 0 && got.num_columns() == 1
+}
+
+test "IPC accepts only one complete batch matching the declared schema" {
+    let batch = ipc_example()?
+    let schema = batch.schema()
+    let valid = arrow.write_stream(schema, [batch.clone()])?
+    check_ipc_example(decode_ipc_batch(valid, schema)?)
+    let empty = arrow.write_stream(schema, [])?
+    let two = arrow.write_stream(schema, [batch.clone(), batch.clone()])?
+    let file = arrow.write_file(schema, [batch.clone()])?
+    assert (try decode_ipc_batch(empty, schema)).is_err()
+    assert (try decode_ipc_batch(two, schema)).is_err()
+    assert (try decode_ipc_batch(file, schema)).is_err()
+    assert (try decode_ipc_batch(encode_reply(Reply {}), schema)).is_err()
+    for changed in [
+        arrow.Schema.new([arrow.Field.new("ID", .Int64, false), arrow.Field.new("value", .Int64, true)]),
+        arrow.Schema.new([arrow.Field.new("id", .Int64, true), arrow.Field.new("value", .Int64, true)]),
+        arrow.Schema.new([arrow.Field.new("id", .Int32, false), arrow.Field.new("value", .Int64, true)]),
+        arrow.Schema.new([arrow.Field.new("value", .Int64, true), arrow.Field.new("id", .Int64, false)]),
+        arrow.Schema.new([])
+    ] {
+        assert (try decode_ipc_batch(valid, changed)).is_err()
+    }
+}
+
+test "IPC rejects every truncation, invalid message sizes and bytes after the first EOS" {
+    let batch = ipc_example()?
+    let schema = batch.schema()
+    let bytes = arrow.write_stream(schema, [batch.clone()])?
+    for end in 0..bytes.len() {
+        assert (try decode_ipc_batch(bytes.view_range(0, end), schema)).is_err()
+    }
+    let .Some(first) = arrow.parse_encapsulated_message(bytes, 0, arrow.IpcReadOptions {})?
+        else { assert false; return }
+    for offset in [0u64, first.next_pos] {
+        let changed = bytes.clone()
+        for i in 4..8 { changed.set(offset + i, 255) }
+        assert (try decode_ipc_batch(changed, schema)).is_err()
+    }
+    let extra = bytes.clone()
+    extra.push_byte(0)
+    assert (try decode_ipc_batch(extra, schema)).is_err()
+    let repeated = bytes.clone()
+    repeated.push_bytes(b"\xff\xff\xff\xff\0\0\0\0")
+    assert (try decode_ipc_batch(repeated, schema)).is_err()
+    let concatenated = bytes.clone()
+    concatenated.push_bytes(bytes)
+    assert (try decode_ipc_batch(concatenated, schema)).is_err()
+}
+
+test "IPC treats embedded EOS bytes as data and compares schema and field metadata" {
+    let tagged = arrow.Field.new("value", .Int64, false)
+    tagged.metadata = [arrow.MetadataEntry { key: "unit", value: "ns" }]
+    let schema = arrow.Schema.with_metadata([tagged], [arrow.MetadataEntry { key: "source", value: "worker" }])
+    // This integer has exactly the little-endian IPC end marker's bytes.
+    let values = arrow.Array.from_i64s([4_294_967_295, 0, -1])
+    let batch = arrow.RecordBatch.new(schema.clone(), [move values])?
+    let bytes = encode_ipc_batch(batch)?
+    let result = decode_ipc_batch(bytes, schema)?
+    let .Primitive(col) = result.column(0) else { assert false; return }
+    assert col.len() == 3 && col.i64_at(0) == 4_294_967_295 && col.i64_at(2) == -1
+    let wrong = schema.clone()
+    wrong.metadata.clear()
+    assert (try decode_ipc_batch(bytes, wrong)).is_err()
+    let field_mismatch = schema.clone()
+    field_mismatch.fields[0].metadata.clear()
+    assert (try decode_ipc_batch(bytes, field_mismatch)).is_err()
+}
+
+test "IPC splits nullable slices by Arrow buffer size without losing rows or validity" {
+    let builder = arrow.Int64Builder.with_capacity(39)
+    for i in 0..39 {
+        if i % 5 == 1 { builder.append_null() } else { builder.append(i.to_i64()) }
+    }
+    let schema = arrow.Schema.new([arrow.Field.new("k", .Int64, true)])
+    let full = arrow.RecordBatch.new(schema.clone(), [arrow.Int64Builder.finish(move builder)])?
+    let batch = arrow.RecordBatch.into_slice(move full, 1, 37)?
+    // 296 bytes of values and five bytes of validity. The last fragment
+    // may be shorter than the preceding fragments.
+    assert ipc_rows_per_frame(batch, 301)? == 37
+    assert ipc_rows_per_frame(batch, 300)? == 18
+    assert ipc_rows_per_frame(batch, 100)? == 9
+    assert ipc_rows_per_frame(batch, 1)? == 1
+    assert (try ipc_rows_per_frame(batch, 0)).is_err()
+    for target in [1u64, 57, 100, 300, 301, IPC_TARGET_BYTES] {
+        let step = ipc_rows_per_frame(batch, target)?
+        let cursor = 0u64
+        while cursor < batch.num_rows() {
+            let count = std.num.min(step, batch.num_rows() - cursor)
+            let bytes = encode_ipc_slice(batch, cursor, count)?
+            let part = decode_ipc_batch(bytes, schema)?
+            assert part.num_rows() == count
+            let .Primitive(values) = part.column(0) else { assert false; return }
+            for row in 0..count {
+                let original = cursor + row + 1
+                assert values.is_valid(row) == (original % 5 != 1)
+                if values.is_valid(row) { assert values.i64_at(row) == original.to_i64() }
+            }
+            cursor += count
+        }
+        assert cursor == 37
+    }
+    let tuples = arrow.RecordBatch.with_row_count(arrow.Schema.new([]), [], 9999999)?
+    assert ipc_rows_per_frame(tuples, 1)? == tuples.num_rows()
+}

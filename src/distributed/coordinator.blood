@@ -18,20 +18,7 @@ priv fn shuffle(stage: StagePlan, count: u64, move replies: Vec<Reply>, analyze:
     tasks
 }
 
-// A prepared scan is immutable. Opt in on an execution-local copy of its
-// file assignments. Reducer tasks are constructed per execution by shuffle
-// and already have the flag, so their large state blocks are never copied.
-priv fn run_task(dir: str, task: Task, endpoints: Vec<std.sys.SocketAddr>, start: u64, analyze: bool) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    if analyze && !task.analyze {
-        let scan = task.clone()
-        scan.analyze = true
-        return submit_task(dir, scan, endpoints, start)
-    }
-    submit_task(dir, task, endpoints, start)
-}
-
-priv fn submit_task(dir: str, task: Task, endpoints: Vec<std.sys.SocketAddr>, start: u64) -> Reply
+priv fn run_task(dir: str, task: Task, endpoints: Vec<std.sys.SocketAddr>, start: u64) -> Reply
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } {
     if endpoints.is_empty() { return execute_task(dir, task) }
     let request = encode_task_checked(task) catch {
@@ -66,11 +53,11 @@ priv fn validate_reply(stage: StagePlan, reply: Reply) fails { QueryError } {
     }
 }
 
-priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u64, analyze: bool = false) -> Vec<Reply>
+priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u64) -> Vec<Reply>
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let indexes: Vec<u64> = []
     for i in 0..tasks.len() { indexes.push(i) }
-    let replies: Vec<Reply> = std.tasks.par_map(indexes) { i => run_task(dir, tasks[i], endpoints, offset + i, analyze) }
+    let replies: Vec<Reply> = std.tasks.par_map(indexes) { i => run_task(dir, tasks[i], endpoints, offset + i) }
     for i in 0..replies.len() { validate_reply(tasks[i].stage, replies[i])? }
     replies
 }
@@ -118,7 +105,9 @@ pub struct QueryRows {
 pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, parallelism: u64, sql: str, bytes_per_task: u64) -> Execution
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let width = if endpoints.is_empty() { parallelism } else { endpoints.len() }
-    let physical = physical_plan(dir, sql, width, bytes_per_task)?
+    let prepared = prepare_query(dir, sql, width, bytes_per_task)?
+    if prepared is .Projection(projection) { return projection.execute(endpoints)? }
+    let .Aggregate(physical) = prepared else { fail QueryError { message: "expected aggregate or projection" } }
     let result = physical.execute(endpoints)?
     Execution {
         tsv: format_rows(result.rows, physical.logical), scans: result.scans, reducers: result.reducers,
@@ -150,7 +139,8 @@ priv fn execute_stages(physical: PhysicalPlan, endpoints: Vec<std.sys.SocketAddr
     if physical.exchange is .Union(union) { return execute_union(union, physical.logical, endpoints, query_id, offset, mut metrics)? }
     // Wall time includes waiting for all tasks in a stage and TCP transfers.
     let start = std.sys.Clock.now()
-    let parts = dispatch(physical.dir, physical.tasks, endpoints, offset, metrics.enabled)?
+    let tasks = scan_tasks(physical, metrics.enabled)?
+    let parts = dispatch(physical.dir, tasks, endpoints, offset)?
     let reducer_offset = stage_contiguous_rand_offset(query_id, 1, 0, endpoints.len()) ?? 0
     finish_aggregate(physical, endpoints, reducer_offset, move parts, std.sys.Clock.now() - start, mut metrics, .None)?
 }
@@ -166,8 +156,11 @@ priv fn finish_aggregate(physical: PhysicalPlan, endpoints: Vec<std.sys.SocketAd
                          move parts: Vec<Reply>, scan_ns: u64, mut metrics: ExecutionMetrics, child: Option<u64>) -> QueryRows
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let plan = physical.logical
-    let scans = physical.tasks.len()
-    if metrics.enabled { record_stage(mut metrics, child, physical.tasks[0].stage, parts)? }
+    let scans = parts.len()
+    if metrics.enabled {
+        let .Some(scan) = physical.scan else { fail QueryError { message: "missing measured scan" } }
+        record_stage(mut metrics, child, scan.plan, parts)?
+    }
     let partial_rows: u64 = 0
     for part in parts { partial_rows += part.rows.len() + part.counts.len() }
     let reducers: u64 = 0
@@ -188,7 +181,7 @@ priv fn finish_aggregate(physical: PhysicalPlan, endpoints: Vec<std.sys.SocketAd
         let merging = std.sys.Clock.now()
         partition_ns = merging - partitioning
         reducers = partitions.len()
-        let reduced = dispatch(physical.dir, partitions, endpoints, reducer_offset, metrics.enabled)?
+        let reduced = dispatch(physical.dir, partitions, endpoints, reducer_offset)?
         if metrics.enabled { record_stage(mut metrics, child, reducer, reduced)? }
         rows = collect_partitions(move reduced, plan)
         merge_ns = std.sys.Clock.now() - merging

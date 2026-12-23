@@ -47,9 +47,9 @@ test "one Parquet file splits into contiguous nonoverlapping partial inputs" {
         let sql = "SELECT slot, COUNT(*) AS n FROM input GROUP BY slot ORDER BY n DESC, slot LIMIT 1"
         for width in [2u64, 4u64, 12u64] {
             let plan = physical_plan(tmp.path(), sql, width, 1)?
-            assert plan.tasks.len() == std.num.min(width, sizes.len())
+            assert scan_count(plan) == std.num.min(width, sizes.len())
             let seen = Vec.filled(sizes.len(), false)
-            for task in plan.tasks {
+            for task in scan_tasks(plan)? {
                 assert task.stage.mode == .Partial
                 let reply = execute_task(tmp.path(), task)
                 assert reply.error.is_empty() && !reply.counts.is_empty()
@@ -68,7 +68,7 @@ test "one Parquet file splits into contiguous nonoverlapping partial inputs" {
             for present in seen { assert present }
         }
         let single = physical_plan(tmp.path(), sql, 12, std.u64.MAX)?
-        assert single.tasks.len() == 1 && single.tasks[0].stage.mode == .Single
+        assert scan_count(single) == 1 && scan_tasks(single)?[0].stage.mode == .Single
     }
 }
 

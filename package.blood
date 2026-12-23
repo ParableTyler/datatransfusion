@@ -3,6 +3,7 @@ Package {
     entry: "bloodfusion.main"
     src: "src"
     deps: [
+        Dep { name: "arrow", source: .Blood }
         Dep { name: "parquet", source: .Blood }
         Dep {
             name: "bloodarrow"

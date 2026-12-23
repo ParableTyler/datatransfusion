@@ -46,12 +46,12 @@ test "only completed aggregations receive skip plus fetch across the wire" {
         offset_input(tmp.path())?
         let sql = "SELECT k, SUM(v) AS s, SUM(v) AS again FROM t GROUP BY k ORDER BY again DESC, k LIMIT 10 OFFSET 100"
         let one = physical_plan(tmp.path(), sql, 1, 1)?
-        let complete = decode_task(encode_task(one.tasks[0]))?
+        let complete = decode_task(encode_task(scan_tasks(one)?[0]))?
         assert one.offset == 100 && complete.stage.mode == .Single
         assert complete.stage.expressions.limit == 110 && complete.stage.expressions.offset == 0
         let split = physical_plan(tmp.path(), sql, 3, 1)?
-        assert split.offset == 100 && split.tasks.len() == 3
-        for task in split.tasks {
+        assert split.offset == 100 && scan_count(split) == 3
+        for task in scan_tasks(split)? {
             let partial = decode_task(encode_task(task))?
             assert partial.stage.mode == .Partial && partial.stage.expressions.limit == std.u64.MAX
             assert partial.stage.expressions.offset == 0 && partial.stage.expressions.order.is_empty()
@@ -77,7 +77,7 @@ test "union branches fetch the entire prefix and leave the offset to the coordin
         let physical = prepare_union(tmp.path(), logical, options)?
         assert physical.offset == 3 && physical.logical.limit == 6
         let .Union(union) = physical.exchange else { assert false; return }
-        assert union.children[0].tasks.len() == 2 && union.children[1].tasks.len() == 1
+        assert scan_count(union.children[0]) == 2 && scan_count(union.children[1]) == 1
         for child in union.children {
             assert child.logical.limit == 6 && child.offset == 0
         }

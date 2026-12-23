@@ -1,0 +1,66 @@
+namespace bloodfusion
+
+test "projection SELECT preserves column order, repeated fields and hidden filters" {
+    let sql = """
+        SeLeCt Value_2, K, value_2 FROM Readings
+        WHERE gate >= -9223372036854775808 AND K <> +7 and Gate < 9223372036854775807;
+    """
+    let .Projection(plan) = parse_query(sql)? else { assert false; return }
+    assert plan.inputs.len() == 1 && plan.limit.is_none() && plan.offset == 0
+    let input = plan.inputs[0]
+    assert input.columns == ["value_2", "k", "value_2"]
+    assert input.filters.len() == 3
+    assert input.filters[0].column == "gate" && input.filters[0].op == .Ge && input.filters[0].value == std.i64.MIN
+    assert input.filters[1].column == "k" && input.filters[1].op == .Ne && input.filters[1].value == 7
+    assert input.filters[2].column == "gate" && input.filters[2].op == .Lt && input.filters[2].value == std.i64.MAX
+    assert (try parse_sql(sql)).is_err()
+}
+
+test "UNION ALL projection shares its outer LIMIT and OFFSET and keeps predicates local" {
+    let sql = """
+        SELECT a, b FROM events WHERE c = 4
+        UNION ALL SELECT A, B FROM readings WHERE d != 8 AND e <= -1 AND f > 0
+        UNION ALL SELECT a, b FROM t LIMIT 13 OFFSET 5;
+    """
+    let .Projection(plan) = parse_query(sql)? else { assert false; return }
+    assert plan.inputs.len() == 3 && plan.limit == .Some(13) && plan.offset == 5
+    for input in plan.inputs { assert input.columns == ["a", "b"] }
+    let first = plan.inputs[0].filters
+    assert first.len() == 1 && first[0].column == "c" && first[0].op == .Eq && first[0].value == 4
+    let second = plan.inputs[1].filters
+    assert second.len() == 3 && second[0].column == "d" && second[0].op == .Ne && second[0].value == 8
+    assert second[1].op == .Le && second[1].value == -1 && second[2].op == .Gt
+    assert plan.inputs[2].filters.is_empty()
+    assert (try parse_sql(sql)).is_err()
+}
+
+test "projected row counts distinguish no LIMIT from zero and the largest integer" {
+    let query = "SELECT count FROM metrics"
+    let .Projection(only) = parse_query("$query OFFSET 18446744073709551615")? else { assert false; return }
+    assert only.inputs[0].columns == ["count"] && only.limit.is_none() && only.offset == std.u64.MAX
+    let .Projection(zero) = parse_query("$query LIMIT 0")? else { assert false; return }
+    assert zero.limit == .Some(0) && zero.offset == 0
+    let .Projection(max) = parse_query("$query UNION ALL $query LIMIT 18446744073709551615")?
+        else { assert false; return }
+    assert max.limit == .Some(std.u64.MAX) && max.offset == 0
+}
+
+test "projection grammar rejects unsupported SQL, mixed inputs and differing UNION ALL schemas" {
+    let q = "SELECT a, b FROM t"
+    for sql in [
+        "SELECT FROM t", "SELECT a, FROM t", "SELECT a b FROM t", "SELECT * FROM t",
+        "SELECT a AS b FROM t", "SELECT a + b FROM t", "SELECT DISTINCT a FROM t", "SELECT 1 FROM t",
+        "SELECT a, sum(c) FROM t", "SELECT a count(*) FROM t GROUP BY a",
+        "SELECT a, b, count(*) FROM t GROUP BY a", "SELECT a FROM t GROUP BY a",
+        "$q JOIN u ON a = b", "$q, u", "$q WHERE a = 1 OR b = 2", "$q WHERE a > 9223372036854775808",
+        "$q WHERE a = b", "$q ORDER BY a", "$q UNION ALL $q ORDER BY a",
+        "$q UNION $q", "$q UNION DISTINCT $q", "$q UNION ALL", "$q UNION ALL SELECT a FROM t",
+        "$q UNION ALL SELECT b, a FROM t", "$q UNION ALL SELECT a, c FROM t",
+        "$q UNION ALL SELECT a, SUM(b) FROM t GROUP BY a", "SELECT COUNT(*) FROM t UNION ALL $q",
+        "$q LIMIT 2 UNION ALL $q", "$q OFFSET 1 UNION ALL $q", "$q LIMIT -1", "$q OFFSET 1 LIMIT 2",
+        "$q LIMIT 18446744073709551616", "$q OFFSET -1", "$q LIMIT 5 LIMIT 2", "$q; $q"
+    ] {
+        let .Err(error) = try parse_query(sql) else { assert false; return }
+        assert !error.message.is_empty()
+    }
+}

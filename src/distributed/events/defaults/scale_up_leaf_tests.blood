@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/events/defaults/file_scan_config.rs.
+namespace bloodfusion
+
+priv fn scale_test_scan(sizes: Vec<Vec<u64>>, ordered: bool) -> ParquetExec {
+    let schema = arrow.Schema.new([arrow.Field.new("k", .Int64, false)])
+    let properties = PlanProperties { schema, partition_count: sizes.len() }
+    if ordered { properties.output_ordering = [SortKey { index: 0, descending: true }] }
+    let file_groups = sizes.map { group => group.map { n => Part { name: "$n.parquet", size: n } } }
+    ParquetExec { properties, file_groups, filters: [Filter { column: "k", op: .Gt, value: 17 }] }
+}
+
+priv fn scale_test_sizes(scan: ParquetExec) -> Vec<Vec<u64>> {
+    scan.file_groups.map { group => group.map { file => file.size } }
+}
+
+test "unordered scale-up balances the whole listing across tasks and local partitions" {
+    let sizes: Vec<Vec<u64>> = [[1, 2, 3], [4, 5, 6, 7, 8]]
+    let leaf = file_scan_config_scale_up_leaf_node(scale_test_scan(sizes, false), 2, [])?
+    assert scale_test_sizes(leaf.original()) == sizes
+    assert scale_test_sizes(leaf.variants()[0]) == [[1, 5], [3, 7]]
+    assert scale_test_sizes(leaf.variants()[1]) == [[2, 6], [4, 8]]
+    for scan in leaf.variants() {
+        assert scan.properties.partition_count == 2 && scan.properties.output_ordering.is_empty()
+        assert scan.properties.schema == leaf.original().properties.schema
+        assert scan.filters.len() == 1 && scan.filters[0].column == "k"
+        assert scan.filters[0].op == .Gt && scan.filters[0].value == 17
+    }
+    let local = file_scan_config_scale_up_leaf_node(scale_test_scan(sizes, false), 1, [])?
+    assert scale_test_sizes(local.variants()[0]) == sizes
+}
+
+test "scale-up pads empty partitions and entire tasks without repeating files" {
+    let scan = scale_test_scan([[1, 2], [3, 4]], false)
+    let leaf = file_scan_config_scale_up_leaf_node(move scan, 3, [[1], [2], [3], [4]])?
+    assert scale_test_sizes(leaf.variants()[0]) == [[1], [4]]
+    assert scale_test_sizes(leaf.variants()[1]) == [[2], []]
+    assert scale_test_sizes(leaf.variants()[2]) == [[3], []]
+    let sparse = file_scan_config_scale_up_leaf_node(scale_test_scan([[], [1]], false), 3, [[]])?
+    assert scale_test_sizes(sparse.variants()[0]) == [[1], []]
+    for i in 1..3 { assert scale_test_sizes(sparse.variants()[i]) == [[], []] }
+}
+
+test "ordered scale-up cuts each input group independently and pads its trailing tasks" {
+    let scan = scale_test_scan([[30, 5], [1], []], true)
+    let leaf = file_scan_config_scale_up_leaf_node(move scan, 4, [[9, 1, 5, 5, 10], [1, 1], [2]])?
+    let starts: Vec<u64> = [0, 2, 4, 0]
+    let ends: Vec<u64> = [2, 4, 5, std.u64.MAX]
+    for i in 0..4 {
+        let variant = leaf.variants()[i]
+        assert variant.properties.output_ordering == [SortKey { index: 0, descending: true }]
+        assert variant.file_groups.len() == 3 && variant.file_groups[2].is_empty()
+        assert variant.file_groups[0].len() == 1
+        let part = variant.file_groups[0][0]
+        assert part.size == (if i == 3 { 5 } else { 30 })
+        assert part.first_group == starts[i] && part.end_group == ends[i]
+        if i == 0 { assert variant.file_groups[1][0].size == 1 }
+        else { assert variant.file_groups[1].is_empty() }
+    }
+    let whole = file_scan_config_scale_up_leaf_node(scale_test_scan([[1, 2, 3, 4, 5], [6]], true), 2, [])?
+    assert scale_test_sizes(whole.variants()[0]) == [[1, 2, 3], [6]]
+    assert scale_test_sizes(whole.variants()[1]) == [[4, 5], []]
+}
+
+test "scale-up rejects malformed dimensions, row counts and file ranges" {
+    let scan = scale_test_scan([[1], []], false)
+    for tasks in [0u64, std.u64.MAX] {
+        assert (try file_scan_config_scale_up_leaf_node(scan.clone(), tasks, [])).is_err()
+    }
+    assert (try file_scan_config_scale_up_leaf_node(scale_test_scan([], false), 2, [])).is_err()
+    assert (try file_scan_config_scale_up_leaf_node(scan.clone(), 2, [[1], [1]])).is_err()
+    assert (try file_scan_config_scale_up_leaf_node(scan.clone(), 2, [[std.u64.MAX, 1]])).is_err()
+    scan.file_groups[0][0].first_group = 1
+    assert (try file_scan_config_scale_up_leaf_node(scan.clone(), 2, [])).is_err()
+    scan.file_groups[0][0].end_group = 1
+    assert (try file_scan_config_scale_up_leaf_node(scan.clone(), 2, [])).is_err()
+    scan.file_groups[0][0].end_group = 3
+    assert (try file_scan_config_scale_up_leaf_node(scan.clone(), 2, [[1, 1]])).is_err()
+    scan.properties.partition_count = 1
+    assert (try file_scan_config_scale_up_leaf_node(move scan, 1, [])).is_err()
+}
+
+test "scaling an existing file slice never reintroduces excluded row groups" {
+    let scan = scale_test_scan([[30, 5]], false)
+    scan.file_groups[0][0].first_group = 1
+    scan.file_groups[0][0].end_group = 3
+    let leaf = file_scan_config_scale_up_leaf_node(move scan, 4, [[9, 1, 5, 5, 10], [1, 1]])?
+    let slice = leaf.variants()[0].file_groups[0][0]
+    assert slice.size == 30 && slice.first_group == 1 && slice.end_group == 3
+    for i in 1..3 {
+        let part = leaf.variants()[i].file_groups[0][0]
+        assert part.size == 5 && part.first_group == i - 1 && part.end_group == i
+    }
+    assert leaf.variants()[3].file_groups[0].is_empty()
+}
+
+test "generated scan variants cover every row group and empty file exactly once" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let tasks = rng.range_u64(1, 13)
+    let sizes: Vec<Vec<u64>> = []
+    let rows: Vec<Vec<u64>> = []
+    let owners: Vec<u64> = []
+    let expected: Vec<u64> = []
+    for partition in 0..rng.range_u64(1, 6) {
+        let files: Vec<u64> = []
+        for _ in 0..rng.range_u64(0, 6) {
+            // The file size identifies its position in the flattened input.
+            let id = rows.len()
+            files.push(id)
+            owners.push(partition)
+            let counts: Vec<u64> = []
+            for _ in 0..rng.range_u64(0, 8) { counts.push(rng.range_u64(0, 500)) }
+            for i in 0..std.num.max(1u64, counts.len()) { expected.push(8u64 * id + i) }
+            rows.push(move counts)
+        }
+        sizes.push(move files)
+    }
+    for ordered in [false, true] {
+        let leaf = file_scan_config_scale_up_leaf_node(scale_test_scan(sizes, ordered), tasks, rows)?
+        assert leaf.variants().len() == tasks
+        let actual: Vec<u64> = []
+        for partition in 0..sizes.len() {
+            for scan in leaf.variants() {
+                assert scan.file_groups.len() == sizes.len()
+                for part in scan.file_groups[partition] {
+                    let id = part.size
+                    assert part.name == "$id.parquet"
+                    if ordered { assert owners[id] == partition }
+                    let end = if part.end_group == std.u64.MAX {
+                        assert part.first_group == 0
+                        std.num.max(1u64, rows[id].len())
+                    } else {
+                        assert part.first_group < part.end_group && part.end_group <= rows[id].len()
+                        part.end_group
+                    }
+                    for i in part.first_group..end { actual.push(8u64 * id + i) }
+                }
+            }
+        }
+        if !ordered { actual.sort() }
+        assert actual == expected
+    }
+}

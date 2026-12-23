@@ -3,13 +3,29 @@
 // and an explicit tag table, independent of the in-memory enum layout.
 namespace bloodfusion
 
+priv fn filters_bytes(filters: Vec<Filter>) -> u64 {
+    let size = 4u64
+    for f in filters { size += 13 + f.column.len() }
+    size
+}
+
 priv fn plan_bytes(stage: StagePlan) -> u64 {
     let p = stage.expressions
     // Mode, operator, group column, three vector lengths, sort keys, limit.
-    let size = 2 + 4 + p.group_by.len() + 12 + 9 * p.order.len() + 8
+    let size = 2 + 4 + p.group_by.len() + 8 + filters_bytes(p.filters) + 9 * p.order.len() + 8
     for a in p.aggregates { size += 5 + a.column.len() }
-    for f in p.filters { size += 13 + f.column.len() }
     size
+}
+
+priv fn put_filters(mut out: std.bytes.Bytes, filters: Vec<Filter>) {
+    out.push_u32_le(filters.len().to_u32())
+    for f in filters {
+        out.push_byte(match f.op {
+            .Eq => 0, .Ne => 1, .Lt => 2, .Le => 3, .Gt => 4, .Ge => 5
+        })
+        put_text(mut out, f.column)
+        out.push_u64_le(f.value.to_u64())
+    }
 }
 
 priv fn put_plan(mut out: std.bytes.Bytes, stage: StagePlan) {
@@ -28,14 +44,7 @@ priv fn put_plan(mut out: std.bytes.Bytes, stage: StagePlan) {
         })
         put_text(mut out, a.column)
     }
-    out.push_u32_le(p.filters.len().to_u32())
-    for f in p.filters {
-        out.push_byte(match f.op {
-            .Eq => 0, .Ne => 1, .Lt => 2, .Le => 3, .Gt => 4, .Ge => 5
-        })
-        put_text(mut out, f.column)
-        out.push_u64_le(f.value.to_u64())
-    }
+    put_filters(mut out, p.filters)
     out.push_u32_le(p.order.len().to_u32())
     for key in p.order {
         out.push_u64_le(key.index)
@@ -61,6 +70,22 @@ priv fn plan_column(mut r: std.bytes.Reader, allow_empty: bool) -> str fails { R
     name
 }
 
+priv fn take_filters(mut r: std.bytes.Reader) -> Vec<Filter> fails { RpcError } {
+    let filters: Vec<Filter> = []
+    let predicates = expression_count(mut r, 14)?
+    for _ in 0..predicates {
+        let op: Compare = match r.u8() {
+            .Some(0) => .Eq, .Some(1) => .Ne, .Some(2) => .Lt
+            .Some(3) => .Le, .Some(4) => .Gt, .Some(5) => .Ge
+            _ => fail RpcError { message: "invalid comparison" }
+        }
+        let column = plan_column(mut r, false)?
+        let .Some(value) = r.i64_le() else { fail RpcError { message: "missing filter value" } }
+        filters.push(Filter { column, op, value })
+    }
+    filters
+}
+
 priv fn take_plan(mut r: std.bytes.Reader) -> StagePlan fails { RpcError } {
     let mode: AggregateMode = match r.u8() {
         .Some(0) => .Partial, .Some(1) => .FinalPartitioned, .Some(2) => .Single
@@ -83,18 +108,7 @@ priv fn take_plan(mut r: std.bytes.Reader) -> StagePlan fails { RpcError } {
         }
         aggregates.push(Aggregate { kind, column: plan_column(mut r, kind == .Count)? })
     }
-    let filters: Vec<Filter> = []
-    let predicates = expression_count(mut r, 14)?
-    for _ in 0..predicates {
-        let op: Compare = match r.u8() {
-            .Some(0) => .Eq, .Some(1) => .Ne, .Some(2) => .Lt
-            .Some(3) => .Le, .Some(4) => .Gt, .Some(5) => .Ge
-            _ => fail RpcError { message: "invalid comparison" }
-        }
-        let column = plan_column(mut r, false)?
-        let .Some(value) = r.i64_le() else { fail RpcError { message: "missing filter value" } }
-        filters.push(Filter { column, op, value })
-    }
+    let filters = take_filters(mut r)?
     let width = if group_by.is_empty() { n } else { n + 1 }
     let order: Vec<SortKey> = []
     let keys = expression_count(mut r, 9)?

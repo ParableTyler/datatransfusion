@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: Apache-2.0
+// Physical projection over DistributedLeafExec inputs. The outer task map
+// can contain several projected inputs, each with a private task context.
+namespace bloodfusion
+
+pub struct ProjectionExec {
+    priv dir: str
+    priv input: StreamingUnionExec
+    priv offset: u64
+    priv fetch: Option<u64>
+}
+
+/// Bind every source, even if pagination will return no rows. The union
+/// allocator preserves fractional loads across children before rounding.
+pub fn prepare_projection(dir: str, plan: ProjectionPlan, options: PlannerConfig) -> ProjectionExec
+    needs { std.sys.Fs } fails { QueryError } {
+    validate_options(options)?
+    if plan.inputs.is_empty() || plan.inputs[0].columns.is_empty() {
+        fail QueryError { message: "expected a nonempty SQL projection" }
+    }
+    let listing = ParquetListing.open(dir)?
+    let estimate = file_scan_config_desired_task_count(listing.files, options.bytes_per_task, 1).task_count
+    let annotations = Vec.filled(plan.inputs.len(), estimate)
+    let width = std.num.min(options.workers, union_task_count(annotations)?.as_usize())
+    let assignments = split_children(annotations, width)?
+    let widths = child_task_counts(assignments, plan.inputs.len())?
+    let children = listing.prepare_scans(plan.inputs, widths, 1)?
+    let input = StreamingUnionExec.try_new(move children, move assignments)?
+    ProjectionExec { dir: dir.clone(), input, offset: plan.offset, fetch: plan.limit }
+}
+
+pub fn ProjectionExec.explain(plan: ProjectionExec) -> str {
+    let slots = plan.input.task_idx_map.len()
+    let partitions = plan.input.properties().partition_count
+    let text = "DistributedExec\n"
+    if plan.fetch.is_some() || plan.offset != 0 {
+        let fetch = if plan.fetch is .Some(n) { "$n" } else { "none" }
+        text.push("GlobalLimitExec skip=${plan.offset} fetch=$fetch\n")
+    }
+    if plan.input.children.len() > 1 { text.push("DistributedUnionExec inputs=${plan.input.children.len()}\n") }
+    text.push("${format_tasks_for_stage(slots, partitions, false)}\n")
+    for i in 0..plan.input.children.len() {
+        let leaf = plan.input.children[i]
+        let columns: Vec<str> = []
+        for field in leaf.original().properties().schema.fields { columns.push(field.name.clone()) }
+        let filters: Vec<str> = []
+        let _ = leaf.apply_expressions { predicate =>
+            filters.push("${predicate.column} ${predicate.op} ${predicate.value}")
+            .Continue
+        }
+        text.push("c$i DistributedLeafExec tasks=${leaf.variants().len()} ParquetScan projection=[${std.text.join(columns, ", ")}] filters=[${std.text.join(filters, ", ")}]\n")
+    }
+    text
+}
+
+@derive(Copy)
+priv struct ScanWindow {
+    skip: u64 = 0
+    fetch: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct StreamCounts {
+    input_rows: u64 = 0
+    input_batches: u64 = 0
+    output_rows: u64 = 0
+    output_batches: u64 = 0
+}
+
+priv fn stream_counts(stream: LimitStream) -> StreamCounts {
+    StreamCounts { input_rows: stream.input_rows(), input_batches: stream.input_batches(),
+                   output_rows: stream.output_rows(), output_batches: stream.output_batches() }
+}
+
+priv struct PartitionResult {
+    tsv: std.bytes.Bytes
+    counts: StreamCounts = StreamCounts {}
+    error: str = ""
+}
+
+// Borrow the array even for sliced batches. A cell lookup must never
+// require ownership of its entire column buffer.
+priv fn projected_values(batch: arrow.RecordBatch, col: u64) -> view arrow.PrimitiveArray from { batch }
+    fails { QueryError } {
+    match batch.column(col) {
+        .Primitive(values) => values,
+        _ => fail QueryError { message: "expected an integer column" },
+    }
+}
+
+priv fn append_batch(mut out: std.bytes.Bytes, batch: arrow.RecordBatch) fails { QueryError } {
+    for row in 0..batch.num_rows() {
+        if !out.is_empty() { out.push_byte('\n') }
+        for col in 0..batch.num_columns() {
+            if col > 0 { out.push_byte('\t') }
+            let values = projected_values(batch, col)?
+            if values.is_valid(row) { out.push_i64(values.i64_at(row)) } else { out.push_str("NULL") }
+        }
+    }
+}
+
+priv fn local_projection(move source: ObservedStream, window: ScanWindow, analyze: bool) -> PartitionResult
+    needs { std.sys.Fs } fails { QueryError } {
+    let stream = LimitStream.new(move source, window.skip, window.fetch)
+    defer LimitStream.close(move stream)
+    let tsv = std.bytes.Bytes.new()
+    while stream.next()? is .Some(batch) {
+        if !analyze { append_batch(mut tsv, batch)? }
+    }
+    PartitionResult { tsv, counts: stream_counts(stream) }
+}
+
+priv fn projection_partition(plan: ProjectionExec, endpoints: Vec<std.sys.SocketAddr>, route: u64,
+                             index: u64, window: ScanWindow, analyze: bool) -> PartitionResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { QueryError } {
+    let width = plan.input.properties().partition_count
+    let slot = index / width
+    let partition = index % width
+    let context = DistributedTaskContext { task_count: plan.input.task_idx_map.len(), task_index: slot }
+    if endpoints.is_empty() {
+        let source = plan.input.execute(plan.dir, partition, context)?
+        return local_projection(move source, window, analyze)?
+    }
+    let .Some((task, local)) = union_partition(plan.input, partition, context)? else {
+        return PartitionResult { tsv: std.bytes.Bytes.new() }
+    }
+    let source = plan.input.children[task.child_index].for_context(task.context)?
+    remote_projection(source, local, endpoints, route + slot, window, analyze) catch {
+        RpcError { message } => fail QueryError { message }
+    }
+}
+
+priv fn run_projection(plan: ProjectionExec, endpoints: Vec<std.sys.SocketAddr>, analyze: bool) -> Execution
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    let start = std.sys.Clock.now()
+    let route = stage_contiguous_rand_offset(start, 0, 0, endpoints.len()) ?? 0
+    let width = plan.input.properties().partition_count
+    let total = plan.input.task_idx_map.len() * width
+    let parts: Vec<PartitionResult> = []
+    if plan.fetch.is_none() && plan.offset == 0 {
+        // Keep one active partition per slot. par_map preserves slot order
+        // so flattening yields the same partition order as a bounded scan.
+        let indices: Vec<u64> = []
+        for slot in 0..plan.input.task_idx_map.len() { indices.push(slot) }
+        let slots: Vec<Vec<PartitionResult>> = std.tasks.par_map(indices) { slot =>
+            let batch = Vec.with_capacity<PartitionResult>(width)
+            for p in 0..width {
+                let i = slot * width + p
+                let part = projection_partition(plan, endpoints, route, i, ScanWindow {}, analyze) catch {
+                    QueryError { message } => PartitionResult { tsv: std.bytes.Bytes.new(), error: message }
+                }
+                let failed = !part.error.is_empty()
+                batch.push(move part)
+                if failed { break }
+            }
+            batch
+        }
+        for batch in move slots { parts.append_move(move batch) }
+    } else {
+        // Pull partitions in the same order as the unbounded collection.
+        // Later partitions must remain unopened once the fetch is satisfied.
+        let window = ScanWindow { skip: plan.offset, fetch: plan.fetch }
+        for i in 0..total {
+            if window.fetch == .Some(0) { break }
+            let part = projection_partition(plan, endpoints, route, i, window, analyze)?
+            window.skip = window.skip.saturating_sub(part.counts.input_rows)
+            if window.fetch is .Some(n) { window.fetch = .Some(n - part.counts.output_rows) }
+            parts.push(move part)
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    let rows: u64 = 0
+    let scans: u64 = 0
+    let report = if analyze { plan.explain() } else { "" }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if !part.error.is_empty() { fail QueryError { message: part.error.clone() } }
+        let stats = part.counts
+        rows += stats.output_rows
+        if i % width < plan.input.task_idx_map[i / width].len() { scans += 1 }
+        if analyze {
+            report.push("task=${i / width} partition=${i % width} input_rows=${stats.input_rows} input_batches=${stats.input_batches} output_rows=${stats.output_rows} output_batches=${stats.output_batches}\n")
+        } else if !part.tsv.is_empty() {
+            if !text.is_empty() { text.push_byte('\n') }
+            text.push_bytes(part.tsv)
+        }
+    }
+    let scan_ns = std.sys.Clock.now() - start
+    if analyze { report.push("output_rows=$rows elapsed=${human_readable_duration(scan_ns)}\n") }
+    let tsv = if analyze { move report } else { std.bytes.Bytes.into_str_lossy(move text) }
+    Execution { tsv, scans, reducers: 0, partial_rows: rows, scan_ns, partition_ns: 0, merge_ns: 0 }
+}
+
+pub fn ProjectionExec.execute(plan: ProjectionExec, endpoints: Vec<std.sys.SocketAddr>) -> Execution
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    run_projection(plan, endpoints, false)?
+}
+
+pub fn ProjectionExec.analyze(plan: ProjectionExec, endpoints: Vec<std.sys.SocketAddr>) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    run_projection(plan, endpoints, true)?.tsv
+}

@@ -160,7 +160,7 @@ test "prepared plans restore requested outputs after single, shuffled, coalesced
             for width in [1u64, 3] {
                 let physical = prepare(tmp.path(), original, PlannerConfig { workers: width, bytes_per_task: 1 })?
                 assert physical.projection.len() == original.aggregates.len()
-                for task in physical.tasks {
+                for task in scan_tasks(physical)? {
                     assert task.stage.expressions.aggregates.len() < original.aggregates.len()
                 }
                 for _ in 0..2 {

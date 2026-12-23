@@ -95,8 +95,12 @@ priv fn SqlParser.filter(mut p: SqlParser) -> Filter fails { SqlError } {
     Filter { column, op, value }
 }
 
+priv fn SqlParser.starts_call(p: SqlParser) -> bool {
+    p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] == "("
+}
+
 priv fn SqlParser.order_index(mut p: SqlParser, names: Map<str, u64>, plan: Plan) -> u64 fails { SqlError } {
-    if p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] == "(" {
+    if p.starts_call() {
         let agg = p.aggregate()?
         for i in 0..plan.aggregates.len() {
             if plan.aggregates[i] == agg { return if plan.group_by.is_empty() { i } else { i + 1 } }
@@ -109,16 +113,40 @@ priv fn SqlParser.order_index(mut p: SqlParser, names: Map<str, u64>, plan: Plan
     }
 }
 
-// One SELECT owns its aliases. Only the first input supplies ORDER BY
-// names to a UNION ALL. The outer sort always addresses output positions.
-priv fn parse_select(mut p: SqlParser, mut names: Map<str, u64>) -> Plan fails { SqlError } {
-    let plan = Plan { group_by: "", aggregates: [], filters: [], order: [], limit: std.u64.MAX }
+priv fn SqlParser.from_where(mut p: SqlParser) -> Vec<Filter> fails { SqlError } {
+    p.expect("from")?
+    let _ = p.identifier()? // The caller supplies the only relation. Its name is local to the query.
+    let filters: Vec<Filter> = []
+    if p.consume("where") {
+        loop {
+            filters.push(p.filter()?)
+            if !p.consume("and") { break }
+        }
+    }
+    filters
+}
+
+priv enum SelectInput { Aggregate(Plan), Projection(ProjectionInput) }
+
+// Parse bare columns until FROM or the first aggregate call. Only one
+// leading column can be a grouping key. A function name without "(" is
+// still an ordinary column name.
+priv fn parse_select(mut p: SqlParser, mut names: Map<str, u64>) -> SelectInput fails { SqlError } {
     p.expect("select")?
-    let grouped = p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] == ","
+    let columns: Vec<str> = []
+    while !p.starts_call() {
+        columns.push(p.identifier()?)
+        if !p.consume(",") {
+            let filters = p.from_where()?
+            return .Projection(ProjectionInput { columns, filters })
+        }
+    }
+    if columns.len() > 1 { fail SqlError { message: "expected at most one grouping key" } }
+    let plan = Plan { group_by: "", aggregates: [], filters: [], order: [], limit: std.u64.MAX }
+    let grouped = !columns.is_empty()
     if grouped {
-        plan.group_by = p.identifier()?
+        plan.group_by = columns[0].clone()
         names.insert(plan.group_by.clone(), 0)
-        p.expect(",")?
     }
     loop {
         let agg = p.aggregate()?
@@ -131,20 +159,13 @@ priv fn parse_select(mut p: SqlParser, mut names: Map<str, u64>) -> Plan fails {
         plan.aggregates.push(move agg)
         if !p.consume(",") { break }
     }
-    p.expect("from")?
-    let _ = p.identifier()? // The caller supplies the only relation. Its name is local to the query.
-    if p.consume("where") {
-        loop {
-            plan.filters.push(p.filter()?)
-            if !p.consume("and") { break }
-        }
-    }
+    plan.filters = p.from_where()?
     if grouped {
         p.expect("group")?
         p.expect("by")?
         p.expect(plan.group_by)?
     }
-    plan
+    .Aggregate(move plan)
 }
 
 priv fn SqlParser.row_count(mut p: SqlParser, clause: str) -> u64 fails { SqlError } {
@@ -154,24 +175,57 @@ priv fn SqlParser.row_count(mut p: SqlParser, clause: str) -> u64 fails { SqlErr
     }
 }
 
-/// Parse aggregate SELECTs over the caller's directory. UNION ALL has one
-/// outer ORDER BY, LIMIT and OFFSET shared by all of its inputs.
+// Pagination and the optional statement terminator belong to the outer query.
+priv fn SqlParser.finish(mut p: SqlParser) -> (Option<u64>, u64) fails { SqlError } {
+    let limit: Option<u64> = if p.consume("limit") { .Some(p.row_count("LIMIT")?) } else { .None }
+    let offset = if p.consume("offset") { p.row_count("OFFSET")? } else { 0 }
+    p.consume(";")
+    if p.pos < p.tokens.len() {
+        fail SqlError { message: "unexpected token '${p.tokens[p.pos]}'" }
+    }
+    (limit, offset)
+}
+
+priv fn parse_projection(mut p: SqlParser, move first: ProjectionInput) -> LogicalPlan fails { SqlError } {
+    let inputs: Vec<ProjectionInput> = [move first]
+    while p.consume("union") {
+        p.expect("all")?
+        let local: Map<str, u64> = Map.new()
+        let .Projection(child) = parse_select(mut p, mut local)? else {
+            fail SqlError { message: "cannot mix projections and aggregates in UNION ALL" }
+        }
+        if child.columns != inputs[0].columns {
+            fail SqlError { message: "UNION ALL projections must have identical columns in the same order" }
+        }
+        inputs.push(move child)
+    }
+    let (limit, offset) = p.finish()?
+    .Projection(ProjectionPlan { inputs, limit, offset })
+}
+
+/// Parse projected or aggregate SELECTs over the caller's directory.
+/// Only the first aggregate input supplies names for the outer ORDER BY.
 pub fn parse_query(sql: str) -> LogicalPlan fails { SqlError } {
     let p = SqlParser { tokens: sql_tokens(sql)? }
     let names: Map<str, u64> = Map.new()
-    let plan = parse_select(mut p, mut names)?
+    let plan = match parse_select(mut p, mut names)? {
+        .Projection(first) => return parse_projection(mut p, move first)?,
+        .Aggregate(first) => move first,
+    }
     let others: Vec<Plan> = []
     while p.consume("union") {
         p.expect("all")?
         let local: Map<str, u64> = Map.new()
-        let child = parse_select(mut p, mut local)?
+        let .Aggregate(child) = parse_select(mut p, mut local)? else {
+            fail SqlError { message: "cannot mix aggregates and projections in UNION ALL" }
+        }
         if !same_output_shape(plan, child) { fail SqlError { message: "incompatible UNION ALL outputs" } }
         others.push(move child)
     }
     if p.consume("order") {
         p.expect("by")?
         loop {
-            if !others.is_empty() && p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] == "(" {
+            if !others.is_empty() && p.starts_call() {
                 fail SqlError { message: "use an output name to order a UNION ALL" }
             }
             let index = p.order_index(names, plan)?
@@ -181,16 +235,14 @@ pub fn parse_query(sql: str) -> LogicalPlan fails { SqlError } {
             if !p.consume(",") { break }
         }
     }
-    if p.consume("limit") { plan.limit = p.row_count("LIMIT")? }
-    if p.consume("offset") { plan.offset = p.row_count("OFFSET")? }
-    p.consume(";")
-    if p.pos < p.tokens.len() {
-        fail SqlError { message: "unexpected token '${p.tokens[p.pos]}'" }
+    let (fetch, offset) = p.finish()?
+    let limit = fetch ?? std.u64.MAX
+    if others.is_empty() {
+        plan.limit = limit
+        plan.offset = offset
+        return .Aggregate(move plan)
     }
-    if others.is_empty() { return .Aggregate(move plan) }
     let order = std.mem.replace(mut plan.order, [])
-    let limit = std.mem.replace(mut plan.limit, std.u64.MAX)
-    let offset = std.mem.replace(mut plan.offset, 0)
     let inputs: Vec<Plan> = [move plan]
     inputs.append_move(move others)
     .Union(UnionPlan { inputs, order, limit, offset })
@@ -199,7 +251,7 @@ pub fn parse_query(sql: str) -> LogicalPlan fails { SqlError } {
 /// Parse a single SELECT into a typed aggregate plan.
 pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
     let .Aggregate(plan) = parse_query(sql)? else {
-        fail SqlError { message: "expected one SELECT, use parse_query for UNION ALL" }
+        fail SqlError { message: "expected one aggregate SELECT, use parse_query for projections or UNION ALL" }
     }
     plan
 }

@@ -2,7 +2,8 @@ namespace bloodfusion
 
 pub struct RpcError { pub message: str }
 
-// One request and one reply per TCP connection. Each binary payload starts with
+// One request per connection. Aggregate replies occupy one frame, while
+// projected partitions return a sequence of frames. Each payload starts with
 // an unsigned, big-endian 32-bit byte count. Neither endpoint trusts the count.
 priv const MAX_FRAME: u64 = 128 * 1024 * 1024
 priv const CONNECT_TIMEOUT_NS: u64 = 5_000_000_000
@@ -112,6 +113,10 @@ pub fn rpc(addr: std.sys.SocketAddr, request: [u8]) -> std.bytes.Bytes
 priv fn serve_one(fd: std.os.Fd, dir: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { RpcError, std.sys.IoError } {
     let request = receive_frame(fd, FRAME_TIMEOUT_NS)?
+    if std.bytes.starts_with(request, SCAN_HEADER) {
+        serve_scan(fd, dir, request)?
+        return
+    }
     let reply = handle_request(dir, request)
     send_frame(fd, reply)?
 }

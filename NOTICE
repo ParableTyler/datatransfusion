@@ -11,7 +11,10 @@ are Blood adaptations of datafusion-contrib/datafusion-distributed 6.0.0
 Task count restrictions and hints, distributed union allocation, stage
 partition counts, connection retries and global fetch limits adapt the
 same release's events, codec, distributed_planner, stage and execution_plans
-modules. The union tests adapt tests/distributed_unions.rs. The query
+modules. The distributed leaf, scan scaling, streaming union and observed
+stream adapt execution_plans/distributed_leaf.rs, events/defaults/file_scan_config.rs
+and execution_plans/children_isolator_union.rs. The union tests adapt
+tests/distributed_unions.rs. The query
 plan and transport differ from the original Rust implementation.
 
 The Parquet access plan, pruning, file stream, schema adaptation, primitive and grouped
@@ -26,7 +29,10 @@ datafusion-optimizer and datafusion-sql. File group partitioning and
 independent distinct accumulator creation, merging and finalization adapt
 Apache DataFusion 56.0.0 datafusion-datasource, datafusion-physical-plan
 and datafusion-functions-aggregate-common.
+The synchronous file and limit streams adapt Apache DataFusion 56.0.0
+datafusion-datasource and datafusion-physical-plan.
 Row selections are adapted from Apache Arrow Rust parquet 59.3.2.
+IPC batch splitting adapts Apache Arrow Rust arrow-flight 60.1.0 encode.rs.
 
 Apache Arrow
 Copyright 2016-2026 The Apache Software Foundation

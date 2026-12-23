@@ -50,8 +50,13 @@ priv fn execute_union(union: ChildrenIsolatorUnionExec, output: Plan, endpoints:
         for assignment in union.task_idx_map[slot] {
             let child = union.children[assignment.child_index]
             if child.exchange is .Empty { continue }
-            let task = child.tasks[assignment.context.task_index]
-            let reply = run_task(child.dir, task, endpoints, offset + slot, analyze)
+            let reply = if child.scan is .Some(scan) {
+                let request = try specialize_task(scan, assignment.context, analyze)
+                match request {
+                    .Ok(task) => run_task(child.dir, task, endpoints, offset + slot),
+                    .Err(error) => Reply { error: error.message.clone() },
+                }
+            } else { Reply { error: "missing union input stage" } }
             let failed = !reply.error.is_empty()
             replies.push(move reply)
             if failed { break }
@@ -62,7 +67,7 @@ priv fn execute_union(union: ChildrenIsolatorUnionExec, output: Plan, endpoints:
     // Reassemble replies by child task number, independently of scheduling.
     // States from two children must never meet in an aggregate reducer.
     let parts: Vec<Vec<Reply>> = []
-    for child in union.children { parts.push(Vec.filled(child.tasks.len(), Reply {})) }
+    for child in union.children { parts.push(Vec.filled(scan_count(child), Reply {})) }
     for slot in 0..slots.len() {
         let next: u64 = 0
         for item in union.task_idx_map[slot] {
@@ -70,7 +75,8 @@ priv fn execute_union(union: ChildrenIsolatorUnionExec, output: Plan, endpoints:
             let child = union.children[i]
             if child.exchange is .Empty { continue }
             let j = item.context.task_index
-            validate_reply(child.tasks[j].stage, slots[slot][next])?
+            let .Some(scan) = child.scan else { fail QueryError { message: "missing union input stage" } }
+            validate_reply(scan.plan, slots[slot][next])?
             parts[i][j] = std.mem.replace(mut slots[slot][next], Reply {})
             next += 1
         }

@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+// Apache Arrow IPC streaming format, using the pinned Blood Arrow package.
+// The transport's length prefix covers one self-contained IPC stream.
+namespace bloodfusion
+
+priv fn encode_ipc_batch(batch: arrow.RecordBatch) -> std.bytes.Bytes fails { RpcError } {
+    // IPC represents the length as a signed long, even with zero columns.
+    if batch.num_rows() > std.i64.MAX.to_u64() { fail RpcError { message: "invalid Arrow IPC row count" } }
+    // Reject oversized uncompressed Int64 payloads before allocating a
+    // second copy of the column buffers. Check the entire frame below.
+    let width: u64 = 0
+    for field in batch.schema().fields {
+        if field.data_type == .Int64 { width += 8 }
+    }
+    if width != 0 && batch.num_rows() > MAX_FRAME / width {
+        fail RpcError { message: "Arrow IPC values exceed RPC frame limit" }
+    }
+    let writer = arrow.StreamWriter.new(batch.schema().to_owned()) catch {
+        e => fail RpcError { message: "cannot encode Arrow IPC schema: $e" }
+    }
+    writer.write_batch(batch) catch {
+        e => fail RpcError { message: "cannot encode Arrow IPC batch: $e" }
+    }
+    let bytes = arrow.StreamWriter.finish(move writer)
+    check_frame_size(bytes.len())?
+    bytes
+}
+
+// StreamReader also accepts EOF in lieu of EOS and stops at the first
+// terminator. Frame boundaries require exactly one batch, an explicit EOS
+// and no following bytes. Locate the terminator by declared message lengths,
+// never by searching arbitrary array data for a marker.
+priv fn read_ipc_batch(bytes: [u8], expected: arrow.Schema) -> arrow.RecordBatch fails { arrow.Error } {
+    let options = arrow.IpcReadOptions { max_message_bytes: MAX_FRAME, max_decompressed_bytes: MAX_FRAME }
+    let reader = arrow.StreamReader.with_options(bytes, options)?
+    if reader.schema() != expected { fail .TypeMismatch }
+    let .Some(schema) = arrow.parse_encapsulated_message(bytes, 0, options)? else { fail .InvalidHeader }
+    let pos = schema.next_pos
+    loop {
+        let .Some(message) = arrow.parse_encapsulated_message(bytes, pos, options)? else { fail .InvalidBatch }
+        pos = message.next_pos
+        // Arrow MessageHeader.DictionaryBatch may precede RecordBatch.
+        if message.header_type == 2 { continue }
+        if message.header_type != 3 || !std.bytes.eq(bytes[pos..], b"\xff\xff\xff\xff\0\0\0\0") {
+            fail .InvalidBatch
+        }
+        break
+    }
+    let .Some(batch) = reader.next_batch(bytes)? else { fail .InvalidBatch }
+    batch
+}
+
+priv fn decode_ipc_batch(bytes: [u8], expected: arrow.Schema) -> arrow.RecordBatch fails { RpcError } {
+    check_frame_size(bytes.len())?
+    read_ipc_batch(bytes, expected) catch {
+        e => fail RpcError { message: "invalid Arrow IPC frame: $e" }
+    }
+}
+
+// Adapted from arrow-flight 60.1.0, encode.rs, split_batch_for_grpc_response.
+// Use the same soft target for array buffers. The hard limit still applies
+// to the complete encoded message, including its schema and alignment.
+priv const IPC_TARGET_BYTES: u64 = 2 * 1024 * 1024
+
+priv fn ipc_rows_per_frame(batch: arrow.RecordBatch, target: u64) -> u64 fails { RpcError } {
+    if target == 0 { fail RpcError { message: "zero IPC frame target" } }
+    let size = 0u64
+    for i in 0..batch.num_columns() {
+        let .Primitive(values) = batch.column(i) else { fail RpcError { message: "expected an integer scan" } }
+        size = size.saturating_add(values.raw_values().len())
+        if values.null_count() != 0 {
+            size = size.saturating_add((values.len() + 7) / 8)
+        }
+    }
+    let chunks = size / target
+    if size % target != 0 { chunks += 1 }
+    std.num.max(1, batch.num_rows() / std.num.max(1, chunks))
+}
+
+// Encode a single fragment at a time. The common unsplit case borrows
+// the original, avoiding an extra copy of every column.
+priv fn encode_ipc_slice(batch: arrow.RecordBatch, offset: u64, count: u64) -> std.bytes.Bytes fails { RpcError } {
+    if offset == 0 && count == batch.num_rows() { return encode_ipc_batch(batch)? }
+    let part = batch.slice(offset, count) catch {
+        e => fail RpcError { message: "cannot slice Arrow IPC batch: $e" }
+    }
+    encode_ipc_batch(part)?
+}

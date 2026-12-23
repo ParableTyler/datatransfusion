@@ -77,9 +77,12 @@ priv fn run(args: Vec<str>)
         let endpoints = if local { [] } else { cluster(args[1], args[2], mut children)? }
         let width = if local { positive(args[2][6..args[2].len()], 64)? } else { endpoints.len() }
         if args[0] == "analyze" {
-            let physical = physical_plan(args[1], args[3], width, budget)?
-            let analyzed = physical.execute_analyze(endpoints)?
-            std.sys.Stdio.write_out(analyzed.plan)?
+            let plan = prepare_query(args[1], args[3], width, budget)?
+            let report = match plan {
+                .Aggregate(physical) => physical.execute_analyze(endpoints)?.plan,
+                .Projection(physical) => physical.analyze(endpoints)?,
+            }
+            std.sys.Stdio.write_out(report)?
             return
         }
         let start = std.sys.Clock.now()

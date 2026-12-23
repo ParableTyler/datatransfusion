@@ -94,18 +94,6 @@ priv fn files_in(dir: str) -> Vec<Part> needs { std.sys.Fs } fails { QueryError 
     files
 }
 
-// Files are round-robin assigned when there are more files than workers.
-// A split input already has one non-overlapping range per scan task.
-priv fn scan_tasks(plan: Plan, files: Vec<Part>, width: u64) -> Vec<Task> {
-    let count = std.num.min(width, files.len())
-    let tasks: Vec<Task> = []
-    let stage = stage_plan(plan, if count == 1 { .Single } else { .Partial })
-    if count == 0 { return [] }
-    let groups = rebalance_round_robin(files, count)
-    for group in move groups { tasks.push(Task { stage: stage.clone(), files: move group }) }
-    tasks
-}
-
 priv fn can_push_down(plan: Plan) -> bool {
     if !plan.group_by.is_empty() { return false }
     for a in plan.aggregates {
@@ -139,7 +127,7 @@ pub struct PhysicalPlan {
     priv dir: str
     priv logical: Plan
     priv exchange: Exchange
-    priv tasks: Vec<Task>
+    priv scan: Option<ScanStage> = .None
     priv reducers: u64 = 0
     priv projection: Vec<u64> = []
     priv offset: u64 = 0
@@ -165,22 +153,32 @@ priv fn stage_plan(plan: Plan, mode: AggregateMode) -> StagePlan {
     StagePlan { mode, operator: aggregate_exec(plan), expressions }
 }
 
-priv fn plan_stages(dir: str, logical: Plan, files: Vec<Part>, width: u64, partitions: Option<u64>) -> PhysicalPlan {
-    let tasks = scan_tasks(logical, files, width)
-    let exchange: Exchange = if tasks.len() == 1 { .Single }
+priv fn plan_stages(dir: str, logical: Plan, files: Vec<Part>, width: u64, partitions: Option<u64>,
+                    groups: Vec<Vec<u64>> = []) -> PhysicalPlan fails { QueryError } {
+    let capacity = files.len()
+    for group in groups { capacity += group.len().saturating_sub(1) }
+    let count = std.num.min(width, capacity)
+    let properties = parquet_properties(aggregate_projection_columns(logical), 1)
+    let original = ParquetExec { properties, file_groups: [files.clone()], filters: logical.filters.clone() }
+    let leaf = file_scan_config_scale_up_leaf_node(move original, count, groups)?
+    let scan = ScanStage { plan: stage_plan(logical, if count == 1 { .Single } else { .Partial }), leaf }
+    let exchange: Exchange = if count == 1 { .Single }
         else if logical.group_by.is_empty() { .Coalesce }
         else { .HashShuffle { reducer: stage_plan(logical, .FinalPartitioned) } }
-    let reducers = if exchange is .HashShuffle(_) { partitions ?? tasks.len() } else { 0 }
-    PhysicalPlan { dir: dir.clone(), logical: logical.clone(), exchange, tasks, reducers }
+    let reducers = if exchange is .HashShuffle(_) { partitions ?? count } else { 0 }
+    PhysicalPlan { dir: dir.clone(), logical: logical.clone(), exchange, scan: .Some(move scan), reducers }
 }
 
-priv fn physical_plan(dir: str, sql: str, workers: u64, budget: u64) -> PhysicalPlan
+priv enum PreparedQuery { Aggregate(PhysicalPlan), Projection(ProjectionExec) }
+
+priv fn prepare_query(dir: str, sql: str, workers: u64, budget: u64) -> PreparedQuery
     needs { std.sys.Fs } fails { QueryError } {
     let logical = parse_query(sql) catch { SqlError { message } => fail QueryError { message } }
     let options = PlannerConfig { workers: std.num.max(1, workers), bytes_per_task: std.num.max(1, budget) }
     match logical {
-        .Aggregate(plan) => prepare(dir, plan, options)?,
-        .Union(plan) => prepare_union(dir, plan, options)?,
+        .Aggregate(plan) => .Aggregate(prepare(dir, plan, options)?),
+        .Union(plan) => .Aggregate(prepare_union(dir, plan, options)?),
+        .Projection(plan) => .Projection(prepare_projection(dir, plan, options)?),
     }
 }
 
@@ -208,27 +206,22 @@ pub fn prepare(dir: str, logical: Plan, options: PlannerConfig) -> PhysicalPlan
     let filters = simplify_predicates(logical.filters)
     let empty = logical.limit == 0 || filters.is_none()
     let groups = inspect_inputs(dir, files, logical, !empty && width > files.len())?
-    specialize_scan(dir, logical, files, width, options.shuffle_partitions, groups, move filters)
+    specialize_scan(dir, logical, files, width, options.shuffle_partitions, groups, move filters)?
 }
 
 // The coordinator can assign a union child fewer tasks than the requested
 // worker limit. Specialize its leaf at that exact width after binding.
 priv fn specialize_scan(dir: str, logical: Plan, files: Vec<Part>, width: u64, partitions: Option<u64>,
-                       groups: Vec<Vec<u64>>, move filters: Option<Vec<Filter>>) -> PhysicalPlan {
+                       groups: Vec<Vec<u64>>, move filters: Option<Vec<Filter>>) -> PhysicalPlan fails { QueryError } {
     if logical.limit == 0 || filters.is_none() {
-        return PhysicalPlan { dir: dir.clone(), logical: logical.clone(), exchange: .Empty, tasks: [], offset: logical.offset }
+        return PhysicalPlan { dir: dir.clone(), logical: logical.clone(), exchange: .Empty, offset: logical.offset }
     }
     let optimized = logical.clone()
     optimized.limit = fetch_required_from_child(logical.offset, logical.limit)
     optimized.offset = 0
     optimized.filters = filters ?? []
     let projection = compact_aggregates(mut optimized)
-    let physical = if width > files.len() {
-        let ranges = repartition_inputs(files, groups, width)
-        plan_stages(dir, optimized, ranges, width, partitions)
-    } else {
-        plan_stages(dir, optimized, files, width, partitions)
-    }
+    let physical = plan_stages(dir, optimized, files, width, partitions, groups)?
     physical.offset = logical.offset
     physical.projection = move projection
     physical
@@ -237,7 +230,10 @@ priv fn specialize_scan(dir: str, logical: Plan, files: Vec<Part>, width: u64, p
 /// Inspect the same stage plan used by query without starting workers or decoding pages.
 pub fn explain(dir: str, sql: str, workers: u64, budget: u64) -> str
     needs { std.sys.Fs } fails { QueryError } {
-    physical_plan(dir, sql, workers, budget)?.explain()
+    match prepare_query(dir, sql, workers, budget)? {
+        .Aggregate(plan) => plan.explain(),
+        .Projection(plan) => plan.explain(),
+    }
 }
 
 pub fn PhysicalPlan.explain(plan: PhysicalPlan) -> str {
@@ -252,17 +248,19 @@ priv fn explain_stages(plan: PhysicalPlan) -> str {
         if plan.logical.limit == 0 { return "EmptyExec limit=0\n" }
         return "EmptyExec contradictory predicates\nFinalAggregate\n"
     }
-    let text = "ParquetScan tasks=${plan.tasks.len()} predicates=${plan.logical.filters.len()}\n"
-    for i in 0..plan.tasks.len() {
+    let .Some(scan) = plan.scan else { return "Missing scan stage\n" }
+    let variants = scan.leaf.variants()
+    let text = "ParquetScan tasks=${variants.len()} predicates=${plan.logical.filters.len()}\n"
+    for i in 0..variants.len() {
         let names: Vec<str> = []
-        for part in plan.tasks[i].files {
+        for part in variants[i].file_groups[0] {
             if part.end_group == std.u64.MAX { names.push(part.name.clone()) }
             else { names.push("${part.name} groups=[${part.first_group},${part.end_group})") }
         }
         text.push("  $i  ${std.text.join(names, ", ")}\n")
     }
     let stage = if plan.exchange is .Single { "FinalAggregate" } else { "PartialAggregate" }
-    text.push("$stage ${plan.tasks[0].stage.operator}\n")
+    text.push("$stage ${scan.plan.operator}\n")
     if plan.exchange is .HashShuffle(_) {
         text.push("HashShuffle key=${plan.logical.group_by} partitions=${plan.reducers}\n")
         text.push("FinalAggregate per partition\n")

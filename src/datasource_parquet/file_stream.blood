@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Apache DataFusion 56, datasource/src/file_stream/{mod,scan_state}.rs.
+// Synchronous FileStream with a single current Parquet reader and OnError::Fail.
+namespace bloodfusion
+
+// Own the footer, physical scan slots and access plan across pulls. The
+// decoder borrows the map and slots only for the duration of next().
+priv struct FileReaderState {
+    meta: parquet.FileMetaData
+    access: ParquetAccessPlan
+    scan: Scan
+    output: Vec<u64>
+    cursor: u64 = 0
+}
+
+/// A partition's Arrow batches. Defer RecordBatchStream.close(move stream)
+/// after execute. Earlier batches remain valid after advancing or closing.
+pub linear struct RecordBatchStream {
+    priv schema: arrow.Schema
+    priv dir: str
+    priv files: Vec<Part>
+    priv predicates: Vec<Filter>
+    priv index: u64 = 0
+    priv mapping: std.ReadMap
+    priv reader: Option<FileReaderState> = .None
+}
+
+/// DataFusion EmptyRecordBatchStream. Preserve the schema for an unassigned
+/// partition without creating a file scan or opening an input.
+pub fn RecordBatchStream.empty(schema: arrow.Schema) -> RecordBatchStream {
+    RecordBatchStream { schema: schema.clone(), dir: "", files: [], predicates: [], mapping: std.ReadMap.empty() }
+}
+
+/// Select a partition without opening its files. Each file is opened on demand.
+pub fn ParquetExec.execute(scan: ParquetExec, dir: str, partition: u64) -> RecordBatchStream fails { QueryError } {
+    if partition >= scan.properties.partition_count || partition >= scan.file_groups.len() {
+        fail QueryError { message: "Parquet partition $partition out of range" }
+    }
+    for field in scan.properties.schema.fields {
+        if field.data_type != .Int64 { fail QueryError { message: "expected Int64 field ${field.name}" } }
+    }
+    RecordBatchStream { schema: scan.properties.schema.clone(), dir: dir.clone(),
+        files: scan.file_groups[partition].clone(), predicates: scan.filters.clone(), mapping: std.ReadMap.empty() }
+}
+
+pub fn RecordBatchStream.schema(stream: RecordBatchStream) -> view arrow.Schema from { stream } {
+    stream.schema
+}
+
+pub fn RecordBatchStream.close(move stream: RecordBatchStream) {
+    let RecordBatchStream { mapping, .. } = move stream
+    std.ReadMap.close(move mapping) ?? ()
+}
+
+priv fn release_file(mut stream: RecordBatchStream) {
+    stream.reader = .None
+    let current = std.mem.replace(mut stream.mapping, std.ReadMap.empty())
+    std.ReadMap.close(move current) ?? ()
+}
+
+/// Release a partially consumed file. Cancellation is terminal and idempotent.
+pub fn RecordBatchStream.cancel(mut stream: RecordBatchStream) {
+    stream.index = stream.files.len()
+    release_file(mut stream)
+}
+
+priv fn file_reader(file: [u8], part: Part, predicates: Vec<Filter>, schema: arrow.Schema)
+    -> Option<FileReaderState> fails { parquet.Error } {
+    let meta = parquet.read_metadata_slice(file)?
+    narrow_row_groups(mut meta, part.first_group, part.end_group)?
+    let scan = bind_predicates(meta, predicates)?
+    if scan.excluded { return .None }
+    // Outputs can reuse a predicate column or reorder physical slots.
+    let output: Vec<u64> = []
+    for field in schema.fields {
+        output.push(project_column(mut scan, meta, std.text.ascii_lower_str(field.name))?)
+    }
+    let access = access_plan(meta, scan.predicates)?
+    .Some(FileReaderState { meta, access, scan, output })
+}
+
+priv fn open_partition_file(mut stream: RecordBatchStream) needs { std.sys.Fs } fails { QueryError } {
+    let part = stream.files[stream.index]
+    let name = part.name
+    if !name.ends_with(".parquet") || name.contains("/") || name.contains("\\") || name.contains("\0") {
+        fail QueryError { message: "expected a Parquet file name" }
+    }
+    let path = std.path.join(stream.dir, name)
+    let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => fail QueryError { message: "cannot map $path" }
+    }
+    let previous = std.mem.replace(mut stream.mapping, move mapping)
+    std.ReadMap.close(move previous) ?? ()
+    if stream.mapping.len() != part.size {
+        fail QueryError { message: "$path differs from coordinator file listing" }
+    }
+    let reader = try file_reader(stream.mapping.view_of(), part, stream.predicates, stream.schema)
+    stream.reader = match reader {
+        .Ok(state) => move state
+        .Err(e) => fail QueryError { message: "$path: $e" }
+    }
+    stream.index += 1
+}
+
+// Compute the selection independently of projection width.
+// An empty output projection still needs the exact surviving row count.
+priv fn arrow_batch(batch: ProjectedBatch, scan: Scan, output: Vec<u64>, schema: arrow.Schema)
+    -> Option<arrow.RecordBatch> fails { parquet.Error } {
+    let selected: Vec<u64> = []
+    let count = if batch.fully_matched { batch.num_rows } else { 0 }
+    if !batch.fully_matched {
+        for row in batch.first_candidate..batch.num_rows {
+            if !matches_filters(batch.columns, row, scan.filters) { continue }
+            count += 1
+            if !output.is_empty() { selected.push(row) }
+        }
+    }
+    if count == 0 { return .None }
+    let arrays = Vec.with_capacity<arrow.Array>(output.len())
+    for slot in output {
+        let col = batch.columns[slot]
+        if batch.fully_matched && col.valid.is_empty() {
+            arrays.push(arrow.Array.from_i64s(col.values))
+            continue
+        }
+        let builder = arrow.Int64Builder.with_capacity(count)
+        for i in 0..count {
+            let row = if batch.fully_matched { i } else { selected[i] }
+            if present(col, row) { builder.append(col.values[row]) } else { builder.append_null() }
+        }
+        arrays.push(arrow.Int64Builder.finish(move builder))
+    }
+    let result = try arrow.RecordBatch.with_row_count(schema.clone(), move arrays, count)
+    match result {
+        .Ok(result_batch) => .Some(move result_batch)
+        .Err(e) => fail .InvalidQuery { msg: "invalid Arrow batch: $e" }
+    }
+}
+
+// Reconstitute the existing borrowed decoder without copying the footer or
+// retaining a self-reference. Restore its cursor only for a nonterminal pull.
+priv fn pull_file(file: [u8], move state: FileReaderState, schema: arrow.Schema)
+    -> Option<(arrow.RecordBatch, FileReaderState)> fails { parquet.Error } {
+    let scan = move state.scan
+    let reader = ParquetBatchStream { file, meta: move state.meta, access: move state.access,
+        projection: scan.projection.view_of(), filters: scan.filters.view_of(),
+        filter_width: scan.filter_width, cursor: state.cursor }
+    while next_batch(mut reader)? is .Some(batch) {
+        let .Some(result) = arrow_batch(batch, scan, state.output, schema)? else { continue }
+        let next = FileReaderState { meta: move reader.meta, access: move reader.access, cursor: reader.cursor,
+            scan: move scan, output: move state.output }
+        return .Some((move result, move next))
+    }
+    .None
+}
+
+/// Pull the next nonempty batch. Opening or decoding errors are emitted
+/// once. Further pulls after an error, cancellation or EOF return None.
+pub fn RecordBatchStream.next(mut stream: RecordBatchStream) -> Option<arrow.RecordBatch>
+    needs { std.sys.Fs } fails { QueryError } {
+    errdefer stream.cancel()
+    loop {
+        if stream.reader.is_none() {
+            if stream.index == stream.files.len() { return .None }
+            open_partition_file(mut stream)?
+        }
+        let reader = std.mem.replace(mut stream.reader, .None)
+        if move reader is .Some(state) {
+            let result = try pull_file(stream.mapping.view_of(), move state, stream.schema)
+            match result {
+                .Ok(.Some((batch, remaining))) => {
+                    stream.reader = .Some(move remaining)
+                    return .Some(move batch)
+                }
+                .Ok(.None) => ()
+                .Err(e) => fail QueryError { message: "${stream.files[stream.index - 1].name}: $e" }
+            }
+        }
+        release_file(mut stream)
+    }
+}

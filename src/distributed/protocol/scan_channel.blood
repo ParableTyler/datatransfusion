@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+// WorkerChannel::execute_task for a single specialized Parquet partition.
+// Each IPC frame contains one schema and record batch. A terminal frame
+// distinguishes an empty result from a connection lost after any batch.
+namespace bloodfusion
+
+priv const SCAN_END: str = "BFE\x04"
+priv const SCAN_ERROR: str = "BFX\x04"
+
+priv fn scan_end(counts: StreamCounts, frames: u64) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.with_capacity(44)
+    frame.push_str(SCAN_END)
+    frame.push_u64_le(counts.input_rows)
+    frame.push_u64_le(counts.input_batches)
+    frame.push_u64_le(counts.output_rows)
+    frame.push_u64_le(counts.output_batches)
+    frame.push_u64_le(frames)
+    frame
+}
+
+priv fn check_scan_end(frame: [u8], window: ScanWindow, rows: u64, frames: u64) -> StreamCounts fails { RpcError } {
+    if frame.len() != 44 || !std.bytes.starts_with(frame, SCAN_END) {
+        fail RpcError { message: "invalid scan end frame" }
+    }
+    let counts = StreamCounts {
+        input_rows: std.bytes.load_u64_le(frame, 4), input_batches: std.bytes.load_u64_le(frame, 12),
+        output_rows: std.bytes.load_u64_le(frame, 20), output_batches: std.bytes.load_u64_le(frame, 28)
+    }
+    let available = counts.input_rows.saturating_sub(window.skip)
+    // A skipped batch consumes at least one skipped row. Every output
+    // batch produces at least one frame and every frame has at least one row.
+    if rows != counts.output_rows || frames != std.bytes.load_u64_le(frame, 36) ||
+       counts.output_batches > frames || frames > rows || (counts.output_batches == 0) != (rows == 0) ||
+       counts.input_batches < counts.output_batches || counts.input_batches - counts.output_batches > window.skip ||
+       counts.input_batches > counts.input_rows || (counts.input_batches == 0) != (counts.input_rows == 0) ||
+       (window.fetch == .Some(0) && counts.input_rows != 0) ||
+       rows != std.num.min(available, window.fetch ?? std.u64.MAX) {
+        fail RpcError { message: "worker scan counts do not match delivered Arrow batches" }
+    }
+    counts
+}
+
+priv fn send_scan(fd: std.os.Fd, dir: str, request: [u8])
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { RpcError, std.sys.IoError, QueryError } {
+    let task = decode_scan_request(request)?
+    let source = ObservedStream.new(task.scan.execute(dir, 0)?, .None)
+    let stream = LimitStream.new(move source, task.skip, task.fetch)
+    defer LimitStream.close(move stream)
+    let frames = 0u64
+    while stream.next()? is .Some(batch) {
+        if batch.schema() != stream.schema() { fail QueryError { message: "scan output schema changed" } }
+        let step = ipc_rows_per_frame(batch, IPC_TARGET_BYTES)?
+        let offset = 0u64
+        while offset < batch.num_rows() {
+            let length = std.num.min(step, batch.num_rows() - offset)
+            let payload = encode_ipc_slice(batch, offset, length)?
+            send_frame(fd, payload)?
+            frames += 1
+            offset += length
+        }
+    }
+    send_frame(fd, scan_end(stream_counts(stream), frames))?
+}
+
+priv fn serve_scan(fd: std.os.Fd, dir: str, request: [u8])
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { RpcError, std.sys.IoError } {
+    send_scan(fd, dir, request) catch {
+        RpcError { message } | QueryError { message } => {
+            let failure = std.bytes.Bytes.new()
+            failure.push_str(SCAN_ERROR)
+            put_text(mut failure, message)
+            send_frame(fd, failure)?
+        }
+        _ => ?
+    }
+}
+
+priv fn receive_scan(fd: std.os.Fd, schema: arrow.Schema, window: ScanWindow, analyze: bool) -> PartitionResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError, std.sys.IoError } {
+    let tsv = std.bytes.Bytes.new()
+    let rows: u64 = 0
+    let frames: u64 = 0
+    loop {
+        let frame = receive_frame(fd, REPLY_TIMEOUT_NS)?
+        if std.bytes.starts_with(frame, SCAN_END) {
+            let counts = check_scan_end(frame, window, rows, frames)?
+            return PartitionResult { tsv, counts }
+        }
+        if std.bytes.starts_with(frame, SCAN_ERROR) {
+            let reader = std.bytes.Reader.new(frame.view_range(SCAN_ERROR.len(), frame.len()))
+            let message = take_text(mut reader)?
+            if !reader.is_empty() || message.is_empty() { fail RpcError { message: "invalid scan failure" } }
+            fail RpcError { message }
+        }
+        let batch = decode_ipc_batch(frame, schema)?
+        if batch.num_rows() == 0 || batch.num_rows() > (window.fetch ?? std.u64.MAX) - rows {
+            fail RpcError { message: "invalid worker scan batch length" }
+        }
+        rows += batch.num_rows()
+        frames += 1
+        if !analyze {
+            append_batch(mut tsv, batch) catch { QueryError { message } => fail RpcError { message } }
+        }
+    }
+}
+
+// All retries happen before delivery. A late worker error discards the
+// partition, including any earlier rows that reached the coordinator.
+priv fn remote_projection(scan: ParquetExec, partition: u64, endpoints: Vec<std.sys.SocketAddr>, start: u64,
+                          window: ScanWindow, analyze: bool) -> PartitionResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    let request = encode_scan_request(scan, partition, window.skip, window.fetch)?
+    let (fd, addr) = dial_with_failover(endpoints, start, RpcRoutingOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        send_frame(fd, request)?
+        receive_scan(fd, scan.properties().schema, window, analyze)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail RpcError { message: "scan RPC ${addr.text()}: ${kind.message()}" }
+        RpcError { message } => fail RpcError { message: "scan RPC ${addr.text()}: $message" }
+    }
+}

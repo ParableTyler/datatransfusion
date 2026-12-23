@@ -1,7 +1,7 @@
 namespace bloodfusion
 
 // Use the source-row oracle for every engine. The CLI adapter runs each SQL
-// statement once and only its complete, ordered result enters the comparison.
+// statement once and only its complete result enters the comparison.
 test "external engines agree with local and distributed queries over generated row groups" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         if (std.sys.Env.var_non_empty("BLOODFUSION_TEST_ENGINES") ?? "") != "1" { return }
@@ -56,6 +56,48 @@ test "external engines agree on multiple distinct aggregates over nullable input
     }
 }
 
+test "external engines agree on nullable projections and overlapping UNION ALL inputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if (std.sys.Env.var_non_empty("BLOODFUSION_TEST_ENGINES") ?? "") != "1" { return }
+        let tmp = std.r#test.TempDir.with_prefix("engine-projection-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let high: Vec<str> = []
+        let low: Vec<str> = []
+        for shard in 0..2 {
+            let rows: Vec<DistinctInput> = []
+            for i in 0i64..12 {
+                let row = DistinctInput {
+                    key: 3 * shard.to_i64() + i % 3,
+                    a: if i % 4 == 1 { .None } else { .Some(i - 7) },
+                    b: if i == 3 { .None } else { .Some(i % 5 - 2) }
+                }
+                rows.push(row)
+                if row.b is .Some(gate) {
+                    let line = "${projection_cell(row.a)}\t${row.key}"
+                    if gate >= 0 { high.push(line.clone()) }
+                    if gate <= 0 { low.push(line.clone()) }
+                }
+            }
+            let file = distinct_parquet(["k", "v", "gate"], rows, [3, 5, 4])
+            std.sys.Fs.write(tmp.join("part-$shard.parquet"), std.bytes.Bytes.into_vec(move file))?
+        }
+        let a = "SELECT v, k FROM events WHERE gate >= 0"
+        let b = "SELECT v, k FROM events WHERE gate <= 0"
+        let first = std.text.join(high, "\n")
+        let second = std.text.join(low, "\n")
+        check_generated_cases(tmp.path(), [(a.clone(), first.clone()),
+            ("$a UNION ALL $b UNION ALL $a", "$first\n$second\n$first")])?
+    }
+}
+
+// Projection SQL has no ORDER BY. Sort complete rows, keeping every duplicate.
+priv fn parity_rows(tsv: str, projection: bool) -> str {
+    if !projection { return tsv.clone() }
+    let rows = tsv.lines()
+    rows.sort()
+    std.text.join(rows, "\n")
+}
+
 priv fn check_generated_cases(dir: str, cases: Vec<(str, str)>)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll,
             std.tasks.Tasks, std.r#test.Asserts }
@@ -73,22 +115,24 @@ priv fn check_generated_cases(dir: str, cases: Vec<(str, str)>)
         }
     }
     for (sql, expected) in cases {
+        let logical = parse_query(sql)?
+        let projection = logical is .Projection(_)
+        let want = parity_rows(expected, projection)
         for engine in ["duckdb", "clickhouse", "datafusion"] {
             let samples = baseline(engine, dir, 4, 1, sql)?
-            std.r#test.assert_eq_str("$engine $sql", samples[0].tsv, expected)
+            std.r#test.assert_eq_str("$engine $sql", parity_rows(samples[0].tsv, projection), want)
         }
         for width in [1u64, 4u64] {
             let local = query(dir, [], width, sql, 1)?
-            assert local.scans == width
-            std.r#test.assert_eq_str("local $width $sql", local.tsv, expected)
+            if !projection { assert local.scans == width }
+            std.r#test.assert_eq_str("local $width $sql", parity_rows(local.tsv, projection), want)
             if !workers.is_empty() {
                 let remote = query(dir, workers.slice(0, width), width, sql, 1)?
-                assert remote.scans == width
-                std.r#test.assert_eq_str("TCP $width $sql", remote.tsv, expected)
+                assert remote.scans == local.scans
+                std.r#test.assert_eq_str("TCP $width $sql", parity_rows(remote.tsv, projection), want)
             }
         }
-        if !workers.is_empty() {
-            let plan = parse_sql(sql)?
+        if !workers.is_empty() && logical is .Aggregate(plan) {
             let physical = prepare(dir, plan, PlannerConfig {
                 workers: 4, bytes_per_task: 1, shuffle_partitions: .Some(2)
             })?

@@ -18,7 +18,7 @@ pub struct Filter {
     pub value: i64
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct SortKey {
     pub index: u64 // Zero-based position in the SELECT list.
     pub descending: bool
@@ -79,7 +79,21 @@ pub struct UnionPlan {
     pub task_counts: Vec<TaskCountHint> = []
 }
 
-pub enum LogicalPlan { Aggregate(Plan), Union(UnionPlan) }
+/// A single directory scan. Filter columns need not appear in the output.
+pub struct ProjectionInput {
+    pub columns: Vec<str>
+    pub filters: Vec<Filter> = []
+}
+
+/// One or more scans with identical ordered output columns. UNION ALL
+/// preserves duplicates. Pagination applies to the combined stream.
+pub struct ProjectionPlan {
+    pub inputs: Vec<ProjectionInput>
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+}
+
+pub enum LogicalPlan { Aggregate(Plan), Union(UnionPlan), Projection(ProjectionPlan) }
 
 priv fn same_output_shape(a: Plan, b: Plan) -> bool {
     a.group_by.is_empty() == b.group_by.is_empty() && a.aggregates.len() == b.aggregates.len()

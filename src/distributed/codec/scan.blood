@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from datafusion-distributed 6.0.0, src/codec/physical_plan.rs
+// (encode_execution_plan and decode_execution_plan). The private v4 frame
+// carries a specialized Parquet leaf instead of a protobuf plan tree.
+namespace bloodfusion
+
+// BFS v4: skip u64, fetch-present byte, optional fetch u64, projected
+// names, filters and files. Each vector starts with a u32 count. Every
+// projected field is nullable Int64. Repeated names preserve their slots.
+priv const SCAN_HEADER: str = "BFS\x04"
+
+priv struct ScanRequest {
+    scan: ParquetExec
+    skip: u64
+    fetch: Option<u64>
+}
+
+// The worker supplies its own directory. A file occurs at most once per
+// partition and (0, MAX) is the only representation of the whole file.
+priv fn validate_scan_files(files: Vec<Part>) fails { RpcError } {
+    let names = Set.new<str>()
+    for part in files {
+        let name = part.name
+        if !name.ends_with(".parquet") || name.contains("/") || name.contains("\\") || name.contains("\0") {
+            fail RpcError { message: "expected a Parquet file name" }
+        }
+        if files.len() > 1 && !names.insert(name.clone()) {
+            fail RpcError { message: "duplicate scan file" }
+        }
+        if part.first_group >= part.end_group || (part.end_group == std.u64.MAX && part.first_group != 0) {
+            fail RpcError { message: "invalid scan row group range" }
+        }
+    }
+}
+
+priv fn encode_scan_request(scan: ParquetExec, partition: u64, skip: u64, fetch: Option<u64>)
+    -> std.bytes.Bytes fails { RpcError } {
+    let properties = scan.properties
+    if properties.partition_count != scan.file_groups.len() || partition >= properties.partition_count {
+        fail RpcError { message: "invalid Parquet scan partition" }
+    }
+    if !properties.output_ordering.is_empty() || !properties.schema.metadata.is_empty() {
+        fail RpcError { message: "scan frames cannot retain ordering or schema metadata" }
+    }
+    let files = scan.file_groups[partition]
+    let size = SCAN_HEADER.len() + 8 + 1 + 4 + filters_bytes(scan.filters) + files_bytes(files)
+    if fetch.is_some() { size += 8 }
+    for field in properties.schema.fields {
+        if field.data_type != .Int64 || !field.nullable || field.dict_id.is_some() || !field.metadata.is_empty() {
+            fail RpcError { message: "expected a nullable Int64 field without dictionary ID or metadata" }
+        }
+        if !valid_identifier(field.name) { fail RpcError { message: "invalid projection name" } }
+        size += 4 + field.name.len()
+    }
+    for filter in scan.filters {
+        if !valid_identifier(filter.column) { fail RpcError { message: "invalid predicate name" } }
+    }
+    validate_scan_files(files)?
+    let out = frame_buffer(size)?
+    out.push_str(SCAN_HEADER)
+    out.push_u64_le(skip)
+    out.push_byte(if fetch.is_some() { 1 } else { 0 })
+    if fetch is .Some(n) { out.push_u64_le(n) }
+    out.push_u32_le(properties.schema.fields.len().to_u32())
+    for field in properties.schema.fields { put_text(mut out, field.name) }
+    put_filters(mut out, scan.filters)
+    put_files(mut out, files)
+    out
+}
+
+priv fn decode_scan_request(bytes: [u8]) -> ScanRequest fails { RpcError } {
+    check_frame_size(bytes.len())?
+    if !std.bytes.starts_with(bytes, SCAN_HEADER) { fail RpcError { message: "unsupported scan format" } }
+    let r = std.bytes.Reader.new(bytes[SCAN_HEADER.len()..])
+    let .Some(skip) = r.u64_le() else { fail RpcError { message: "missing scan skip" } }
+    let .Some(present) = r.bool() else { fail RpcError { message: "invalid scan fetch flag" } }
+    let fetch: Option<u64> = if present {
+        let .Some(n) = r.u64_le() else { fail RpcError { message: "missing scan fetch" } }
+        .Some(n)
+    } else { .None }
+    // Validate each name before growing the projection. A legal identifier
+    // requires at least a length prefix and one byte.
+    let count = expression_count(mut r, 5)?
+    let fields: Vec<arrow.Field> = []
+    for _ in 0..count {
+        let name = plan_column(mut r, false)?
+        fields.push(arrow.Field { name, data_type: .Int64, nullable: true })
+    }
+    let filters = take_filters(mut r)?
+    let files = take_files(mut r, 0)?
+    if !r.is_empty() { fail RpcError { message: "trailing scan request bytes" } }
+    validate_scan_files(files)?
+    let properties = PlanProperties { schema: arrow.Schema.new(move fields), partition_count: 1 }
+    let scan = ParquetExec { properties, file_groups: [move files], filters }
+    ScanRequest { scan, skip, fetch }
+}

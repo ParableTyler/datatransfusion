@@ -50,16 +50,16 @@ doctests and workspace examples outside this crate are also excluded.
 
 Each mapped production entry names the Blood file and function to inspect.
 The status describes the individual function. It does not establish parity
-for its enclosing Rust type or module. The review mapped 49 of the
+for its enclosing Rust type or module. The review mapped 61 of the
 827 production entries. Other algorithms described in [PORT.md](../PORT.md)
 have yet to be traced to individual functions.
 
 | Status | Production entries | Meaning |
 | --- | ---: | --- |
-| `ported` | 33 | The Blood implementation carries over the function's algorithm. Type, ownership and error handling follow Blood conventions. |
-| `adapted` | 7 | The Blood version changes the contract or supporting interface. |
-| `partial` | 9 | Only the path used by the current aggregate plans is implemented. |
-| `unmapped` | 778 | No reviewed function mapping yet. |
+| `ported` | 41 | The Blood implementation carries over the function's algorithm. Type, ownership and error handling follow Blood conventions. |
+| `adapted` | 14 | The Blood version changes the contract or supporting interface. |
+| `partial` | 6 | Only a subset of the upstream function is implemented. |
+| `unmapped` | 766 | No reviewed function mapping yet. |
 
 To find the next unmapped production functions, run
 
@@ -71,8 +71,20 @@ The [allocator](../src/distributed/execution_plans/children_isolator_union.blood
 scales extreme finite estimates together when adding or multiplying them
 would overflow. The [planner](../src/distributed/distributed_planner/inject_network_boundaries.blood)
 accepts typed hints and limits scan widths to actual Parquet ranges. It
-has no general Rust-style asynchronous event handler registry. The union
-executor uses materialized aggregate rows and individual leaf requests.
+has no general Rust-style asynchronous event handler registry.
+
+[DistributedLeafExec](../src/distributed/execution_plans/distributed_leaf.blood)
+preserves the original Parquet scan and selects a task-specific variant.
+The [scaler](../src/distributed/events/defaults/file_scan_config.blood) uses
+row-group cuts and preserves the number of partitions per task. The
+[streaming union](../src/distributed/execution_plans/streaming_union.blood)
+routes projected Arrow batches and pads shorter tasks with empty streams.
+The aggregate union still materializes rows. [ObservedStream](../src/physical_plan/limit_stream.blood)
+combines the Rust fetch check and polling in a synchronous pull. It tracks
+row and batch counts and cancels before an unnecessary read. The two Rust
+declarations map to the same Blood method. The private scan request codec
+does not implement upstream protobuf and is excluded from the count.
+
 The [dialer](../src/distributed/events/defaults/routing.blood) uses numeric
 query IDs, a deterministic hash and typed socket errors. Upstream uses UUIDs,
 a seeded RNG and tagged DataFusion errors. See [remaining dependencies](UPSTREAM.md)

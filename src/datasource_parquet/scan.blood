@@ -15,7 +15,7 @@ priv struct Scan {
     group: u64 = 0
 }
 
-priv fn Scan.project(mut scan: Scan, meta: parquet.FileMetaData, name: str) -> u64 fails { parquet.Error } {
+priv fn project_column(mut scan: Scan, meta: parquet.FileMetaData, name: str) -> u64 fails { parquet.Error } {
     let col = std.u64.MAX
     for i in 0..meta.leaves.len() {
         if std.text.ascii_lower_str(meta.leaves[i].name) == name {
@@ -39,11 +39,11 @@ priv fn Scan.project(mut scan: Scan, meta: parquet.FileMetaData, name: str) -> u
     scan.projection.len() - 1
 }
 
-priv fn bind_scan(meta: parquet.FileMetaData, plan: Plan) -> Scan fails { parquet.Error } {
+priv fn bind_predicates(meta: parquet.FileMetaData, predicates: Vec<Filter>) -> Scan fails { parquet.Error } {
     let scan = Scan {}
     // Predicate columns form a prefix. A shared input gets one slot.
-    for f in plan.filters {
-        let i = scan.project(meta, f.column)?
+    for f in predicates {
+        let i = project_column(mut scan, meta, f.column)?
         // A comparison against NULL cannot be true in a WHERE clause.
         if scan.projection[i] == MISSING { scan.excluded = true; return scan }
         scan.filters.push(BoundFilter { slot: i, op: f.op, value: f.value })
@@ -55,9 +55,15 @@ priv fn bind_scan(meta: parquet.FileMetaData, plan: Plan) -> Scan fails { parque
         })
     }
     scan.filter_width = scan.projection.len()
-    if !plan.group_by.is_empty() { scan.group = scan.project(meta, plan.group_by)? }
+    scan
+}
+
+priv fn bind_scan(meta: parquet.FileMetaData, plan: Plan) -> Scan fails { parquet.Error } {
+    let scan = bind_predicates(meta, plan.filters)?
+    if scan.excluded { return scan }
+    if !plan.group_by.is_empty() { scan.group = project_column(mut scan, meta, plan.group_by)? }
     for a in plan.aggregates {
-        scan.aggregates.push(if a.column.is_empty() { std.u64.MAX } else { scan.project(meta, a.column)? })
+        scan.aggregates.push(if a.column.is_empty() { std.u64.MAX } else { project_column(mut scan, meta, a.column)? })
     }
     scan
 }

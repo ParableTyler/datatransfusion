@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace bloodfusion
+
+// Give each branch a distinct result so slot order differs from SQL order
+// when the third branch wraps around the end of a two-task assignment.
+priv fn projection_slot_fixture(dir: str, workers: u64) -> ProjectionExec
+    needs { std.sys.Fs } fails { std.sys.IoError, QueryError } {
+    let file = sample_parquet("k", [1, 2, 3], "v", [17, 23, 31])
+    std.sys.Fs.write(std.path.join(dir, "slots.parquet"), std.bytes.Bytes.into_vec(move file))?
+    let inputs: Vec<ProjectionInput> = []
+    for i in [1i64, 2, 3] {
+        inputs.push(ProjectionInput { columns: ["v"], filters: [Filter { column: "k", op: .Eq, value: i }] })
+    }
+    prepare_projection(dir, ProjectionPlan { inputs }, PlannerConfig { workers, bytes_per_task: 1 })?
+}
+
+// Each connection attempt advances the simulated clock once. Denial is
+// permanent, so a second attempt in the same slot means a sibling was run
+// after its predecessor failed. No real endpoint is contacted.
+priv layer RejectProjectionDial: std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>)
+        -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.nanos(1))
+        fail std.sys.io(.Denied, addr.text())
+    }
+    ..
+}
+
+test "unbounded projections stop a failed slot before starting its next partition" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, RejectProjectionDial, std.sys.Clock.Test,
+              std.sys.Poll.Live, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("projection-dials-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        for workers in [1u64, 2] {
+            let plan = projection_slot_fixture(tmp.path(), workers)?
+            assert plan.input.task_idx_map.len() == workers
+            let before = std.sys.Clock.Test.reading()
+            let failure = try plan.execute([std.sys.SocketAddr.localhost(1)])
+            assert failure.is_err()
+            assert std.sys.Clock.Test.reading() - before == workers
+        }
+    }
+}
+
+test "unbounded projections collect slots in order and keep padding out of scan counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("projection-slots-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let plan = projection_slot_fixture(tmp.path(), 2)?
+        let result = plan.execute([])?
+        assert result.tsv == "17\n31\n23" && result.partial_rows == 3 && result.scans == 3
+        let report = plan.analyze([])?
+        let hit = "input_rows=1 input_batches=1 output_rows=1 output_batches=1"
+        let empty = "input_rows=0 input_batches=0 output_rows=0 output_batches=0"
+        assert report.contains("task=0 partition=0 $hit\ntask=0 partition=1 $hit\ntask=1 partition=0 $hit\ntask=1 partition=1 $empty\noutput_rows=3 ")
+        plan.fetch = .Some(2)
+        plan.offset = 1
+        let page = plan.execute([])?
+        assert page.tsv == "31\n23" && page.partial_rows == 2 && page.scans == 3
+    }
+}

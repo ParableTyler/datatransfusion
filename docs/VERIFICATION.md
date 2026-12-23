@@ -43,8 +43,10 @@ test](../src/verification/engine_parity_tests.blood). It writes fresh
 Parquet files with skewed signed values and unequal groups. Five aggregate
 queries and six more with [independently nullable columns](../src/verification/multi_distinct_tests.blood)
 compare full ordered rows against a source-row oracle. The latter exercise
-separate and repeated distinct counts, alias ordering and partial-state merges. With both
-switches set, the paths are DuckDB, ClickHouse, DataFusion and BloodFusion
+separate and repeated distinct counts, alias ordering and partial-state merges.
+Two more cases compare projected rows and overlapping UNION ALL inputs.
+For unordered output the test sorts complete rows and retains duplicates.
+With both switches set, the paths are DuckDB, ClickHouse, DataFusion and BloodFusion
 at widths one and four locally and over TCP. Without the switches the
 regular tests run in-process and use loopback sockets.
 
@@ -84,6 +86,13 @@ regular tests run in-process and use loopback sockets.
   grouped results. ClickHouse wraps the union in a subquery to apply the
   same global ordering and limit. The [planner tests](../src/distributed/distributed_planner/)
   cover constrained task counts, shared slots and coordinator-only OFFSET.
+* [Projection tests](../src/verification/projection_query_tests.blood) damage
+  a page on the coordinator while keeping worker files intact. A local
+  fallback cannot pass. [Partition tests](../src/verification/leaf_partition_tests.blood)
+  consume generated rows exactly once across task and partition counts.
+  [Channel tests](../src/distributed/protocol/) check nullable Arrow IPC,
+  zero-column counts, fragmentation and a real late failure after a valid
+  batch. The same process must handle the next request successfully.
 * [Planning and transport tests](../src/distributed/) exercise typed stage
   round trips, malformed or incompatible frames, missing files, nullable
   keys, duplicate distinct values and the placement of sorting and limits.

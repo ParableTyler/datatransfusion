@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace bloodfusion
+
+priv const PROJECT_ROWS: str = "SELECT k,v,k FROM t"
+priv const PROJECT_HIGH: str = "SELECT k,v,k FROM t WHERE invisible > 3"
+priv const PROJECT_LOW: str = "SELECT k,v,k FROM t WHERE invisible < 2"
+
+priv struct ProjectionAnswers {
+    all: Vec<str> = []
+    high: Vec<str> = []
+    low: Vec<str> = []
+    values: Vec<str> = []
+}
+
+priv fn projection_cell(value: Option<i64>) -> str {
+    if value is .Some(x) { return "$x" }
+    "NULL"
+}
+
+// Construct the answers from the original values, before writing Parquet.
+// The second file lacks v and the third lacks the predicate column. Both
+// have a nullable k and a spare column that must never fill a missing slot.
+priv fn projection_files(dir: str, seed: u64) -> ProjectionAnswers
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rng = std.rand.seeded(seed)
+    let layout: Vec<Vec<u64>> = [[3, 11, 4], [9, 1, 17], [5, 22]]
+    let names: Vec<Vec<str>> = [["k", "v", "invisible"], ["invisible", "k", "spare"], ["v", "k", "spare"]]
+    let expected = ProjectionAnswers {}
+    for shard in 0..layout.len() {
+        let rows: Vec<DistinctInput> = []
+        for n in layout[shard] {
+            for i in 0..n {
+                // Repeat identical extreme values across groups. Pin both
+                // strict predicate boundaries and a stored NULL in the first file.
+                let key = match i { 0 => std.i64.MIN, 1 => std.i64.MAX, _ => rng.range_i64(-9, 10) }
+                let x: Option<i64> = if i == 0 { .Some(std.i64.MAX) } else if i % 4 == 1 { .None }
+                    else { .Some(rng.range_i64(-25, 26)) }
+                let y: Option<i64> = match i {
+                    0 => .Some(4), 1 => .Some(-1), 2 => .None, 3 => .Some(3), 4 => .Some(2),
+                    _ => .Some(rng.range_i64(-4, 9))
+                }
+                rows.push(DistinctInput { key, a: x, b: y })
+                let k: Option<i64> = if shard == 0 { .Some(key) } else { x }
+                let v: Option<i64> = match shard { 0 => x, 1 => .None, _ => .Some(key) }
+                let gate: Option<i64> = match shard { 0 => y, 1 => .Some(key), _ => .None }
+                let a = projection_cell(k)
+                let b = projection_cell(v)
+                let line = "$a\t$b\t$a"
+                expected.all.push(line.clone())
+                if gate is .Some(g) {
+                    if g > 3 { expected.high.push(line.clone()) }
+                    if g < 2 {
+                        expected.low.push(line.clone())
+                        if k is .Some(j) && j >= -1 { expected.values.push(b.clone()) }
+                    }
+                }
+            }
+        }
+        let file = distinct_parquet(names[shard], rows, layout[shard])
+        std.sys.Fs.write(std.path.join(dir, "part-$shard.parquet"), std.bytes.Bytes.into_vec(move file))?
+    }
+    expected
+}
+
+// Compare complete TSV rows as a multiset, retaining duplicates. Only a
+// single worker must match the original file, row group and branch order.
+priv fn projection_result(dir: str, workers: Vec<std.sys.SocketAddr>, width: u64, sql: str, expected: Vec<str>)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.tasks.Tasks, std.r#test.Asserts }
+    fails { QueryError } {
+    let result = query(dir, workers, width, sql, 1)?
+    let rows = result.tsv.lines()
+    let label = "$width workers, ${workers.len()} endpoints, $sql"
+    if width == 1 {
+        std.r#test.assert_eq_str(label, result.tsv, std.text.join(expected, "\n"))
+    } else {
+        let actual = rows.clone()
+        let want = expected.clone()
+        actual.sort()
+        want.sort()
+        std.r#test.assert_eq_str(label, std.text.join(actual, "\n"), std.text.join(want, "\n"))
+    }
+    rows
+}
+
+priv fn check_projection_queries(dir: str, workers: Vec<std.sys.SocketAddr>, width: u64, expected: ProjectionAnswers)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.tasks.Tasks, std.r#test.Asserts }
+    fails { QueryError } {
+    let narrow = "SELECT v FROM t WHERE invisible < 2 AND k >= -1"
+    let _ = projection_result(dir, workers, width, narrow, expected.values)?
+    let _ = projection_result(dir, workers, width, PROJECT_HIGH, expected.high)?
+    let none = "$PROJECT_ROWS WHERE invisible > ${std.i64.MAX}"
+    assert query(dir, workers, width, "$none UNION ALL $none", 1)?.tsv.is_empty()
+    let both = "$PROJECT_HIGH UNION ALL $PROJECT_LOW"
+    let union = expected.high.clone()
+    union.append_move(expected.low.clone())
+    let repeated = union.clone()
+    repeated.append_move(expected.high.clone())
+    let cases = [(PROJECT_ROWS, expected.all.clone()), (both.clone(), union), ("$both UNION ALL $PROJECT_HIGH", repeated)]
+    for (sql, want) in cases {
+        // Repartitioning can change the order. Slice the unsorted result
+        // from these exact endpoints after checking it against the oracle.
+        let full = projection_result(dir, workers, width, sql, want)?
+        let n = full.len()
+        let pages: Vec<(str, u64, u64)> = [
+            ("LIMIT 9 OFFSET 1", 1, 10), ("LIMIT 0 OFFSET 2", 2, 2),
+            ("OFFSET 13", 13, n), ("LIMIT ${std.u64.MAX} OFFSET 4", 4, n),
+            ("LIMIT 2 OFFSET ${std.u64.MAX}", n, n), ("LIMIT 7 OFFSET ${n - 2}", n - 2, n)
+        ]
+        // File one ends at row 18. In the unions, straddle a branch instead.
+        let boundary = if sql == PROJECT_ROWS { 18 } else { expected.high.len() }
+        pages.push(("LIMIT 8 OFFSET ${boundary - 2}", boundary - 2, boundary + 6))
+        for (suffix, start, stop) in pages {
+            let page = "$sql $suffix"
+            let result = query(dir, workers, width, page, 1)?
+            let slice = full.slice(std.num.min(start, n), std.num.min(stop, n))
+            std.r#test.assert_eq_str("$width workers $page", result.tsv, std.text.join(slice, "\n"))
+        }
+    }
+}
+
+test "SQL projections retain generated nullable rows and apply one global window across scans and unions" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("projection-local-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let expected = projection_files(tmp.path(), seed)?
+        for width in [1u64, 2, 4] { check_projection_queries(tmp.path(), [], width, expected)? }
+    }
+}
+
+priv fn projection_workers(bin: str, dir: str, count: u64, mut children: Vec<std.sys.PipeChild>)
+    -> Vec<std.sys.SocketAddr> needs { std.sys.Process } fails { std.sys.IoError, QueryError } {
+    let cmd = std.sys.command(bin)
+    cmd.args = ["managed-worker", dir.clone(), "127.0.0.1:0"]
+    cmd.stderr = .Inherit
+    let workers: Vec<std.sys.SocketAddr> = []
+    for i in 0..count {
+        children.push_linear(std.sys.spawn_stdin(cmd)?)
+        workers.push(ready(mut children[i])?)
+    }
+    workers
+}
+
+test "SQL projection explain and managed TCP workers preserve duplicate columns and global pagination" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("projection-workers-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let expected = projection_files(tmp.path(), 72_509)?
+        let sql = "$PROJECT_HIGH UNION ALL $PROJECT_LOW LIMIT 9 OFFSET 1"
+        let plan = explain(tmp.path(), sql, 4, 1)?
+        assert plan.contains("DistributedUnionExec") && plan.contains("skip=1 fetch=9")
+        assert plan.contains("projection=[k, v, k]") && plan.contains("invisible")
+        let .Some(bin) = std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") else { return }
+        let children = Vec.new_linear<std.sys.PipeChild>()
+        defer cleanup(move children)
+        let workers = projection_workers(bin, tmp.path(), 4, mut children)?
+        // Keep only the coordinator's first data page invalid. Metadata and
+        // file sizes agree, but accidentally executing locally cannot pass.
+        let catalog = std.r#test.TempDir.with_prefix("projection-catalog-")?
+        defer { let _ = try std.r#test.TempDir.close(move catalog) }
+        for i in 0..3 {
+            let name = "part-$i.parquet"
+            let bytes = std.sys.Fs.read(tmp.join(name))?
+            if i == 0 { bytes[4] = 0 }
+            std.sys.Fs.write(catalog.join(name), bytes)?
+        }
+        assert (try query(catalog.path(), [], 1, PROJECT_ROWS, 1)).is_err()
+        for width in [1u64, 4] {
+            check_projection_queries(catalog.path(), workers.slice(0, width), width, expected)?
+        }
+        let addresses: Vec<str> = []
+        for worker in workers { addresses.push(worker.text()) }
+        let analyze = std.sys.command(bin)
+        analyze.args = ["analyze", catalog.path().clone(), std.text.join(addresses, ","), sql, "1"]
+        let report = std.sys.Process.run(analyze)?
+        assert report.stdout.contains("output_rows=9 elapsed=")
+    }
+}
+
+test "SQL projections bind missing names even for empty scans and never synthesize a result row" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("projection-empty-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = distinct_parquet(["k", "v", "invisible"], [], [])
+        std.sys.Fs.write(tmp.join("empty.parquet"), std.bytes.Bytes.into_vec(move file))?
+        for sql in [PROJECT_ROWS, "$PROJECT_HIGH UNION ALL $PROJECT_HIGH", "$PROJECT_ROWS OFFSET 1"] {
+            assert query(tmp.path(), [], 3, sql, 1)?.tsv.is_empty()
+        }
+        for sql in ["SELECT missing FROM t LIMIT 0", "$PROJECT_ROWS UNION ALL $PROJECT_ROWS WHERE missing < 1 LIMIT 0"] {
+            let .Err(problem) = try query(tmp.path(), [], 1, sql, 1) else { assert false; return }
+            assert problem.message.contains("missing")
+        }
+    }
+}
+
+test "SQL projection stops before invalid later pages and files but propagates errors while skipping" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("projection-fetch-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let first = sample_grouped_parquet("k", [1, 2, 3], "v", [-1, -2, -3], [2, 1], true)
+        std.sys.Fs.write(tmp.join("a.parquet"), std.bytes.Bytes.into_vec(move first))?
+        let last = broken_middle_page()?
+        std.sys.Fs.write(tmp.join("b.parquet"), std.bytes.Bytes.into_vec(move last))?
+        let children = Vec.new_linear<std.sys.PipeChild>()
+        defer cleanup(move children)
+        let targets: Vec<Vec<std.sys.SocketAddr>> = [[]]
+        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+            targets.push(projection_workers(bin, tmp.path(), 1, mut children)?)
+        }
+        let sql = PROJECT_ROWS
+        for workers in targets {
+            assert query(tmp.path(), workers, 1, "$sql LIMIT 2 OFFSET 2", 1)?.tsv == "3\t-3\t3\n9\t17\t9"
+            for suffix in ["", " LIMIT 5", " LIMIT 1 OFFSET 6"] {
+                let .Err(problem) = try query(tmp.path(), workers, 1, "$sql$suffix", 1) else { assert false; return }
+                assert problem.message.contains("b.parquet")
+            }
+        }
+        std.sys.Fs.write(tmp.join("b.parquet"), b"invalid")?
+        for workers in targets {
+            assert query(tmp.path(), workers, 1, "$sql LIMIT 1 OFFSET 2", 1)?.tsv == "3\t-3\t3"
+            assert query(tmp.path(), workers, 1, "$sql LIMIT 0 OFFSET 9", 1)?.tsv.is_empty()
+            assert (try query(tmp.path(), workers, 1, "$sql LIMIT 1 OFFSET 3", 1)).is_err()
+        }
+    }
+}

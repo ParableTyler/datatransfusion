@@ -554,7 +554,7 @@ src/events/common.rs	43	EventHandlerChain<H>::push_builtin	production	unmapped	-
 src/events/common.rs	52	EventHandlerChain<H>::extend_builtin	production	unmapped	-	-
 src/events/common.rs	63	EventHandlerChain<H>::push_custom	production	unmapped	-	-
 src/events/defaults/file_scan_config.rs	16	file_scan_config_desired_task_count	production	ported	src/distributed/events/defaults/file_scan_config.blood	file_scan_config_desired_task_count
-src/events/defaults/file_scan_config.rs	39	file_scan_config_scale_up_leaf_node	production	partial	src/distributed/planner.blood	specialize_scan
+src/events/defaults/file_scan_config.rs	39	file_scan_config_scale_up_leaf_node	production	adapted	src/distributed/events/defaults/file_scan_config.blood	file_scan_config_scale_up_leaf_node
 src/events/defaults/file_scan_config.rs	146	rebalance_round_robin	production	ported	src/distributed/events/defaults/file_scan_config.blood	rebalance_round_robin
 src/events/defaults/file_scan_config.rs	167	tests::test_first_desired_task_count_handler_wins	test	unmapped	-	-
 src/events/defaults/file_scan_config.rs	184	tests::test_desired_task_count_handlers_continue_until_some	test	unmapped	-	-
@@ -716,21 +716,21 @@ src/execution_plans/broadcast.rs	875	tests::broadcast_exec_queue_survives_cancel
 src/execution_plans/broadcast.rs	926	tests::broadcast_exec_continues_after_consumer_cancel	test	unmapped	-	-
 src/execution_plans/broadcast.rs	968	tests::broadcast_exec_replay_for_late_consumer	test	unmapped	-	-
 src/execution_plans/children_isolator_union.rs	107	ChildrenIsolatorUnionExec::new_single_task	production	unmapped	-	-
-src/execution_plans/children_isolator_union.rs	119	ChildrenIsolatorUnionExec::from_children_and_annotations	production	partial	src/distributed/distributed_planner/inject_network_boundaries.blood	prepare_union
+src/execution_plans/children_isolator_union.rs	119	ChildrenIsolatorUnionExec::from_children_and_annotations	production	adapted	src/distributed/execution_plans/streaming_union.blood	StreamingUnionExec.try_new
 src/execution_plans/children_isolator_union.rs	173	ChildrenIsolatorUnionExec::child_task_counts	production	ported	src/distributed/execution_plans/children_isolator_union.blood	child_task_counts
 src/execution_plans/children_isolator_union.rs	187	ChildrenIsolatorUnionExec::to_task_specialized	production	unmapped	-	-
 src/execution_plans/children_isolator_union.rs	217	<ChildrenIsolatorUnionExec as DisplayAs>::fmt_as	production	adapted	src/distributed/execution_plans/union.blood	explain_union
 src/execution_plans/children_isolator_union.rs	248	<ChildrenIsolatorUnionExec as ExecutionPlan>::name	production	unmapped	-	-
-src/execution_plans/children_isolator_union.rs	252	<ChildrenIsolatorUnionExec as ExecutionPlan>::properties	production	unmapped	-	-
+src/execution_plans/children_isolator_union.rs	252	<ChildrenIsolatorUnionExec as ExecutionPlan>::properties	production	ported	src/distributed/execution_plans/streaming_union.blood	StreamingUnionExec.properties
 src/execution_plans/children_isolator_union.rs	256	<ChildrenIsolatorUnionExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
 src/execution_plans/children_isolator_union.rs	274	<ChildrenIsolatorUnionExec as ExecutionPlan>::children	production	unmapped	-	-
 src/execution_plans/children_isolator_union.rs	278	<ChildrenIsolatorUnionExec as ExecutionPlan>::apply_expressions	production	unmapped	-	-
 src/execution_plans/children_isolator_union.rs	285	<ChildrenIsolatorUnionExec as ExecutionPlan>::metrics	production	unmapped	-	-
-src/execution_plans/children_isolator_union.rs	289	<ChildrenIsolatorUnionExec as ExecutionPlan>::execute	production	partial	src/distributed/execution_plans/union.blood	execute_union
-src/execution_plans/children_isolator_union.rs	340	ObservedStream::new	production	unmapped	-	-
-src/execution_plans/children_isolator_union.rs	353	ObservedStream::limit_reached	production	unmapped	-	-
-src/execution_plans/children_isolator_union.rs	376	<ObservedStream as RecordBatchStream>::schema	production	unmapped	-	-
-src/execution_plans/children_isolator_union.rs	384	<ObservedStream as Stream>::poll_next	production	unmapped	-	-
+src/execution_plans/children_isolator_union.rs	289	<ChildrenIsolatorUnionExec as ExecutionPlan>::execute	production	adapted	src/distributed/execution_plans/streaming_union.blood	StreamingUnionExec.execute
+src/execution_plans/children_isolator_union.rs	340	ObservedStream::new	production	adapted	src/physical_plan/limit_stream.blood	ObservedStream.new
+src/execution_plans/children_isolator_union.rs	353	ObservedStream::limit_reached	production	adapted	src/physical_plan/limit_stream.blood	ObservedStream.next
+src/execution_plans/children_isolator_union.rs	376	<ObservedStream as RecordBatchStream>::schema	production	ported	src/physical_plan/limit_stream.blood	ObservedStream.schema
+src/execution_plans/children_isolator_union.rs	384	<ObservedStream as Stream>::poll_next	production	adapted	src/physical_plan/limit_stream.blood	ObservedStream.next
 src/execution_plans/children_isolator_union.rs	400	split_children	production	ported	src/distributed/execution_plans/children_isolator_union.blood	split_children
 src/execution_plans/children_isolator_union.rs	718	tests::children_split_all_1_task	test	unmapped	-	-
 src/execution_plans/children_isolator_union.rs	741	tests::split_children_different_tasks	test	unmapped	-	-
@@ -755,17 +755,17 @@ src/execution_plans/children_isolator_union.rs	1139	tests::range	test	unmapped	-
 src/execution_plans/common.rs	7	scale_partitioning_props	production	unmapped	-	-
 src/execution_plans/common.rs	22	salted_partitioning	production	unmapped	-	-
 src/execution_plans/common.rs	39	scale_partitioning	production	unmapped	-	-
-src/execution_plans/distributed_leaf.rs	85	DistributedLeafExec::try_new	production	unmapped	-	-
-src/execution_plans/distributed_leaf.rs	136	DistributedLeafExec::original	production	unmapped	-	-
-src/execution_plans/distributed_leaf.rs	143	DistributedLeafExec::variants	production	unmapped	-	-
-src/execution_plans/distributed_leaf.rs	148	DistributedLeafExec::to_task_specialized	production	unmapped	-	-
+src/execution_plans/distributed_leaf.rs	85	DistributedLeafExec::try_new	production	ported	src/distributed/execution_plans/distributed_leaf.blood	DistributedLeafExec.try_new
+src/execution_plans/distributed_leaf.rs	136	DistributedLeafExec::original	production	ported	src/distributed/execution_plans/distributed_leaf.blood	DistributedLeafExec.original
+src/execution_plans/distributed_leaf.rs	143	DistributedLeafExec::variants	production	ported	src/distributed/execution_plans/distributed_leaf.blood	DistributedLeafExec.variants
+src/execution_plans/distributed_leaf.rs	148	DistributedLeafExec::to_task_specialized	production	ported	src/distributed/execution_plans/distributed_leaf.blood	DistributedLeafExec.to_task_specialized
 src/execution_plans/distributed_leaf.rs	154	<DistributedLeafExec as DisplayAs>::fmt_as	production	unmapped	-	-
 src/execution_plans/distributed_leaf.rs	161	<DistributedLeafExec as ExecutionPlan>::name	production	unmapped	-	-
-src/execution_plans/distributed_leaf.rs	165	<DistributedLeafExec as ExecutionPlan>::properties	production	unmapped	-	-
+src/execution_plans/distributed_leaf.rs	165	<DistributedLeafExec as ExecutionPlan>::properties	production	ported	src/distributed/execution_plans/distributed_leaf.blood	DistributedLeafExec.properties
 src/execution_plans/distributed_leaf.rs	169	<DistributedLeafExec as ExecutionPlan>::children	production	unmapped	-	-
-src/execution_plans/distributed_leaf.rs	173	<DistributedLeafExec as ExecutionPlan>::apply_expressions	production	unmapped	-	-
+src/execution_plans/distributed_leaf.rs	173	<DistributedLeafExec as ExecutionPlan>::apply_expressions	production	adapted	src/distributed/execution_plans/distributed_leaf.blood	DistributedLeafExec.apply_expressions
 src/execution_plans/distributed_leaf.rs	180	<DistributedLeafExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
-src/execution_plans/distributed_leaf.rs	190	<DistributedLeafExec as ExecutionPlan>::execute	production	unmapped	-	-
+src/execution_plans/distributed_leaf.rs	190	<DistributedLeafExec as ExecutionPlan>::execute	production	ported	src/distributed/execution_plans/parquet.blood	DistributedLeafExec.execute
 src/execution_plans/distributed_leaf.rs	211	<DistributedLeafExec as ExecutionPlan>::metrics	production	unmapped	-	-
 src/execution_plans/distributed_leaf.rs	215	<DistributedLeafExec as ExecutionPlan>::statistics_from_inputs	production	unmapped	-	-
 src/execution_plans/distributed_leaf.rs	233	tests::exposes_original_leaf_expressions	test	unmapped	-	-
