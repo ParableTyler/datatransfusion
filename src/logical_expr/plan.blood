@@ -1,0 +1,47 @@
+namespace bloodfusion
+
+@derive(Copy, Eq, Show)
+pub enum AggKind { Count, DistinctCount, Sum, Min, Max }
+
+@derive(Eq)
+pub struct Aggregate {
+    pub kind: AggKind
+    pub column: str // Empty only for COUNT(*).
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge }
+
+pub struct Filter {
+    pub column: str
+    pub op: Compare
+    pub value: i64
+}
+
+@derive(Copy)
+pub struct SortKey {
+    pub index: u64 // Zero-based position in the SELECT list.
+    pub descending: bool
+}
+
+pub struct Plan {
+    pub group_by: str // Empty for a global aggregate.
+    pub aggregates: Vec<Aggregate>
+    pub filters: Vec<Filter>
+    pub order: Vec<SortKey>
+    pub limit: u64
+}
+
+// The parser and the wire decoder accept the same canonical identifiers.
+priv fn valid_identifier(name: str) -> bool {
+    match name {
+        "" | "select" | "from" | "as" | "where" | "and" | "or" | "group" | "by" |
+        "order" | "asc" | "desc" | "limit" | "distinct" | "null" => return false
+        _ => ()
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_lower(c) && !(i > 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}

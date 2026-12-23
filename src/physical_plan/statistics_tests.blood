@@ -1,0 +1,196 @@
+namespace bloodfusion
+
+// The synthetic footer contains no data pages. Bind through the real schema
+// adapter so projections can repeat a column or refer to an absent field.
+priv fn statistics_fixture(phys: parquet.PhysicalType, sizes: Vec<i64>) -> parquet.FileMetaData {
+    let meta = plan_fixture(phys, sizes)
+    let root = parquet.SchemaElement {
+        phys_type: .None, type_length: .None, repetition: .None, name: "schema",
+        num_children: .Some(1), converted_type: .None, scale: .None, precision: .None,
+        field_id: .None, is_unsigned: false, is_non_lex_bytes: false
+    }
+    meta.schema.push(root.clone())
+    meta.schema.push(parquet.SchemaElement {
+        name: "n", phys_type: .Some(phys), repetition: .Some(.Optional), num_children: .None, ..root
+    })
+    meta
+}
+
+priv fn set_stats(mut meta: parquet.FileMetaData, i: u64, stats: parquet.Statistics) {
+    let .Some(chunk) = meta.row_groups[i].columns[0].meta_data else { return }
+    let updated = chunk.clone()
+    updated.statistics = .Some(stats.clone())
+    meta.row_groups[i].columns[0].meta_data = .Some(updated)
+}
+
+priv fn exact_bounds(phys: parquet.PhysicalType, lo: i64, hi: i64, nulls: i64) -> parquet.Statistics {
+    let stats = parquet.Statistics.empty()
+    stats.has_min_value = true
+    stats.has_max_value = true
+    stats.is_min_value_exact = .Some(true)
+    stats.is_max_value_exact = .Some(true)
+    stats.null_count = .Some(nulls)
+    let width: u64 = if phys == .Int32 { 4 } else { 8 }
+    for i in 0..width {
+        stats.min_value.push((lo.to_u64() >> (8 * i)).to_u8())
+        stats.max_value.push((hi.to_u64() >> (8 * i)).to_u8())
+    }
+    stats
+}
+
+test "exact metadata combines signed extremes, nulls and repeated columns across files" {
+    let p = parse_sql("SELECT COUNT(*), COUNT(n), MIN(n), MAX(n), COUNT(other), MIN(other) FROM events")?
+    let g = Groups.new(p)
+    let a = statistics_fixture(.Int32, [4, 0, 3])
+    set_stats(mut a, 0, exact_bounds(.Int32, -300, -7, 1))
+    let nulls = parquet.Statistics.empty()
+    nulls.null_count = .Some(3)
+    set_stats(mut a, 2, nulls)
+    assert try_statistics(a, bind_scan(a, p)?, p, mut g)
+    assert finish(g.rows.clone(), p) == "7\t3\t-300\t-7\t0\tNULL"
+    let b = statistics_fixture(.Int64, [2])
+    set_stats(mut b, 0, exact_bounds(.Int64, std.i64.MIN, std.i64.MAX, 0))
+    assert try_statistics(b, bind_scan(b, p)?, p, mut g)
+    assert finish(move g.rows, p) == "9\t5\t-9223372036854775808\t9223372036854775807\t0\tNULL"
+}
+
+test "empty files and all-null groups have zero counts and NULL extrema" {
+    let p = parse_sql("SELECT COUNT(*), COUNT(n), MIN(n), MAX(n) FROM events")?
+    let g = Groups.new(p)
+    let empty = statistics_fixture(.Int64, [])
+    assert try_statistics(empty, bind_scan(empty, p)?, p, mut g)
+    assert finish(g.rows.clone(), p) == "0\t0\tNULL\tNULL"
+    let meta = statistics_fixture(.Int32, [5])
+    let stats = parquet.Statistics.empty()
+    stats.null_count = .Some(5)
+    set_stats(mut meta, 0, stats)
+    assert try_statistics(meta, bind_scan(meta, p)?, p, mut g)
+    assert finish(move g.rows, p) == "5\t0\tNULL\tNULL"
+}
+
+test "COUNT requires exact row and null counts or a required column" {
+    let meta = statistics_fixture(.Int64, [5, 7])
+    let star = parse_sql("SELECT COUNT(*) FROM events")?
+    let g = Groups.new(star)
+    assert try_statistics(meta, bind_scan(meta, star)?, star, mut g)
+    assert finish(move g.rows, star) == "12"
+    let p = parse_sql("SELECT COUNT(n) FROM events")?
+    let counts = Groups.new(p)
+    let scan = bind_scan(meta, p)?
+    assert !try_statistics(meta, scan, p, mut counts)
+    meta.leaves[0].repetition = .Required
+    meta.schema[1].repetition = .Some(.Required)
+    assert try_statistics(meta, scan, p, mut counts)
+    let invalid = parquet.Statistics.empty()
+    invalid.null_count = .Some(1)
+    set_stats(mut meta, 0, invalid)
+    assert !try_statistics(meta, scan, p, mut counts)
+    meta.num_rows -= 1
+    assert !try_statistics(meta, bind_scan(meta, star)?, star, mut counts)
+    assert finish(move counts.rows, p) == "12"
+}
+
+test "an incomplete or invalid footer never partially updates the accumulator" {
+    let p = parse_sql("SELECT COUNT(*), COUNT(n), MAX(n), MIN(n) FROM events")?
+    let meta = statistics_fixture(.Int64, [4, 4])
+    let scan = bind_scan(meta, p)?
+    let g = Groups.new(p)
+    let stats = exact_bounds(.Int64, -5, 22, 1)
+    set_stats(mut meta, 0, stats)
+    set_stats(mut meta, 1, stats)
+    assert try_statistics(meta, scan, p, mut g)
+    for i in 0..10u64 {
+        let bad = stats.clone()
+        match i {
+            0 => { bad.is_min_value_exact = .Some(false) }
+            1 => { bad.is_max_value_exact = .None }
+            2 => { bad.min_value.truncate(7) }
+            3 => { bad.max_value.push(0) }
+            4 => { bad.null_count = .Some(-1) }
+            5 => { bad.null_count = .Some(5) }
+            6 => { bad.null_count = .None }
+            7 => { bad = exact_bounds(.Int64, 8, 7, 0) }
+            8 => { bad.null_count = .Some(4) }
+            _ => {
+                bad.has_min_value = false
+                bad.has_legacy_min = true
+                bad.legacy_min = bad.min_value.clone()
+            }
+        }
+        set_stats(mut meta, 1, bad)
+        assert !try_statistics(meta, scan, p, mut g)
+    }
+    set_stats(mut meta, 1, stats)
+    meta.leaves[0].has_type_defined_order = false
+    assert !try_statistics(meta, scan, p, mut g)
+    assert finish(move g.rows, p) == "8\t6\t22\t-5"
+}
+
+test "filters, grouping, unsupported aggregates and schema mismatches require a scan" {
+    let meta = statistics_fixture(.Int32, [3])
+    set_stats(mut meta, 0, exact_bounds(.Int32, 1, 3, 0))
+    for sql in [
+        "SELECT n, COUNT(*) FROM events GROUP BY n", "SELECT COUNT(*) FROM events WHERE n > 0",
+        "SELECT SUM(n) FROM events", "SELECT COUNT(DISTINCT n) FROM events"
+    ] {
+        let p = parse_sql(sql)?
+        let g = Groups.new(p)
+        assert !try_statistics(meta, bind_scan(meta, p)?, p, mut g)
+    }
+    let p = parse_sql("SELECT MIN(n) FROM events")?
+    let g = Groups.new(p)
+    let scan = bind_scan(meta, p)?
+    meta.leaves[0].is_unsigned = true
+    assert !try_statistics(meta, scan, p, mut g)
+    meta.leaves[0].is_unsigned = false
+    meta.schema[1].converted_type = .Some(6) // DATE
+    assert !try_statistics(meta, scan, p, mut g)
+    meta.schema[1].converted_type = .Some(18) // INT_64 cannot annotate physical INT32.
+    assert !try_statistics(meta, scan, p, mut g)
+    meta.schema[1].converted_type = .None
+    meta.row_groups[0].columns[0].meta_data = .None
+    assert !try_statistics(meta, scan, p, mut g)
+}
+
+test "exactness is specific to each requested bound and local column chunk" {
+    let meta = statistics_fixture(.Int32, [4])
+    let stats = exact_bounds(.Int32, -10, 9, 0)
+    stats.is_max_value_exact = .Some(false)
+    set_stats(mut meta, 0, stats)
+    let p = parse_sql("SELECT MIN(n) FROM events")?
+    let scan = bind_scan(meta, p)?
+    let g = Groups.new(p)
+    assert try_statistics(meta, scan, p, mut g)
+    assert finish(g.rows.clone(), p) == "-10"
+    let maximum = parse_sql("SELECT MAX(n) FROM events")?
+    let h = Groups.new(maximum)
+    assert !try_statistics(meta, bind_scan(meta, maximum)?, maximum, mut h)
+    meta.row_groups[0].columns[0].file_path = .Some("external.parquet")
+    assert !try_statistics(meta, scan, p, mut g)
+}
+
+test "exact statistics agree with materialized batches over signed inputs" (seed: u64) {
+    let p = parse_sql("SELECT COUNT(*), COUNT(n), MIN(n), MAX(n) FROM events")?
+    let meta = statistics_fixture(.Int64, [36])
+    let scan = bind_scan(meta, p)?
+    let g = Groups.new(p)
+    let direct = Groups.new(p)
+    let col = bloodarrow.Column { values: [], valid: [] }
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let nulls: i64 = 0
+    for i in 0..36u64 {
+        let x = std.hash.mix64(i ^ seed).to_i64()
+        let valid = (x % 5) != 0
+        if valid {
+            lo = std.num.min(lo, x)
+            hi = std.num.max(hi, x)
+        } else { nulls += 1 }
+        col.values.push(x)
+        col.valid.push(valid)
+    }
+    set_stats(mut meta, 0, exact_bounds(.Int64, lo, hi, nulls))
+    aggregate_batch([col], 36, [], p, scan, mut direct)
+    assert try_statistics(meta, scan, p, mut g)
+    assert finish(move g.rows, p) == finish(move direct.rows, p)
+}

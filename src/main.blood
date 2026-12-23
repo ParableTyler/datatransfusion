@@ -4,8 +4,7 @@ priv fn usage() -> str {
     let text = "Usage: bloodfusion query DIR local|local:N|N|HOST:PORT,... 'SQL' [BYTES_PER_TASK]\n"
     text.push("       bloodfusion explain DIR N 'SQL' [BYTES_PER_TASK]\n")
     text.push("       bloodfusion worker DIR HOST:PORT\n")
-    text.push("       bloodfusion generate ROWS FILES\n")
-    text.push("       bloodfusion bench|clickbench|scale THREADS REPETITIONS")
+    text.push(BENCH_USAGE)
     text
 }
 
@@ -80,16 +79,9 @@ priv fn run(args: Vec<str>)
         let result = query(args[1], endpoints, width, args[3], budget)?
         let elapsed = std.sys.Clock.now() - start
         if !result.tsv.is_empty() { std.sys.Stdio.write_out("${result.tsv}\n")? }
-        std.sys.Stdio.eprintln("scans=${result.scans} partial_rows=${result.partial_rows} reducers=${result.reducers} elapsed_ns=$elapsed")
-    } else if args.len() == 3 && args[0] == "generate" {
-        generate(positive(args[1], 100_000_000_000)?, positive(args[2], 256)?)?
-    } else if args.len() == 3 && (args[0] == "bench" || args[0] == "clickbench" || args[0] == "scale") {
-        let count = positive(args[1], 64)?
-        let reps = positive(args[2], 100)?
-        let dir = if args[0] == "bench" { DATA_DIR } else { HITS_DIR }
-        let endpoints = cluster(dir, "$count", mut children)?
-        benchmark(dir, endpoints, reps, args[0] == "scale")?
-    } else {
+        let stages = "scan_ns=${result.scan_ns} partition_ns=${result.partition_ns} merge_ns=${result.merge_ns}"
+        std.sys.Stdio.eprintln("scans=${result.scans} partial_rows=${result.partial_rows} reducers=${result.reducers} $stages elapsed_ns=$elapsed")
+    } else if !benchmark_command(args, mut children)? {
         fail QueryError { message: usage() }
     }
 }

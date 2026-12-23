@@ -1,0 +1,26 @@
+namespace bloodfusion
+
+test "empty input keeps global aggregate identities and avoids all worker requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("empty-input-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_parquet("key", [1, 0, -1], "value", [91, 33, 8])
+        std.sys.Fs.write(tmp.join("one.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let projection = "SELECT COUNT(*), SUM(value), MIN(value), MAX(value), COUNT(DISTINCT key) FROM observations"
+        for clause in ["key > 4 AND key <= 4", "value > 9223372036854775807", "key = 1 AND key <> 1"] {
+            let sql = "$projection WHERE $clause"
+            let result = query(tmp.path(), [], 3, sql, 1)?
+            assert result.tsv == "0\tNULL\tNULL\tNULL\t0"
+            assert result.scans == 0 && result.reducers == 0
+            assert explain(tmp.path(), sql, 3, 1)?.contains("EmptyExec")
+            let rows = query(tmp.path(), [], 3, "SELECT key, COUNT(*) FROM observations WHERE $clause GROUP BY key", 1)?
+            assert rows.scans == 0 && rows.tsv.is_empty()
+        }
+        let none = query(tmp.path(), [], 3, "$projection LIMIT 0", 1)?
+        assert none.scans == 0 && none.tsv.is_empty()
+        assert (try query(tmp.path(), [], 3, "$projection WHERE missing < 2 AND missing > 3", 1)).is_err()
+        let simplified = physical_plan(tmp.path(), "$projection WHERE key > -4 AND key > 0 AND key < 2", 1, 1)?
+        let filters = simplified.tasks[0].stage.expressions.filters
+        assert filters.len() == 1 && filters[0].op == .Eq && filters[0].value == 1
+    }
+}

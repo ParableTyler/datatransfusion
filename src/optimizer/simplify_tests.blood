@@ -1,0 +1,98 @@
+namespace bloodfusion
+
+test "predicate simplification intersects bounds per column and removes redundant exclusions" {
+    let p = parse_sql("SELECT COUNT(*) FROM events WHERE z > 1 AND x <= 9 AND z >= 1 AND x < 9 AND x >= -1 AND x > -1 AND x != 0 AND x != 8 AND x != 1 AND x != 4 AND x <> 4 AND x != -2 AND z = 3 AND z = 3")?
+    let result = simplify_predicates(p.filters) ?? []
+    assert result.len() == 4
+    assert result[0].column == "x" && result[0].op == .Ge && result[0].value == 2
+    assert result[1].column == "x" && result[1].op == .Le && result[1].value == 7
+    assert result[2].column == "x" && result[2].op == .Ne && result[2].value == 4
+    assert result[3].column == "z" && result[3].op == .Eq && result[3].value == 3
+}
+
+test "predicate simplification proves impossible comparisons and exhausted ranges empty" {
+    for clause in [
+        "x = 2 AND x = 3", "x = 2 AND x <> 2", "x = 5 AND x < 5",
+        "x > 1 AND x < 2", "x > 9223372036854775807", "x < -9223372036854775808",
+        "y != 2 AND x >= -1 AND x <= 1 AND x != 1 AND x != -1 AND x != 0",
+        "x <= -9223372036854775808 AND x != -9223372036854775808",
+        "x >= 9223372036854775807 AND x != 9223372036854775807",
+    ] {
+        let p = parse_sql("SELECT COUNT(*) FROM events WHERE $clause")?
+        assert simplify_predicates(p.filters).is_none()
+    }
+}
+
+test "integer endpoints and excluded neighbors collapse to singletons without overflowing" {
+    let p = parse_sql("SELECT COUNT(*) FROM events WHERE a < -9223372036854775807 AND b > 9223372036854775806 AND c >= 1 AND c < 5 AND c <> 4 AND c <> 3 AND c <> 1")?
+    let result = simplify_predicates(p.filters) ?? []
+    assert result.len() == 3
+    assert result[0].column == "a" && result[0].op == .Eq && result[0].value == std.i64.MIN
+    assert result[1].column == "b" && result[1].op == .Eq && result[1].value == std.i64.MAX
+    assert result[2].column == "c" && result[2].op == .Eq && result[2].value == 2
+}
+
+test "full-domain bounds still reject NULL for every referenced column" {
+    assert simplify_predicates([]).is_some()
+    let p = parse_sql("SELECT COUNT(*) FROM events WHERE x >= -9223372036854775808 AND x <= 9223372036854775807 AND y <= 9223372036854775807")?
+    let result = simplify_predicates(p.filters) ?? []
+    assert result.len() == 2
+    assert !where_accepts(result, .None, .Some(1))
+    assert !where_accepts(result, .Some(1), .None)
+    assert where_accepts(result, .Some(std.i64.MIN), .Some(std.i64.MAX))
+}
+
+// Evaluate WHERE directly, independently of the optimizer's interval logic.
+// A missing column is represented by NULL just as in bind_scan.
+priv fn where_accepts(filters: Vec<Filter>, x: Option<i64>, y: Option<i64>) -> bool {
+    for f in filters {
+        let value = if f.column == "x" { x } else { y }
+        let .Some(n) = value else { return false }
+        let pass = match f.op {
+            .Eq => n == f.value, .Ne => n != f.value, .Lt => n < f.value,
+            .Le => n <= f.value, .Gt => n > f.value, .Ge => n >= f.value,
+        }
+        if !pass { return false }
+    }
+    true
+}
+
+test "simplified AND agrees with nullable WHERE across signed comparison boundaries" (seed: u64) {
+    let ops: Vec<Compare> = [.Lt, .Le, .Gt, .Ge, .Eq, .Ne]
+    for trial in 0..32 {
+        let filters: Vec<Filter> = []
+        let probes: Vec<Option<i64>> = [.None, .Some(std.i64.MIN), .Some(std.i64.MAX)]
+        for i in 0..(trial % 9) {
+            let h = std.hash.mix64(std.hash.mix64(seed) ^ (trial * 11 + i))
+            let op = ops[h % ops.len()]
+            let column = if h % 16 < 8 { "x" } else { "y" }
+            let r = std.hash.mix64(h)
+            let value = match r % 8 {
+                0 => std.i64.MIN,
+                1 => std.i64.MAX,
+                2 => r.to_i64(),
+                _ => (r % 7).to_i64() - 3,
+            }
+            filters.push(Filter { column, op, value })
+            // Integer comparison truth changes only at a literal or its neighbor.
+            probes.push(.Some(value))
+            if value != std.i64.MIN { probes.push(.Some(value - 1)) }
+            if value != std.i64.MAX { probes.push(.Some(value + 1)) }
+        }
+        let reduced = simplify_predicates(filters)
+        let found = false
+        for x in probes {
+            for y in probes {
+                let want = where_accepts(filters, x, y)
+                if want { found = true }
+                let got = match reduced {
+                    .Some(output) => where_accepts(output, x, y),
+                    .None => false,
+                }
+                assert got == want
+            }
+        }
+        assert reduced.is_some() == found
+        if reduced is .Some(output) { assert output.len() <= filters.len() }
+    }
+}

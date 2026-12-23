@@ -1,0 +1,100 @@
+namespace bloodfusion
+
+// The payload marks a row's identity even when its entire ORDER BY key ties.
+priv fn merge_fixture(key: Option<i64>, value: Cell, id: i64) -> Row {
+    Row { key, cells: [value], distinct: [id, -id] }
+}
+
+test "sort preserving merge handles empty runs, one run, and zero fetch" {
+    let plan = parse_sql("SELECT k, SUM(x) AS s FROM events GROUP BY k ORDER BY s LIMIT 0")?
+    let run: Vec<Row> = [merge_fixture(.Some(0), Cell.of(-4), 1), merge_fixture(.None, Cell.of(3), 2)]
+    assert merge_sorted([run.clone()], plan).is_empty()
+    plan.limit = 1
+    assert merge_sorted([], plan).is_empty()
+    assert merge_sorted([[], [], []], plan).is_empty()
+    let one = merge_sorted([run.clone()], plan)
+    assert one.len() == 1 && one[0].distinct == [1, -1]
+    plan.limit = std.u64.MAX
+    let sparse = merge_sorted([[], [], run, [], []], plan)
+    assert sparse.len() == 2 && sparse[0].key == .Some(0) && sparse[1].key.is_none()
+}
+
+test "equal rows preserve partition and row order through a fetch boundary" {
+    let plan = parse_sql("SELECT k, SUM(x) AS s FROM events GROUP BY k ORDER BY s DESC LIMIT 5")?
+    let partitions: Vec<Vec<Row>> = []
+    for i in 0..5 {
+        let run: Vec<Row> = []
+        for j in 0..2 {
+            let id = (i * 2 + j).to_i64()
+            run.push(merge_fixture(.Some(10 - id), Cell.of(7), id))
+        }
+        partitions.push(move run)
+    }
+    let rows = merge_sorted(move partitions, plan)
+    assert rows.len() == 5
+    for i in 0..rows.len() { assert rows[i].distinct[0] == i.to_i64() }
+}
+
+test "sort preserving merge orders signed 128-bit sums and NULLs across runs" {
+    let plan = parse_sql("SELECT k, SUM(x) AS s FROM events GROUP BY k ORDER BY s DESC, k")?
+    let above = Cell { valid: true, hi: 1, lo: 1 }
+    let below = Cell { valid: true, hi: -2, lo: std.u64.MAX }
+    let rows = merge_sorted([
+        [merge_fixture(.None, above, 1), merge_fixture(.Some(-7), Cell.of(-1), 2)],
+        [merge_fixture(.Some(1), Cell { valid: false }, 3), merge_fixture(.Some(2), below, 4)],
+        [merge_fixture(.Some(-1), above, 5), merge_fixture(.Some(0), Cell.of(std.i64.MAX), 6)],
+    ], plan)
+    let ids: Vec<i64> = []
+    for row in rows { ids.push(row.distinct[0]) }
+    assert ids == [3, 5, 1, 6, 2, 4]
+}
+
+// Independent reference: sort all input ordinals by key, then by their
+// position in the concatenation. Only the tested path truncates each run.
+test "sort preserving merge matches a stable full sort on uneven partitions" (seed: u64) {
+    for order in ["s DESC, k", "k DESC, s ASC", "s", "k, s DESC"] {
+        let plan = parse_sql("SELECT k, SUM(x) AS s FROM events GROUP BY k ORDER BY $order")?
+        let parts: Vec<Vec<Row>> = []
+        let all: Vec<Row> = []
+        let indices: Vec<u64> = []
+        for p in 0..(2 + seed % 9) {
+            let run: Vec<Row> = []
+            for j in 0..(std.hash.mix64(seed ^ p) % 13) {
+                let n = std.hash.mix64(17 * p + j + seed)
+                let key: Option<i64> = if n % 4 == 0 { .None } else { .Some((n % 7).to_i64() - 3) }
+                let value = if n % 5 == 0 { Cell { valid: false } }
+                    else { Cell.of((n % 9).to_i64() - 4) }
+                run.push(merge_fixture(key, value, (17 * p + j).to_i64()))
+            }
+            run.sort_by { a, b => compare_rows(a, b, plan) }
+            for row in run {
+                indices.push(all.len())
+                all.push(row.clone())
+            }
+            parts.push(move run)
+        }
+        indices.sort_by { i, j =>
+            match compare_rows(all[i], all[j], plan) {
+                .Equal => i.cmp(j),
+                ord => ord,
+            }
+        }
+        for fetch in [0u64, 1, 3, 8, all.len() / 2, all.len(), std.u64.MAX] {
+            plan.limit = fetch
+            let inputs = parts.clone()
+            for run in mut inputs {
+                if run.len() > fetch { run.truncate(fetch) }
+            }
+            let rows = merge_sorted(move inputs, plan)
+            assert rows.len() == std.num.min(indices.len(), fetch)
+            for i in 0..rows.len() {
+                let want = all[indices[i]]
+                assert rows[i].distinct == want.distinct
+                assert rows[i].key == want.key
+                assert rows[i].cells[0].valid == want.cells[0].valid
+                assert rows[i].cells[0].hi == want.cells[0].hi
+                assert rows[i].cells[0].lo == want.cells[0].lo
+            }
+        }
+    }
+}

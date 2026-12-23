@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Apache DataFusion 55.3.0, datafusion-optimizer's
+// simplify_expressions/simplify_predicates.rs and datafusion-expr-common's
+// interval_arithmetic.rs (Interval::intersect and satisfy_greater).
+namespace bloodfusion
+
+// The SQL subset is a conjunction of column-to-i64 comparisons. Group by
+// column as in DataFusion, sorting indices to avoid copying input expressions.
+// None means no row can pass WHERE, including rows with NULL values.
+priv fn simplify_predicates(filters: Vec<Filter>) -> Option<Vec<Filter>> {
+    let indices = Vec.with_capacity<u64>(filters.len())
+    for i in 0..filters.len() { indices.push(i) }
+    indices.sort_by { a, b => filters[a].column.cmp(filters[b].column) }
+
+    let out: Vec<Filter> = []
+    let start = 0u64
+    while start < indices.len() {
+        let end = start + 1
+        while end < indices.len() && filters[indices[end]].column == filters[indices[start]].column {
+            end += 1
+        }
+        if !simplify_column(filters, indices[start..end], mut out) { return .None }
+        start = end
+    }
+    .Some(move out)
+}
+
+// Intersect closed intervals. Strict comparisons must have a successor or
+// predecessor in the current interval before we can increment or decrement.
+priv fn simplify_column(filters: Vec<Filter>, indices: [u64], mut out: Vec<Filter>) -> bool {
+    let lower = std.i64.MIN
+    let upper = std.i64.MAX
+    let excluded = Set.new<i64>()
+    for i in indices {
+        let v = filters[i].value
+        match filters[i].op {
+            .Eq => {
+                if v < lower || v > upper { return false }
+                lower = v
+                upper = v
+            }
+            .Ge => lower = std.num.max(lower, v),
+            .Le => upper = std.num.min(upper, v),
+            .Gt => {
+                if v >= upper { return false }
+                lower = std.num.max(lower, v + 1)
+            }
+            .Lt => {
+                if v <= lower { return false }
+                upper = std.num.min(upper, v - 1)
+            }
+            .Ne => { let _ = excluded.insert(v) }
+        }
+        if lower > upper { return false }
+    }
+
+    // For integers, <> removes an endpoint or leaves a hole in the interval.
+    // Only step past excluded values, regardless of the interval's width.
+    while lower < upper && excluded.contains(lower) { lower += 1 }
+    while lower < upper && excluded.contains(upper) { upper -= 1 }
+    let column = filters[indices[0]].column
+    if lower == upper {
+        if excluded.contains(lower) { return false }
+        out.push(Filter { column: column.clone(), op: .Eq, value: lower })
+        return true
+    }
+
+    let before = out.len()
+    if lower != std.i64.MIN { out.push(Filter { column: column.clone(), op: .Ge, value: lower }) }
+    if upper != std.i64.MAX { out.push(Filter { column: column.clone(), op: .Le, value: upper }) }
+    for v in excluded.items_view() {
+        if lower < v && v < upper { out.push(Filter { column: column.clone(), op: .Ne, value: v }) }
+    }
+    // Even the full integer domain excludes NULL and missing file columns.
+    if out.len() == before { out.push(Filter { column: column.clone(), op: .Ge, value: std.i64.MIN }) }
+    true
+}

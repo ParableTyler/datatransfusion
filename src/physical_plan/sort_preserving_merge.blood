@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of Apache DataFusion 55.3.0, datafusion/physical-plan/src/sorts/
+// merge.rs (is_gt, init_loser_tree, update_loser_tree). Use the stable
+// SortPreservingMergeExec mode, with_round_robin_repartition(false).
+// Each cursor addresses an in-memory run of Rows in place of an Arrow stream.
+namespace bloodfusion
+
+priv fn cursor_is_gt(parts: Vec<Vec<Row>>, cursors: Vec<u64>, a: u64, b: u64, plan: Plan) -> bool {
+    if cursors[a] == parts[a].len() { return true }
+    if cursors[b] == parts[b].len() { return false }
+    match compare_rows(parts[a][cursors[a]], parts[b][cursors[b]], plan) {
+        .Greater => true,
+        .Less => false,
+        .Equal => a > b,
+    }
+}
+
+// Slot zero holds the winner. Other slots remember the loser of each
+// comparison, so advancing one cursor only replays its path to the root.
+// During initialization an empty slot waits for its second contender.
+priv fn replay_cursor(mut tree: Vec<u64>, parts: Vec<Vec<Row>>, cursors: Vec<u64>, p: u64, plan: Plan) {
+    let winner = p
+    let node = (tree.len() + p) / 2
+    while node != 0 && tree[node] != std.u64.MAX {
+        let challenger = tree[node]
+        if cursor_is_gt(parts, cursors, winner, challenger, plan) {
+            tree[node] = winner
+            winner = challenger
+        }
+        node /= 2
+    }
+    tree[node] = winner
+}
+
+// Each reducer supplies a sorted run, optionally already truncated to LIMIT.
+priv fn merge_sorted(move partitions: Vec<Vec<Row>>, plan: Plan) -> Vec<Row> {
+    let n = partitions.len()
+    if n == 0 || plan.limit == 0 { return [] }
+    if n == 1 {
+        let rows = std.mem.replace(mut partitions[0], [])
+        if rows.len() > plan.limit { rows.truncate(plan.limit) }
+        return move rows
+    }
+    let total = 0u64
+    let cursors: Vec<u64> = Vec.filled(n, 0)
+    let tree = Vec.filled(n, std.u64.MAX)
+    for p in 0..n {
+        total += partitions[p].len()
+        replay_cursor(mut tree, partitions, cursors, p, plan)
+    }
+    let keep = std.num.min(total, plan.limit)
+    let rows = Vec.with_capacity<Row>(keep)
+    while rows.len() < keep {
+        let p = tree[0]
+        let i = cursors[p]
+        // Move both variable-sized buffers out of the run without cloning.
+        rows.push(std.mem.replace(mut partitions[p][i], Row { key: .None, cells: [] }))
+        if rows.len() == keep { break }
+        cursors[p] += 1
+        replay_cursor(mut tree, partitions, cursors, p, plan)
+    }
+    rows
+}

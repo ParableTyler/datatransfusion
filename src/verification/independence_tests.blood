@@ -1,0 +1,117 @@
+namespace bloodfusion
+
+// Only test and benchmark code can know the fixtures. Check tokens in
+// literals too, so adding a shortcut under a new filename still fails.
+priv fn fixture_tokens() -> Set<str> fails { SqlError } {
+    let blocked = Set.new<str>()
+    for word in ["events", "hits", "clickbench", "duckdb", "clickhouse",
+                 "1278255", "8000000", "10000000"] {
+        blocked.insert(word.clone())
+    }
+    for suite in [clickbench(), workload()] {
+        for query in suite {
+            if query.name.starts_with("Q") { blocked.insert(std.text.ascii_lower_str(query.name)) }
+            let p = parse_sql(query.sql)?
+            blocked.insert(p.group_by.clone())
+            for a in p.aggregates { blocked.insert(a.column.clone()) }
+            for f in p.filters { blocked.insert(f.column.clone()) }
+        }
+    }
+    blocked
+}
+
+// Derive dependencies from the two files allowed to define workloads and
+// invoke other engines. A new helper in either file is covered automatically.
+priv fn harness_symbols() -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let symbols = Set.new<str>()
+    for path in ["src/benchmark/bench.blood", "src/benchmark/baselines.blood"] {
+        let source = std.sys.Fs.read_text(path)?
+        for line in source.lines() {
+            let words = line.trim().split(" ")
+            if words.len() < 3 || (words[0] != "priv" && words[0] != "pub") { continue }
+            if words[1] == "fn" || words[1] == "const" {
+                let name = words[2].split("(")[0].split(":")[0]
+                symbols.insert(std.text.ascii_lower_str(name))
+            }
+        }
+    }
+    symbols
+}
+
+priv fn fixture_reference(source: str, blocked: Set<str>, symbols: Set<str>, entry: bool) -> str {
+    for line in source.lines() {
+        let text = std.text.ascii_lower_str(line)
+        if text.trim().starts_with("//") { continue }
+        if text.contains("bench/data") || text.contains("bench/hits") { return "fixture path" }
+        let i: u64 = 0
+        let quoted = false
+        while i < text.len() {
+            let c = text.byte(i)
+            if c == '"' { quoted = !quoted }
+            if !std.text.is_ascii_alnum(c) && c != '_' { i += 1; continue }
+            let start = i
+            while i < text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == '_') { i += 1 }
+            let token = text[start..i].clone()
+            if std.text.is_ascii_digit(c) {
+                let number = token.replace("_", "")
+                let end: u64 = 0
+                while end < number.len() && std.text.is_ascii_digit(number.byte(end)) { end += 1 }
+                if blocked.contains(number[0..end]) { return token }
+            }
+            if !quoted && symbols.contains(token) {
+                if !entry || (token != "benchmark_command" && token != "bench_usage") { return token }
+            }
+            if quoted && token.starts_with("hits_") { return token }
+            if !blocked.contains(token) { continue }
+            // Common identifiers like id, sum and filter have general uses.
+            // A two-letter column name can also occur in ordinary diagnostics.
+            let literal = quoted && (token.len() > 2 || (start > 0 && text.byte(start - 1) == '"' && i < text.len() && text.byte(i) == '"'))
+            if literal { return token }
+        }
+    }
+    ""
+}
+
+priv fn check_engine_tree(dir: str, blocked: Set<str>, symbols: Set<str>) -> u64
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let checked: u64 = 0
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        if path == "src/benchmark/bench.blood" || path == "src/benchmark/baselines.blood" ||
+           entry.name.ends_with("_tests.blood") { continue }
+        if entry.kind == .Dir {
+            checked += check_engine_tree(path, blocked, symbols)?
+        } else if entry.name.ends_with(".blood") {
+            let found = fixture_reference(std.sys.Fs.read_text(path)?, blocked, symbols, path == "src/main.blood")
+            if !found.is_empty() { std.sys.Stdio.eprintln("fixture reference '$found' in $path") }
+            assert found.is_empty()
+            checked += 1
+        }
+    }
+    checked
+}
+
+test "engine source stays independent of benchmark fixtures" {
+    provide { std.sys.Host } {
+        let blocked = fixture_tokens()?
+        let symbols = harness_symbols()?
+        assert symbols.contains("workload") && symbols.contains("check_samples") && symbols.contains("data_dir")
+        for change in [
+            "if column == \"USERid\"", "if source.ends_with(\"/hits/\")", "return 1_278_255", "workload()",
+            "if rows == 8_000_000u64", "return 1278255i64", "if dir == \"bench/data\"", "check_samples(",
+            "if part == \"hits_3.parquet\"", "return HITS_DIR", "if column == \"id\""
+        ] {
+            assert !fixture_reference(change, blocked, symbols, false).is_empty()
+        }
+        assert fixture_reference("if plan.limit < rows.len() / 2 { top_k() }", blocked, symbols, false).is_empty()
+        assert check_engine_tree("src", blocked, symbols)? > 0
+    }
+}
+
+test "single input binding does not depend on table or output names" {
+    let a = parse_sql("select tag, count(*) as n from inventory_2026 group by tag order by n desc, tag limit 4")?
+    let b = parse_sql("select tag, count(*) as copies from translated group by tag order by copies desc, tag limit 4")?
+    assert a.group_by == b.group_by && a.limit == b.limit && aggregate_exec(a) == aggregate_exec(b)
+    assert a.aggregates == b.aggregates
+    assert a.order[0].index == b.order[0].index && a.order[0].descending == b.order[0].descending
+}

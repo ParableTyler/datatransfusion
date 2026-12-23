@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Apache DataFusion 55.3.0, physical-optimizer/src/aggregate_statistics.rs,
+// functions-aggregate/src/{count,min_max}.rs and datasource-parquet/src/metadata.rs.
+namespace bloodfusion
+
+// Require a flat signed column with consistent physical and logical types.
+// ConvertedType INT_8/16/32 use INT32 storage and INT_64 uses INT64.
+priv fn statistics_column(meta: parquet.FileMetaData, col: u64) -> bool {
+    if col >= meta.leaves.len() || col + 1 >= meta.schema.len() { return false }
+    let leaf = meta.leaves[col]
+    let field = meta.schema[col + 1]
+    if leaf.col_index != col || leaf.name != field.name || leaf.repetition == .Repeated ||
+       field.repetition != .Some(leaf.repetition) || field.phys_type != .Some(leaf.phys_type) ||
+       leaf.is_unsigned || leaf.is_non_lex_bytes || field.is_unsigned || field.is_non_lex_bytes ||
+       field.scale.is_some() || field.precision.is_some() { return false }
+    if field.converted_type is .Some(t) {
+        return (leaf.phys_type == .Int32 && t >= 15 && t <= 17) || (leaf.phys_type == .Int64 && t == 18)
+    }
+    leaf.phys_type == .Int32 || leaf.phys_type == .Int64
+}
+
+priv fn signed_bound(bytes: [u8], field: parquet.SchemaElement) -> Option<i64> {
+    if field.phys_type == .Some(.Int64) && bytes.len() == 8 {
+        return .Some(std.bytes.load_i64_le(bytes, 0))
+    }
+    if field.phys_type != .Some(.Int32) || bytes.len() != 4 { return .None }
+    let value = std.bytes.load_i32_le(bytes, 0).to_i64()
+    if field.converted_type == .Some(15) && (value < -128 || value > 127) { return .None }
+    if field.converted_type == .Some(16) && (value < -32768 || value > 32767) { return .None }
+    .Some(value)
+}
+
+// A pruning bound need not occur in the input. Require an explicitly exact
+// modern bound for the requested extremum, never the deprecated min/max.
+priv fn exact_extreme(stats: parquet.Statistics, field: parquet.SchemaElement, kind: AggKind) -> Option<i64> {
+    let lo: Option<i64> = .None
+    let hi: Option<i64> = .None
+    if stats.has_min_value {
+        lo = signed_bound(stats.min_value, field)
+        if lo.is_none() { return .None }
+    }
+    if stats.has_max_value {
+        hi = signed_bound(stats.max_value, field)
+        if hi.is_none() { return .None }
+    }
+    if lo is .Some(a) {
+        if hi is .Some(b) {
+            if a > b { return .None }
+        }
+    }
+    if kind == .Min && stats.is_min_value_exact == .Some(true) { return lo }
+    if kind == .Max && stats.is_max_value_exact == .Some(true) { return hi }
+    .None
+}
+
+priv fn fold_statistics(meta: parquet.FileMetaData, col: u64, kind: AggKind, mut cell: Cell) -> bool {
+    if !statistics_column(meta, col) { return false }
+    let leaf = meta.leaves[col]
+    for group in meta.row_groups {
+        if group.num_rows == 0 { continue }
+        if col >= group.columns.len() || group.columns[col].file_path.is_some() { return false }
+        let .Some(chunk) = group.columns[col].meta_data else { return false }
+        if chunk.phys_type != leaf.phys_type || chunk.num_values != group.num_rows ||
+           chunk.path_in_schema.len() != 1 || chunk.path_in_schema[0] != leaf.name { return false }
+        let stats = chunk.statistics ?? parquet.Statistics.empty()
+        let nulls = stats.null_count
+        if leaf.repetition == .Required && nulls.is_none() { nulls = .Some(0) }
+        if nulls is .Some(n) {
+            if n < 0 || n > group.num_rows || (leaf.repetition == .Required && n != 0) { return false }
+            if n == group.num_rows {
+                if stats.has_min_value || stats.has_max_value || stats.has_legacy_min || stats.has_legacy_max {
+                    return false
+                }
+                continue
+            }
+        }
+        if kind == .Count {
+            let .Some(n) = nulls else { return false }
+            combine(mut cell, Cell.of(group.num_rows - n), .Count)
+        } else {
+            if !leaf.has_type_defined_order { return false }
+            let .Some(value) = exact_extreme(stats, meta.schema[col + 1], kind) else { return false }
+            combine(mut cell, Cell.of(value), kind)
+        }
+    }
+    true
+}
+
+// AggregateStatistics replaces an entire unfiltered scalar aggregate only
+// when every expression is exact. Stage the result separately so falling
+// back to a page scan cannot double-count earlier groups or expressions.
+priv fn try_statistics(meta: parquet.FileMetaData, scan: Scan, plan: Plan, mut g: Groups) -> bool {
+    if !plan.group_by.is_empty() || !plan.filters.is_empty() || scan.excluded ||
+       !scan.predicates.is_empty() || !scan.filters.is_empty() || plan.aggregates.is_empty() ||
+       scan.aggregates.len() != plan.aggregates.len() || g.rows.len() != 1 ||
+       g.rows[0].cells.len() != plan.aggregates.len() || meta.num_rows < 0 { return false }
+    for a in plan.aggregates {
+        if a.kind != .Count && a.kind != .Min && a.kind != .Max { return false }
+    }
+    let remaining = meta.num_rows
+    for group in meta.row_groups {
+        if group.num_rows < 0 || group.num_rows > remaining || group.num_rows.to_u64() > parquet.MAX_RG_ROWS {
+            return false
+        }
+        remaining -= group.num_rows
+    }
+    if remaining != 0 { return false }
+    let cells = g.rows[0].cells.clone()
+    for j in 0..plan.aggregates.len() {
+        let a = plan.aggregates[j]
+        let slot = scan.aggregates[j]
+        if a.column.is_empty() {
+            if a.kind != .Count || slot != std.u64.MAX { return false }
+            combine(mut cells[j], Cell.of(meta.num_rows), .Count)
+        } else {
+            if slot >= scan.projection.len() { return false }
+            let col = scan.projection[slot]
+            // Schema evolution supplies NULL for a field absent in this file.
+            if col != MISSING && !fold_statistics(meta, col, a.kind, mut cells[j]) { return false }
+        }
+    }
+    g.rows[0].cells = move cells
+    true
+}

@@ -97,6 +97,7 @@ priv fn scan_parquet(file: [u8], plan: Plan, mut g: Groups) fails { parquet.Erro
     let meta = parquet.read_metadata_slice(file)?
     let scan = bind_scan(meta, plan)?
     if scan.excluded { return }
+    if try_statistics(meta, scan, plan, mut g) { return }
     if g.operator == .PushedSum {
         pushed_aggregate(file, meta, scan, plan, mut g)?
         return

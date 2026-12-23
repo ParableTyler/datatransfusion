@@ -2,38 +2,6 @@ namespace bloodfusion
 
 pub struct SqlError { pub message: str }
 
-@derive(Copy, Eq, Show)
-pub enum AggKind { Count, DistinctCount, Sum, Min, Max }
-
-@derive(Eq)
-pub struct Aggregate {
-    pub kind: AggKind
-    pub column: str // Empty only for COUNT(*).
-}
-
-@derive(Copy, Eq, Show)
-pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge }
-
-pub struct Filter {
-    pub column: str
-    pub op: Compare
-    pub value: i64
-}
-
-@derive(Copy)
-pub struct SortKey {
-    pub index: u64 // Zero-based position in the SELECT list.
-    pub descending: bool
-}
-
-pub struct Plan {
-    pub group_by: str // Empty for a global aggregate.
-    pub aggregates: Vec<Aggregate>
-    pub filters: Vec<Filter>
-    pub order: Vec<SortKey>
-    pub limit: u64
-}
-
 priv struct SqlParser {
     tokens: Vec<str>
     pos: u64 = 0
@@ -85,12 +53,7 @@ priv fn SqlParser.take(mut p: SqlParser) -> str fails { SqlError } {
 
 priv fn SqlParser.identifier(mut p: SqlParser) -> str fails { SqlError } {
     let name = p.take()?
-    let reserved = match name {
-        "select" | "from" | "as" | "where" | "and" | "or" | "group" | "by" |
-        "order" | "asc" | "desc" | "limit" | "distinct" | "null" => true
-        _ => false
-    }
-    if reserved || !(std.text.is_ascii_alpha(name.byte(0)) || name.byte(0) == '_') {
+    if !valid_identifier(name) {
         fail SqlError { message: "expected identifier, found '$name'" }
     }
     name
@@ -146,7 +109,7 @@ priv fn SqlParser.order_index(mut p: SqlParser, names: Map<str, u64>, plan: Plan
     }
 }
 
-/// Parse a single aggregate query on events. All unquoted identifiers fold to ASCII lowercase.
+/// Parse a single aggregate query over the supplied input directory. All unquoted identifiers fold to ASCII lowercase.
 pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
     let p = SqlParser { tokens: sql_tokens(sql)? }
     let plan = Plan { group_by: "", aggregates: [], filters: [], order: [], limit: std.u64.MAX }
@@ -175,7 +138,7 @@ pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
         if !p.consume(",") { break }
     }
     p.expect("from")?
-    if !p.consume("hits") { p.expect("events")? }
+    let _ = p.identifier()? // The caller supplies the only relation. Its name is local to the query.
     if p.consume("where") {
         loop {
             plan.filters.push(p.filter()?)

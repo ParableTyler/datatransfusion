@@ -1,9 +1,9 @@
 namespace bloodfusion
 
-// Version 2 uses little-endian integers inside the TCP frame. Strings are
+// Version 3 uses little-endian integers inside the TCP frame. Strings are
 // u32-length UTF-8. Both message types end with a rectangular row block.
-priv const TASK_HEADER: str = "BFT\x02"
-priv const REPLY_HEADER: str = "BFR\x02"
+priv const TASK_HEADER: str = "BFT\x03"
+priv const REPLY_HEADER: str = "BFR\x03"
 
 priv fn put_text(mut out: std.bytes.Bytes, s: str) {
     out.push_u32_le(s.len().to_u32())
@@ -122,13 +122,11 @@ priv fn take_counts(mut r: std.bytes.Reader) -> Vec<Frequency> fails { RpcError 
 }
 
 priv fn encode_task(t: Task) -> std.bytes.Bytes {
-    let size = TASK_HEADER.len() + 2 + 4 + t.sql.len() + 4 + 4 + 17 * t.counts.len() + row_block_bytes(t.rows)
+    let size = TASK_HEADER.len() + plan_bytes(t.stage) + 4 + 4 + 17 * t.counts.len() + row_block_bytes(t.rows)
     for file in t.files { size += 12 + file.name.len() }
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_str(TASK_HEADER)
-    out.push_byte(if t.reduce { 1 } else { 0 })
-    out.push_byte(if t.single { 1 } else { 0 })
-    put_text(mut out, t.sql)
+    put_plan(mut out, t.stage)
     out.push_u32_le(t.files.len().to_u32())
     for file in t.files {
         put_text(mut out, file.name)
@@ -143,9 +141,7 @@ priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     check_frame_size(bytes.len())?
     if !std.bytes.starts_with(bytes, TASK_HEADER) { fail RpcError { message: "unsupported task format" } }
     let r = std.bytes.Reader.new(bytes[TASK_HEADER.len()..bytes.len()])
-    let .Some(reduce) = r.bool() else { fail RpcError { message: "invalid task kind" } }
-    let .Some(single) = r.bool() else { fail RpcError { message: "invalid single partition flag" } }
-    let sql = take_text(mut r)?
+    let stage = take_plan(mut r)?
     let .Some(n) = r.u32_le() else { fail RpcError { message: "missing file count" } }
     // Even an empty file name requires a 4-byte length and 8-byte file size.
     if n.to_u64() > r.remaining() / 12 { fail RpcError { message: "invalid file count" } }
@@ -157,7 +153,7 @@ priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     }
     let counts = take_counts(mut r)?
     let rows = take_rows(mut r)?
-    let task = Task { sql, reduce, single, files, rows, counts }
+    let task = Task { stage, files, rows, counts }
     if !valid_task_shape(task) { fail RpcError { message: "invalid task shape" } }
     task
 }

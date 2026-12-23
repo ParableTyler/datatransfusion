@@ -1,0 +1,117 @@
+// Adapted from datafusion-distributed 6.0.0, src/codec/physical_plan.rs.
+// BloodFusion's stage and physical expressions use the task frame's version
+// and an explicit tag table, independent of the in-memory enum layout.
+namespace bloodfusion
+
+priv fn plan_bytes(stage: StagePlan) -> u64 {
+    let p = stage.expressions
+    // Mode, operator, group column, three vector lengths, sort keys, limit.
+    let size = 2 + 4 + p.group_by.len() + 12 + 9 * p.order.len() + 8
+    for a in p.aggregates { size += 5 + a.column.len() }
+    for f in p.filters { size += 13 + f.column.len() }
+    size
+}
+
+priv fn put_plan(mut out: std.bytes.Bytes, stage: StagePlan) {
+    out.push_byte(match stage.mode {
+        .Partial => 0, .FinalPartitioned => 1, .Single => 2
+    })
+    out.push_byte(match stage.operator {
+        .PushedSum => 0, .ScalarAggregate => 1, .GroupedCount => 2, .HashAggregate => 3
+    })
+    let p = stage.expressions
+    put_text(mut out, p.group_by)
+    out.push_u32_le(p.aggregates.len().to_u32())
+    for a in p.aggregates {
+        out.push_byte(match a.kind {
+            .Count => 0, .DistinctCount => 1, .Sum => 2, .Min => 3, .Max => 4
+        })
+        put_text(mut out, a.column)
+    }
+    out.push_u32_le(p.filters.len().to_u32())
+    for f in p.filters {
+        out.push_byte(match f.op {
+            .Eq => 0, .Ne => 1, .Lt => 2, .Le => 3, .Gt => 4, .Ge => 5
+        })
+        put_text(mut out, f.column)
+        out.push_u64_le(f.value.to_u64())
+    }
+    out.push_u32_le(p.order.len().to_u32())
+    for key in p.order {
+        out.push_u64_le(key.index)
+        out.push_byte(if key.descending { 1 } else { 0 })
+    }
+    out.push_u64_le(p.limit)
+}
+
+// Never reserve a vector on the strength of an untrusted count. Bound it
+// against the frame, then append each expression only after validating it.
+priv fn expression_count(mut r: std.bytes.Reader, min_bytes: u64) -> u64 fails { RpcError } {
+    let .Some(n) = r.u32_le() else { fail RpcError { message: "missing expression count" } }
+    if n.to_u64() > r.remaining() / min_bytes { fail RpcError { message: "invalid expression count" } }
+    n.to_u64()
+}
+
+// The empty string describes a global group or COUNT(*). All other names
+// are the canonical, lower-case unquoted identifiers produced by the planner.
+priv fn plan_column(mut r: std.bytes.Reader, allow_empty: bool) -> str fails { RpcError } {
+    let name = take_text(mut r)?
+    if name.is_empty() && allow_empty { return name }
+    if !valid_identifier(name) { fail RpcError { message: "invalid column name" } }
+    name
+}
+
+priv fn take_plan(mut r: std.bytes.Reader) -> StagePlan fails { RpcError } {
+    let mode: AggregateMode = match r.u8() {
+        .Some(0) => .Partial, .Some(1) => .FinalPartitioned, .Some(2) => .Single
+        _ => fail RpcError { message: "invalid aggregate mode" }
+    }
+    let operator: AggregateExec = match r.u8() {
+        .Some(0) => .PushedSum, .Some(1) => .ScalarAggregate
+        .Some(2) => .GroupedCount, .Some(3) => .HashAggregate
+        _ => fail RpcError { message: "invalid aggregate operator" }
+    }
+    let group_by = plan_column(mut r, true)?
+    let n = expression_count(mut r, 5)?
+    if n == 0 { fail RpcError { message: "empty aggregate projection" } }
+    let aggregates: Vec<Aggregate> = []
+    let distinct = false
+    for _ in 0..n {
+        let kind: AggKind = match r.u8() {
+            .Some(0) => .Count, .Some(1) => .DistinctCount, .Some(2) => .Sum
+            .Some(3) => .Min, .Some(4) => .Max
+            _ => fail RpcError { message: "invalid aggregate expression" }
+        }
+        if kind == .DistinctCount {
+            if distinct { fail RpcError { message: "multiple distinct aggregates" } }
+            distinct = true
+        }
+        aggregates.push(Aggregate { kind, column: plan_column(mut r, kind == .Count)? })
+    }
+    let filters: Vec<Filter> = []
+    let predicates = expression_count(mut r, 14)?
+    for _ in 0..predicates {
+        let op: Compare = match r.u8() {
+            .Some(0) => .Eq, .Some(1) => .Ne, .Some(2) => .Lt
+            .Some(3) => .Le, .Some(4) => .Gt, .Some(5) => .Ge
+            _ => fail RpcError { message: "invalid comparison" }
+        }
+        let column = plan_column(mut r, false)?
+        let .Some(value) = r.i64_le() else { fail RpcError { message: "missing filter value" } }
+        filters.push(Filter { column, op, value })
+    }
+    let width = if group_by.is_empty() { n } else { n + 1 }
+    let order: Vec<SortKey> = []
+    let keys = expression_count(mut r, 9)?
+    for _ in 0..keys {
+        let .Some(index) = r.u64_le() else { fail RpcError { message: "missing sort index" } }
+        if index >= width { fail RpcError { message: "sort index outside projection" } }
+        let .Some(descending) = r.bool() else { fail RpcError { message: "invalid sort direction" } }
+        order.push(SortKey { index, descending })
+    }
+    let .Some(limit) = r.u64_le() else { fail RpcError { message: "missing limit" } }
+    let expressions = Plan { group_by, aggregates, filters, order, limit }
+    let stage = StagePlan { mode, operator, expressions }
+    if !valid_stage(stage) { fail RpcError { message: "inconsistent aggregate stage" } }
+    stage
+}

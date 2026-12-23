@@ -129,3 +129,20 @@ test "selector intersections agree with elementwise AND" (seed: u64) {
     plan.select(0, b)?
     assert plan.selected_rows(0) == expected
 }
+
+test "unordered bounds and contradictory null counts cannot drop or admit rows" {
+    let meta = plan_fixture(.Int64, [3])
+    plan_bounds(mut meta, 0, 6, 8, .Some(0))
+    meta.leaves[0].has_type_defined_order = false
+    for op in [parquet.CmpOp.Ge, parquet.CmpOp.Lt] {
+        let access = access_plan(meta, [plan_predicate(op, 0)])?
+        assert access.should_scan(0) && !access.is_fully_matched(0)
+    }
+    meta.leaves[0].has_type_defined_order = true
+    meta.leaves[0].repetition = .Required
+    for nulls in [1i64, 3] {
+        plan_bounds(mut meta, 0, 6, 8, .Some(nulls))
+        let access = access_plan(meta, [plan_predicate(.Lt, 0)])?
+        assert access.should_scan(0) && !access.is_fully_matched(0)
+    }
+}

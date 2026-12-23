@@ -63,22 +63,6 @@ priv fn median(nanos: Vec<u64>) -> u64 {
     values[hi - 1] + (values[hi] - values[hi - 1]) / 2
 }
 
-priv fn native_samples(dir: str, sql: str, endpoints: Vec<std.sys.SocketAddr>, width: u64, count: u64) -> Vec<Sample>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
-    let samples: Vec<Sample> = []
-    for _ in 0..count {
-        let start = std.sys.Clock.now()
-        // Request one task per worker even on a tiny smoke dataset.
-        let result = query(dir, endpoints, width, sql, 1)?
-        let nanos = std.sys.Clock.now() - start
-        if result.scans != width {
-            fail QueryError { message: "need at least one Parquet file per worker" }
-        }
-        samples.push(Sample { nanos, tsv: move result.tsv })
-    }
-    samples
-}
-
 // Check every repetition, including warmups. All grouped queries specify a
 // total order. Comparing whole TSV strings checks nulls, order and row count.
 priv fn check_samples(samples: Vec<Sample>, expected: str, name: str, engine: str) -> Vec<u64> fails { BenchError } {
@@ -154,4 +138,21 @@ priv fn benchmark(dir: str, endpoints: Vec<std.sys.SocketAddr>, reps: u64, scale
     }
     // No report is emitted for a partial or mismatched comparison.
     std.sys.Stdio.write_out(report)?
+}
+
+priv const BENCH_USAGE: str = "       bloodfusion generate ROWS FILES\n       bloodfusion bench|clickbench|scale THREADS REPETITIONS"
+
+priv fn benchmark_command(args: Vec<str>, mut children: Vec<std.sys.PipeChild>) -> bool
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { QueryError, BenchError, std.sys.IoError } {
+    if args.len() == 3 && args[0] == "generate" {
+        generate(positive(args[1], 100_000_000_000)?, positive(args[2], 256)?)?
+    } else if args.len() == 3 && (args[0] == "bench" || args[0] == "clickbench" || args[0] == "scale") {
+        let count = positive(args[1], 64)?
+        let reps = positive(args[2], 100)?
+        let dir = if args[0] == "bench" { DATA_DIR } else { HITS_DIR }
+        let endpoints = cluster(dir, "$count", mut children)?
+        benchmark(dir, endpoints, reps, args[0] == "scale")?
+    } else { return false }
+    true
 }

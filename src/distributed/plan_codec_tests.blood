@@ -1,0 +1,127 @@
+namespace bloodfusion
+
+priv fn encoded_stage(stage: StagePlan) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_plan(mut out, stage)
+    out
+}
+
+priv fn decoded_stage(bytes: [u8]) -> StagePlan fails { RpcError } {
+    let r = std.bytes.Reader.new(bytes)
+    take_plan(mut r)?
+}
+
+priv fn count_stage() -> StagePlan {
+    let expressions = Plan {
+        group_by: "k", aggregates: [Aggregate { kind: .Count, column: "" }],
+        filters: [Filter { column: "x", op: .Lt, value: -5 }],
+        order: [SortKey { index: 1, descending: true }], limit: 10
+    }
+    StagePlan { mode: .Single, operator: .GroupedCount, expressions }
+}
+
+test "typed stage round trip preserves signed filters and resolved output indices" {
+    let p = Plan {
+        group_by: "_k2",
+        aggregates: [
+            Aggregate { kind: .Count, column: "" }, Aggregate { kind: .Count, column: "x" },
+            Aggregate { kind: .DistinctCount, column: "key" }, Aggregate { kind: .Sum, column: "amount" },
+            Aggregate { kind: .Min, column: "x" }, Aggregate { kind: .Max, column: "y" }
+        ],
+        filters: [], order: [SortKey { index: 6, descending: true }, SortKey { index: 0, descending: false }],
+        limit: 0
+    }
+    for op in [Compare.Eq, Compare.Ne, Compare.Lt, Compare.Le, Compare.Gt, Compare.Ge] {
+        p.filters.push(Filter { column: "x", op, value: if op == .Eq { std.i64.MIN } else { std.i64.MAX } })
+    }
+    let stage = StagePlan { mode: .Single, operator: .HashAggregate, expressions: p }
+    let bytes = encoded_stage(stage)
+    assert bytes.len() == plan_bytes(stage)
+    bytes.push_byte(77)
+    let r = std.bytes.Reader.new(bytes)
+    let copy = take_plan(mut r)?
+    assert r.u8() == .Some(77) && r.is_empty()
+    assert copy.mode == .Single && copy.operator == .HashAggregate
+    let q = copy.expressions
+    assert q.group_by == "_k2" && q.aggregates == stage.expressions.aggregates
+    assert q.filters.len() == 6
+    for i in 0..q.filters.len() {
+        assert q.filters[i].column == "x" && q.filters[i].op == stage.expressions.filters[i].op
+        assert q.filters[i].value == stage.expressions.filters[i].value
+    }
+    assert q.order.len() == 2 && q.order[0].index == 6 && q.order[0].descending
+    assert q.order[1].index == 0 && !q.order[1].descending && q.limit == 0
+}
+
+test "partial scalar and final grouped stages decode independently" {
+    let stage = count_stage()
+    stage.mode = .FinalPartitioned
+    stage.expressions.filters.clear()
+    let final = decoded_stage(encoded_stage(stage))?
+    assert final.mode == .FinalPartitioned && final.operator == .GroupedCount
+    stage.mode = .Partial
+    stage.operator = .PushedSum
+    stage.expressions.group_by = ""
+    stage.expressions.order.clear()
+    stage.expressions.limit = std.u64.MAX
+    let partial = decoded_stage(encoded_stage(stage))?
+    assert partial.mode == .Partial && partial.operator == .PushedSum
+    assert partial.expressions.limit == std.u64.MAX && partial.expressions.group_by.is_empty()
+    stage.operator = .ScalarAggregate
+    stage.expressions.aggregates[0].column = "col"
+    assert decoded_stage(encoded_stage(stage))?.operator == .ScalarAggregate
+}
+
+test "reject truncated stage, unknown tags, invalid lengths and sort indices" {
+    let stage = count_stage()
+    let bytes = encoded_stage(stage)
+    assert bytes.len() == 55 && plan_bytes(stage) == 55
+    for i in 0..bytes.len() {
+        assert (try decoded_stage(bytes.view_range(0, i))).is_err()
+    }
+    // Mode, operator, aggregate kind, comparison, descending flag.
+    for offset in [0u64, 1, 11, 20, 46] {
+        let bad = encoded_stage(stage)
+        bad.set(offset, 255)
+        assert (try decoded_stage(bad)).is_err()
+    }
+    // Group name length and the three expression counts.
+    for offset in [2u64, 7, 16, 34] {
+        let bad = encoded_stage(stage)
+        bad.put_u32_le(offset, std.u32.MAX)
+        assert (try decoded_stage(bad)).is_err()
+    }
+    bytes.put_u64_le(38, 2)
+    assert (try decoded_stage(bytes)).is_err()
+}
+
+test "reject invalid identifiers, empty projection and multiple distinct aggregates" {
+    let stage = count_stage()
+    for name in ["K", "a.b", "1a", "é", "k\0", "from"] {
+        stage.expressions.group_by = name.clone()
+        assert (try decoded_stage(encoded_stage(stage))).is_err()
+    }
+    stage = count_stage()
+    stage.expressions.filters[0].column = ""
+    assert (try decoded_stage(encoded_stage(stage))).is_err()
+    stage = count_stage()
+    stage.operator = .HashAggregate
+    stage.expressions.aggregates[0].kind = .DistinctCount
+    assert (try decoded_stage(encoded_stage(stage))).is_err()
+    stage.expressions.aggregates[0].column = "a"
+    stage.expressions.aggregates.push(Aggregate { kind: .DistinctCount, column: "b" })
+    assert (try decoded_stage(encoded_stage(stage))).is_err()
+    stage.expressions.aggregates.clear()
+    assert (try decoded_stage(encoded_stage(stage))).is_err()
+}
+
+test "stage decoding rejects valid tags in incompatible combinations" {
+    let stage = count_stage()
+    stage.operator = .ScalarAggregate
+    assert (try decoded_stage(encoded_stage(stage))).is_err()
+    stage.operator = .GroupedCount
+    stage.mode = .FinalPartitioned
+    assert (try decoded_stage(encoded_stage(stage))).is_err() // Scan predicate on a reducer.
+    stage.mode = .Partial
+    assert (try decoded_stage(encoded_stage(stage))).is_err() // Partial top K loses groups.
+}

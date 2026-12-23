@@ -151,10 +151,10 @@ priv fn classify_group(group: parquet.RowGroup, leaf: parquet.LeafColumn, pred: 
     if chunk.phys_type != leaf.phys_type || chunk.num_values != group.num_rows { fail .InvalidPage }
     let .Some(stats) = chunk.statistics else { return .Maybe }
     if stats.null_count is .Some(n) {
-        if n < 0 || n > group.num_rows { return .Maybe }
+        if n < 0 || n > group.num_rows || (n != 0 && leaf.repetition == .Required) { return .Maybe }
         if n == group.num_rows { return .None }
     }
-    if !stats.has_min_value || !stats.has_max_value { return .Maybe }
+    if !leaf.has_type_defined_order || !stats.has_min_value || !stats.has_max_value { return .Maybe }
     let lo: i64 = 0
     let hi: i64 = 0
     if leaf.phys_type == .Int32 {

@@ -1,0 +1,228 @@
+namespace bloodfusion
+
+@derive(Copy)
+priv struct SamplePair { key: i64, value: i64 }
+
+@derive(Copy)
+priv struct SampleCount { key: i64, count: u64 }
+priv struct SampleAnswers {
+    top: str, groups: str, scalar: str, filtered: str
+    dense: str, ranked: str, metadata: str, sum: str, distinct: str
+}
+
+priv fn sample_ranking(move counts: Vec<SampleCount>, limit: u64) -> str {
+    counts.sort_by { a, b =>
+        if a.count == b.count { a.key.cmp(b.key) } else { b.count.cmp(a.count) }
+    }
+    let top: Vec<str> = []
+    for i in 0..std.num.min(limit, counts.len()) {
+        top.push("${counts[i].key}\t${counts[i].count}")
+    }
+    std.text.join(top, "\n")
+}
+
+// Independent oracle over source rows. Enumerate each key, count values by
+// linear search and fully sort the counts. Do not reuse any engine operators.
+priv fn sample_answers(rows: Vec<SamplePair>, cutoff: i64, limit: u64) -> SampleAnswers {
+    let keys: Vec<i64> = []
+    let values: Vec<i64> = []
+    let total: i64 = 0
+    let kept: u64 = 0
+    let filtered: i64 = 0
+    for row in rows {
+        if !keys.contains(row.key) { keys.push(row.key) }
+        if !values.contains(row.value) { values.push(row.value) }
+        total += row.value
+        if row.value >= cutoff {
+            filtered += row.value
+            kept += 1
+        }
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    let counts: Vec<SampleCount> = []
+    let groups: Vec<str> = []
+    let ranks: Vec<SampleCount> = []
+    let dense: Vec<str> = []
+    for key in keys {
+        let seen: Vec<i64> = []
+        let count: u64 = 0
+        let sum: i64 = 0
+        for row in rows {
+            if row.key != key { continue }
+            count += 1
+            sum += row.value
+            if !seen.contains(row.value) { seen.push(row.value) }
+        }
+        counts.push(SampleCount { key, count })
+        ranks.push(SampleCount { key, count: seen.len() })
+        dense.push("$key\t$count\t$sum")
+        groups.push("$key\t${seen.len()}\t$sum")
+    }
+    values.sort_by { a, b => a.cmp(b) }
+    let n = rows.len()
+    SampleAnswers {
+        top: sample_ranking(move counts, limit), ranked: sample_ranking(move ranks, limit),
+        groups: std.text.join(groups, "\n"), dense: std.text.join(dense, "\n"),
+        metadata: "$n\t$n\t${values[0]}\t${values[values.len() - 1]}",
+        sum: "$total", distinct: "${values.len()}",
+        scalar: "${values.len()}\t$total", filtered: "$kept\t$filtered"
+    }
+}
+
+test "metamorphic SQL answers survive renaming, shuffled rows and resharding" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let rows: Vec<SamplePair> = []
+        let span = rng.range_i64(3, 20)
+        let skew = rng.range_u64(2, 15)
+        let cutoff = rng.range_i64(-10, 10)
+        let limit = rng.range_u64(1, 12)
+        for i in 0..rng.range_u64(90, 240) {
+            let key = if i % skew == 0 { -span } else { rng.range_i64(-span, span) }
+            rows.push(SamplePair { key, value: rng.range_i64(-17, 18) })
+        }
+        rng.shuffle(mut rows)
+        // Equal pairs cross all shard boundaries. Both fields exceed INT32.
+        let wide = SamplePair { key: -8_589_934_592 - rng.range_i64(1, 999), value: 4_294_967_296 + rng.range_i64(1, 999) }
+        for _ in 0..6 { rows.push(wide) }
+        let want = sample_answers(rows, cutoff, limit)
+        for layout in 0..3 {
+            let tmp = std.r#test.TempDir.with_prefix("metamorphic-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            // Reuse familiar identifiers on unrelated data, then rename all of them.
+            let (table, key, value) = match layout {
+                0 => ("events", "category", "amount"),
+                1 => ("hits", "UserID", "ClientIP"),
+                _ => ("t_${rng.next()}", "k_${rng.next()}", "v_${rng.next()}"),
+            }
+            let shards = if layout == 0 { 1 } else { rng.range_u64(3, 7) }
+            for shard in 0..shards {
+                let keys: Vec<i64> = []
+                let values: Vec<i64> = []
+                for i in 0..rows.len() {
+                    if i % shards != shard { continue }
+                    let row = rows[if layout == 0 { i } else { rows.len() - 1 - i }]
+                    keys.push(row.key)
+                    values.push(row.value)
+                }
+                let file = if shard % 2 == 0 { sample_parquet(key, keys, value, values) }
+                    else { sample_parquet(value, values, key, keys) }
+                std.sys.Fs.write(tmp.join("part-${rng.next()}-$shard.parquet"), std.bytes.Bytes.into_vec(move file))?
+            }
+            let top = "SELECT $key, COUNT(*) AS n FROM $table GROUP BY $key ORDER BY n DESC, $key LIMIT $limit"
+            let groups = "SELECT $key, COUNT(DISTINCT $value), SUM($value) FROM $table GROUP BY $key ORDER BY $key"
+            let scalar = "SELECT COUNT(DISTINCT $value), SUM($value) FROM $table"
+            let filtered = "SELECT COUNT(*), SUM($value) FROM $table WHERE $value >= $cutoff"
+            let widths: Vec<u64> = if shards == 1 { [1] } else { [1, 3] }
+            for width in widths {
+                let result = query(tmp.path(), [], width, top, 1)?
+                assert result.scans == width
+                assert result.reducers == (if result.scans > 1 { result.scans } else { 0 })
+                std.r#test.assert_eq_str(top, result.tsv, want.top)
+                std.r#test.assert_eq_str(groups, query(tmp.path(), [], width, groups, 1)?.tsv, want.groups)
+                std.r#test.assert_eq_str(scalar, query(tmp.path(), [], width, scalar, 1)?.tsv, want.scalar)
+                std.r#test.assert_eq_str(filtered, query(tmp.path(), [], width, filtered, 1)?.tsv, want.filtered)
+            }
+        }
+    }
+}
+
+// The Blood parquet dependency is read-only. This test writer uses one row
+// group with two REQUIRED INT64 columns, each a single uncompressed PLAIN page.
+// Compact Thrift field headers are fixed. Only names, values and sizes vary.
+priv fn sample_integer(mut out: std.bytes.Bytes, value: u64) {
+    // ZigZag for non-negative metadata fields, then unsigned varint.
+    let n = value * 2
+    while n >= 128 {
+        out.push_byte((128 | (n & 127)).to_u8())
+        n = n >> 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+priv fn sample_page(mut out: std.bytes.Bytes, values: Vec<i64>) {
+    out.push_bytes(b"\x15\x00\x15") // DATA_PAGE, uncompressed and stored byte lengths
+    sample_integer(mut out, values.len() * 8)
+    out.push_byte(0x15)
+    sample_integer(mut out, values.len() * 8)
+    out.push_bytes(b"\x2c\x15") // DataPageHeader.num_values
+    sample_integer(mut out, values.len())
+    out.push_bytes(b"\x15\x00\x15\x06\x15\x06\x00\x00") // PLAIN, RLE, RLE
+    for value in values { out.push_u64_le(value.to_u64()) }
+}
+
+priv fn sample_parquet(a: str, xs: Vec<i64>, b: str, ys: Vec<i64>) -> std.bytes.Bytes {
+    sample_parquet_with_stats(a, xs, b, ys, false)
+}
+
+priv fn sample_bounds(mut out: std.bytes.Bytes, values: Vec<i64>) {
+    let lo = values[0]
+    let hi = values[0]
+    for v in values {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    // ColumnMetaData.statistics with zero nulls and exact modern bounds.
+    out.push_bytes(b"\x3c\x36\x00\x28\x08")
+    out.push_u64_le(hi.to_u64())
+    out.push_bytes(b"\x18\x08")
+    out.push_u64_le(lo.to_u64())
+    out.push_bytes(b"\x11\x11\x00")
+}
+
+priv fn sample_parquet_with_stats(a: str, xs: Vec<i64>, b: str, ys: Vec<i64>, stats: bool) -> std.bytes.Bytes {
+    assert !xs.is_empty() && xs.len() == ys.len() && a.len() < 128 && b.len() < 128
+    let out = std.bytes.Bytes.new()
+    out.push_str("PAR1")
+    sample_page(mut out, xs)
+    let chunk = out.len() - 4
+    sample_page(mut out, ys)
+    let footer = out.len()
+    // FileMetaData v1, root with two children. Generated names fit one length byte.
+    out.push_bytes(b"\x15\x02\x19\x3c\x48\x04root\x15\x04\x00")
+    let names = [a.clone(), b.clone()]
+    for name in names {
+        out.push_bytes(b"\x15\x04\x25\x00\x18")
+        out.push_byte(name.len().to_u8())
+        out.push_str(name)
+        out.push_byte(0)
+    }
+    out.push_byte(0x16)
+    sample_integer(mut out, xs.len())
+    out.push_bytes(b"\x19\x1c\x19\x2c") // one row group, two ColumnChunks
+    let offset: u64 = 4
+    for name in names {
+        // Inline ColumnMetaData, INT64, encodings [PLAIN], one path segment.
+        out.push_bytes(b"\x26\x00\x1c\x15\x04\x19\x15\x00\x19\x18")
+        out.push_byte(name.len().to_u8())
+        out.push_str(name)
+        out.push_bytes(b"\x15\x00\x16") // UNCOMPRESSED, num_values
+        sample_integer(mut out, xs.len())
+        for _ in 0..2 {
+            out.push_byte(0x16)
+            sample_integer(mut out, chunk)
+        }
+        out.push_byte(0x26) // data_page_offset
+        sample_integer(mut out, offset)
+        if stats {
+            if offset == 4 { sample_bounds(mut out, xs) }
+            else { sample_bounds(mut out, ys) }
+        }
+        out.push_bytes(b"\x00\x00")
+        offset += chunk
+    }
+    out.push_byte(0x16)
+    sample_integer(mut out, 2 * chunk)
+    out.push_byte(0x16)
+    sample_integer(mut out, xs.len())
+    out.push_byte(0)
+    if stats {
+        // FileMetaData.column_orders contains TYPE_DEFINED_ORDER for both columns.
+        out.push_bytes(b"\x39\x2c\x1c\x00\x00\x1c\x00\x00")
+    }
+    out.push_byte(0)
+    let size = out.len() - footer
+    out.push_u32_le(size.to_u32())
+    out.push_str("PAR1")
+    out
+}

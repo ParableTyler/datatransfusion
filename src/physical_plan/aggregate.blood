@@ -69,8 +69,12 @@ pub fn Groups.slot(mut g: Groups, plan: Plan, key: Option<i64>) -> u64 {
 }
 
 pub fn Groups.new(plan: Plan) -> Groups {
+    groups_for_operator(plan, aggregate_exec(plan))
+}
+
+priv fn groups_for_operator(plan: Plan, operator: AggregateExec) -> Groups {
     let g = Groups {
-        operator: aggregate_exec(plan), slots: Map.new(), rows: [], seen: Set.new(),
+        operator, slots: Map.new(), rows: [], seen: Set.new(),
         primitive: PrimitiveDistinct { values: Set.new() }, freq: Frequencies { counts: Map.new() },
     }
     if plan.group_by.is_empty() { let _ = g.slot(plan, .None) }
@@ -171,7 +175,7 @@ priv fn order_and_limit(mut rows: Vec<Row>, plan: Plan) {
                 compare_rows(rows[i], rows[j], plan) is .Less
             }
             let winners: Vec<Row> = []
-            for i in indices { winners.push(rows[i].clone()) }
+            for i in indices { winners.push(std.mem.replace(mut rows[i], Row { key: .None, cells: [] })) }
             rows = move winners
         } else {
             rows.sort_by { a, b => compare_rows(a, b, plan) }
@@ -182,6 +186,10 @@ priv fn order_and_limit(mut rows: Vec<Row>, plan: Plan) {
 
 priv fn finish(move rows: Vec<Row>, plan: Plan) -> str {
     order_and_limit(mut rows, plan)
+    format_rows(rows, plan)
+}
+
+priv fn format_rows(rows: Vec<Row>, plan: Plan) -> str {
     let out = std.bytes.Bytes.new()
     let grouped = !plan.group_by.is_empty()
     let width = plan.aggregates.len() + (if grouped { 1 } else { 0 })

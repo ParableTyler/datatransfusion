@@ -71,7 +71,7 @@ test "malformed and unsupported queries fail with a diagnostic" {
         "", "select", "select count(", "select count() from events",
         "select * from events", "select sum(*) from events", "select count(distinct a), count(distinct b) from events",
         "select min(1) from events", "select avg(x) from events", "select sum(amount) total from events",
-        "select count(*) from other", "select count(*) from events join x",
+        "select count(*) from 123", "select count(*) from a, b", "select count(*) from events join x",
         "select user_id from events group by user_id", "select x, count(*) from events",
         "select x, count(*) from events group by y", "select count(*) from events group by x",
         "select x, y, sum(n) from events group by x,y",

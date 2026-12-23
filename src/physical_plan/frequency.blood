@@ -55,7 +55,7 @@ priv fn frequency_row(item: Frequency) -> Row {
 }
 
 // Scan the final groups by index. Only retained heap entries need to become
-// rows. The coordinator still applies the final ORDER BY and LIMIT.
+// rows. All completed ordered partitions must be sorted for the merge.
 priv fn select_frequencies(len: u64, plan: Plan, item: u64 -> Frequency) -> Vec<Row> {
     let keep = std.num.min(len, plan.limit)
     let rows = Vec.with_capacity<Row>(keep)
@@ -66,6 +66,7 @@ priv fn select_frequencies(len: u64, plan: Plan, item: u64 -> Frequency) -> Vec<
         for i in indices { rows.push(frequency_row(item(i))) }
     } else {
         for i in 0..keep { rows.push(frequency_row(item(i))) }
+        if !plan.order.is_empty() { rows.sort_by { a, b => compare_rows(a, b, plan) } }
     }
     rows
 }

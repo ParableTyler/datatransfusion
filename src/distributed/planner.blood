@@ -6,18 +6,47 @@ pub struct QueryError { pub message: str }
 
 priv struct Part { name: str, size: u64 }
 
+// A stage contains only the physical expressions its worker needs.
+// Partial aggregation precedes the exchange. Each final partition owns
+// all occurrences of its keys. A single scan owns the complete input.
+@derive(Copy, Eq, Show)
+priv enum AggregateMode { Partial, FinalPartitioned, Single }
+
+priv struct StagePlan {
+    mode: AggregateMode
+    operator: AggregateExec
+    expressions: Plan
+}
+
 priv struct Task {
-    sql: str
-    reduce: bool
-    single: bool = false // This scan owns the entire input.
+    stage: StagePlan
     files: Vec<Part> = []
     rows: Vec<Row> = []
     counts: Vec<Frequency> = []
 }
 
+priv fn valid_stage(stage: StagePlan) -> bool {
+    let p = stage.expressions
+    if p.aggregates.is_empty() { return false }
+    if stage.mode == .FinalPartitioned && (p.group_by.is_empty() || !p.filters.is_empty()) { return false }
+    if stage.mode == .Partial && (!p.order.is_empty() || p.limit != std.u64.MAX) { return false }
+    match stage.operator {
+        .PushedSum => can_push_down(p)
+        .ScalarAggregate => p.group_by.is_empty()
+        .GroupedCount => frequencies_only(p)
+        .HashAggregate => !p.group_by.is_empty()
+    }
+}
+
 priv fn valid_task_shape(t: Task) -> bool {
-    if t.reduce {
-        !t.single && t.files.is_empty() && (t.rows.is_empty() || t.counts.is_empty())
+    if t.stage.mode == .FinalPartitioned {
+        if !t.files.is_empty() { return false }
+        if t.stage.operator == .GroupedCount { return t.rows.is_empty() }
+        if !t.counts.is_empty() { return false }
+        for row in t.rows {
+            if row.cells.len() != t.stage.expressions.aggregates.len() { return false }
+        }
+        true
     } else {
         !t.files.is_empty() && t.rows.is_empty() && t.counts.is_empty()
     }
@@ -49,13 +78,14 @@ priv fn files_in(dir: str) -> Vec<Part> needs { std.sys.Fs } fails { QueryError 
 
 // The upstream estimator divides by bytes per partition and target partitions.
 // A worker here has one scan thread. Whole files are the smallest work unit.
-priv fn scan_tasks(sql: str, files: Vec<Part>, workers: u64, budget: u64) -> Vec<Task> {
+priv fn scan_tasks(plan: Plan, files: Vec<Part>, workers: u64, budget: u64) -> Vec<Task> {
     let total: u64 = 0
     for part in files { total += part.size }
     let wanted = if total == 0 { 1 } else { 1 + (total - 1) / std.num.max(1, budget) }
     let count = std.num.min(wanted, std.num.min(workers, files.len()))
     let tasks: Vec<Task> = []
-    for _ in 0..count { tasks.push(Task { sql: sql.clone(), reduce: false, single: count == 1 }) }
+    let stage = stage_plan(plan, if count == 1 { .Single } else { .Partial })
+    for _ in 0..count { tasks.push(Task { stage: stage.clone() }) }
     for i in 0..files.len() { tasks[i % count].files.push(files[i].clone()) }
     tasks
 }
@@ -76,18 +106,14 @@ priv fn frequencies_only(plan: Plan) -> bool {
 @derive(Copy, Eq, Show)
 priv enum AggregateExec { PushedSum, ScalarAggregate, GroupedCount, HashAggregate }
 
-@derive(Copy, Eq, Show)
-priv enum Exchange { Single, Coalesce, HashShuffle }
+priv enum Exchange { Empty, Single, Coalesce, HashShuffle { reducer: StagePlan } }
 
 priv struct PhysicalPlan {
     logical: Plan
-    operator: AggregateExec
     exchange: Exchange
     tasks: Vec<Task>
 }
 
-// Physical choices depend on the expression shape, never the input table or
-// benchmark name. Each worker derives the same operator from the task SQL.
 priv fn aggregate_exec(plan: Plan) -> AggregateExec {
     if can_push_down(plan) { return .PushedSum }
     if plan.group_by.is_empty() { return .ScalarAggregate }
@@ -95,39 +121,71 @@ priv fn aggregate_exec(plan: Plan) -> AggregateExec {
     .HashAggregate
 }
 
+// Adapted from datafusion-distributed's static plan preparation. Slice
+// expressions at the exchange boundary before sending work to a worker.
+priv fn stage_plan(plan: Plan, mode: AggregateMode) -> StagePlan {
+    let expressions = plan.clone()
+    if mode == .Partial {
+        expressions.order.clear()
+        expressions.limit = std.u64.MAX
+    } else if mode == .FinalPartitioned {
+        expressions.filters.clear()
+    }
+    StagePlan { mode, operator: aggregate_exec(plan), expressions }
+}
+
+priv fn plan_stages(logical: Plan, files: Vec<Part>, workers: u64, budget: u64) -> PhysicalPlan {
+    let tasks = scan_tasks(logical, files, std.num.max(1, workers), budget)
+    let exchange: Exchange = if tasks.len() == 1 { .Single }
+        else if logical.group_by.is_empty() { .Coalesce }
+        else { .HashShuffle { reducer: stage_plan(logical, .FinalPartitioned) } }
+    PhysicalPlan { logical: logical.clone(), exchange, tasks }
+}
+
 priv fn physical_plan(dir: str, sql: str, workers: u64, budget: u64) -> PhysicalPlan
     needs { std.sys.Fs } fails { QueryError } {
     let logical = parse_sql(sql) catch { SqlError { message } => fail QueryError { message } }
     let files = files_in(dir)?
+    // Validate the original projection and filter inputs first. A contradiction
+    // may remove every scan, but cannot turn an unknown column into a valid one.
     validate_columns(dir, files, logical)?
-    let tasks = scan_tasks(sql, files, std.num.max(1, workers), budget)
-    let operator = aggregate_exec(logical)
-    let exchange: Exchange = if tasks.len() == 1 { .Single }
-        else if logical.group_by.is_empty() { .Coalesce }
-        else { .HashShuffle }
-    PhysicalPlan { logical, operator, exchange, tasks }
+    if logical.limit == 0 { return PhysicalPlan { logical, exchange: .Empty, tasks: [] } }
+    let .Some(filters) = simplify_predicates(logical.filters) else {
+        return PhysicalPlan { logical, exchange: .Empty, tasks: [] }
+    }
+    logical.filters = move filters
+    plan_stages(logical, files, workers, budget)
 }
 
 /// Inspect the same stage plan used by query without starting workers or decoding pages.
 pub fn explain(dir: str, sql: str, workers: u64, budget: u64) -> str
     needs { std.sys.Fs } fails { QueryError } {
     let plan = physical_plan(dir, sql, workers, budget)?
+    if plan.exchange is .Empty {
+        if plan.logical.limit == 0 { return "EmptyExec limit=0\n" }
+        return "EmptyExec contradictory predicates\nFinalAggregate\n"
+    }
     let text = "ParquetScan tasks=${plan.tasks.len()} predicates=${plan.logical.filters.len()}\n"
     for i in 0..plan.tasks.len() {
         let names: Vec<str> = []
         for part in plan.tasks[i].files { names.push(part.name.clone()) }
         text.push("  $i  ${std.text.join(names, ", ")}\n")
     }
-    let stage = if plan.exchange == .Single { "FinalAggregate" } else { "PartialAggregate" }
-    text.push("$stage ${plan.operator}\n")
-    if plan.exchange == .HashShuffle {
+    let stage = if plan.exchange is .Single { "FinalAggregate" } else { "PartialAggregate" }
+    text.push("$stage ${plan.tasks[0].stage.operator}\n")
+    if plan.exchange is .HashShuffle(_) {
         text.push("HashShuffle key=${plan.logical.group_by} partitions=${plan.tasks.len()}\n")
         text.push("FinalAggregate per partition\n")
+        if !plan.logical.order.is_empty() { text.push("Sort per partition keys=${plan.logical.order.len()}\n") }
         if plan.logical.limit < std.u64.MAX { text.push("LocalLimit ${plan.logical.limit}\n") }
     }
-    if plan.exchange != .Single { text.push("Coalesce\n") }
-    if plan.exchange == .Coalesce { text.push("FinalAggregate\n") }
-    if !plan.logical.order.is_empty() { text.push("Sort keys=${plan.logical.order.len()}\n") }
+    if plan.exchange is .HashShuffle(_) && !plan.logical.order.is_empty() {
+        text.push("SortPreservingMerge\n")
+    } else {
+        if !(plan.exchange is .Single) { text.push("Coalesce\n") }
+        if plan.exchange is .Coalesce { text.push("FinalAggregate\n") }
+        if !plan.logical.order.is_empty() { text.push("Sort keys=${plan.logical.order.len()}\n") }
+    }
     if plan.logical.limit < std.u64.MAX { text.push("Limit ${plan.logical.limit}\n") }
     text
 }

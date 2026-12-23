@@ -29,7 +29,7 @@ priv fn partition_reply(move g: Groups, plan: Plan, complete: bool) -> Reply {
     }
     if !complete {
         emit_distinct(mut g)
-    } else if !plan.group_by.is_empty() && plan.limit < g.rows.len() {
+    } else if !plan.group_by.is_empty() {
         order_and_limit(mut g.rows, plan)
     }
     Reply { rows: move g.rows }
@@ -37,20 +37,17 @@ priv fn partition_reply(move g: Groups, plan: Plan, complete: bool) -> Reply {
 
 priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs } {
     if !valid_task_shape(task) { return Reply { error: "invalid task shape" } }
-    let plan = parse_sql(task.sql) catch { SqlError { message } => return Reply { error: message } }
-    let g = Groups.new(plan)
-    if task.reduce {
+    let plan = task.stage.expressions
+    let g = groups_for_operator(plan, task.stage.operator)
+    if task.stage.mode == .FinalPartitioned {
         if g.operator == .GroupedCount {
-            if !task.rows.is_empty() { return Reply { error: "unexpected aggregate rows" } }
             g.freq.counts.reserve(task.counts.len())
             for item in task.counts {
                 if item.key is .Some(k) { count_key(mut g.freq, k, item.count) }
                 else { g.freq.nulls += item.count }
             }
         } else {
-            if !task.counts.is_empty() { return Reply { error: "unexpected count block" } }
             for row in task.rows {
-                if row.cells.len() != plan.aggregates.len() { return Reply { error: "invalid aggregate width" } }
                 g.merge(plan, row)
             }
         }
@@ -59,7 +56,7 @@ priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs } {
             scan_part(dir, part, plan, mut g) catch { QueryError { message } => return Reply { error: message } }
         }
     }
-    partition_reply(move g, plan, task.single || task.reduce)
+    partition_reply(move g, plan, task.stage.mode != .Partial)
 }
 
 priv fn handle_request(dir: str, request: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } {

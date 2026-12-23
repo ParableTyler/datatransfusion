@@ -2,10 +2,10 @@ namespace bloodfusion
 
 // One local partition per reducer. Every producer sends equal keys to the same
 // partition. The coordinator relays partial states, never source records.
-priv fn shuffle(sql: str, move replies: Vec<Reply>) -> Vec<Task> {
+priv fn shuffle(stage: StagePlan, move replies: Vec<Reply>) -> Vec<Task> {
     let count = replies.len()
     let tasks: Vec<Task> = []
-    for _ in 0..count { tasks.push(Task { sql: sql.clone(), reduce: true }) }
+    for _ in 0..count { tasks.push(Task { stage: stage.clone() }) }
     for reply in move replies {
         for item in reply.counts {
             let hash = if item.key is .Some(k) { std.hash.mix64(k.to_u64()) } else { 0 }
@@ -19,7 +19,7 @@ priv fn shuffle(sql: str, move replies: Vec<Reply>) -> Vec<Task> {
     tasks
 }
 
-priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u64, plan: Plan) -> Vec<Reply>
+priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u64) -> Vec<Reply>
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let indexes: Vec<u64> = []
     for i in 0..tasks.len() { indexes.push(i) }
@@ -32,9 +32,11 @@ priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>,
             .Ok(text) => decode_reply(text) ?? Reply { error: "invalid reply from ${addr.text()}" },
         }
     }
+    let stage = tasks[0].stage
+    let plan = stage.expressions
     for reply in replies {
         if !reply.error.is_empty() { fail QueryError { message: reply.error.clone() } }
-        if aggregate_exec(plan) == .GroupedCount && !tasks[0].reduce && !tasks[0].single {
+        if stage.operator == .GroupedCount && stage.mode == .Partial {
             if !reply.rows.is_empty() { fail QueryError { message: "unexpected row block" } }
         } else if !reply.counts.is_empty() { fail QueryError { message: "unexpected count block" } }
         if plan.group_by.is_empty() && reply.rows.len() != 1 { fail QueryError { message: "expected one global aggregate" } }
@@ -45,11 +47,30 @@ priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>,
     replies
 }
 
+// Ordered reducer output is already sorted. Merge the runs only up to the
+// requested fetch. Unordered coalescing can transfer whole buffers directly.
+priv fn collect_partitions(move parts: Vec<Reply>, plan: Plan) -> Vec<Row> {
+    if !plan.order.is_empty() {
+        let runs: Vec<Vec<Row>> = []
+        for part in move parts { runs.push(move part.rows) }
+        return merge_sorted(move runs, plan)
+    }
+    let rows: Vec<Row> = []
+    for part in move parts {
+        rows.append_move(move part.rows)
+        if rows.len() >= plan.limit { rows.truncate(plan.limit); break }
+    }
+    rows
+}
+
 pub struct Execution {
     pub tsv: str
     pub scans: u64
     pub reducers: u64
     pub partial_rows: u64
+    pub scan_ns: u64
+    pub partition_ns: u64
+    pub merge_ns: u64
 }
 
 // An empty endpoint list runs the same scan and reduce tasks in the shared
@@ -59,27 +80,45 @@ pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, parallelism: u64, sql
     let width = if endpoints.is_empty() { parallelism } else { endpoints.len() }
     let physical = physical_plan(dir, sql, width, bytes_per_task)?
     let plan = move physical.logical
+    if physical.exchange is .Empty {
+        // Global COUNT returns zero even with no input. SUM, MIN and MAX
+        // retain NULL, while grouped aggregates start without any rows.
+        let g = Groups.new(plan)
+        return Execution { tsv: finish(move g.rows, plan), scans: 0, reducers: 0, partial_rows: 0,
+            scan_ns: 0, partition_ns: 0, merge_ns: 0 }
+    }
     let tasks = move physical.tasks
     let scans = tasks.len()
     let offset = if endpoints.is_empty() { 0 } else { std.sys.Clock.now() % endpoints.len() }
-    let parts = dispatch(dir, tasks, endpoints, offset, plan)?
+    // Wall times at the coordinator include waiting for all tasks in each
+    // stage. TCP encoding and transfer belong to the dispatch that does them.
+    let start = std.sys.Clock.now()
+    let parts = dispatch(dir, tasks, endpoints, offset)?
+    let scan_ns = std.sys.Clock.now() - start
     let partial_rows: u64 = 0
     for part in parts { partial_rows += part.rows.len() + part.counts.len() }
     let reducers: u64 = 0
+    let partition_ns: u64 = 0
+    let merge_ns: u64 = 0
     let rows: Vec<Row> = []
-    if physical.exchange == .Single {
+    if physical.exchange is .Single {
         for part in move parts { rows = move part.rows }
-    } else if physical.exchange == .Coalesce {
+    } else if physical.exchange is .Coalesce {
+        let merging = std.sys.Clock.now()
         let g = Groups.new(plan)
         for part in parts { g.merge(plan, part.rows[0]) }
         rows = move g.rows
-    } else {
-        let partitions = shuffle(sql, move parts)
+        merge_ns = std.sys.Clock.now() - merging
+    } else if physical.exchange is .HashShuffle(reducer) {
+        let partitioning = std.sys.Clock.now()
+        let partitions = shuffle(reducer, move parts)
+        let merging = std.sys.Clock.now()
+        partition_ns = merging - partitioning
         reducers = partitions.len()
-        let reduced = dispatch(dir, partitions, endpoints, offset + 1, plan)?
-        for part in move reduced {
-            for row in move part.rows { rows.push(move row) }
-        }
+        let reduced = dispatch(dir, partitions, endpoints, offset + 1)?
+        rows = collect_partitions(move reduced, plan)
+        merge_ns = std.sys.Clock.now() - merging
     }
-    Execution { tsv: finish(move rows, plan), scans, reducers, partial_rows }
+    let tsv = if plan.group_by.is_empty() { finish(move rows, plan) } else { format_rows(rows, plan) }
+    Execution { tsv, scans, reducers, partial_rows, scan_ns, partition_ns, merge_ns }
 }

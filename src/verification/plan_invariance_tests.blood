@@ -1,0 +1,149 @@
+namespace bloodfusion
+
+// A correct answer alone would miss a fallback to a slower operator under a
+// different name. Assert the same plan and scan decisions for every spelling.
+priv struct PlanCheck {
+    sql: str
+    answer: str
+    operator: AggregateExec
+    order_keys: u64 = 0
+    limit: u64 = std.u64.MAX
+    dense: bool = false
+    metadata: bool = false
+}
+
+priv fn check_scan_choice(file: [u8], stage: StagePlan, want: PlanCheck)
+    needs { std.r#test.Asserts } fails { parquet.Error } {
+    let meta = parquet.read_metadata_slice(file)?
+    let plan = stage.expressions
+    let scan = bind_scan(meta, plan)?
+    assert !scan.excluded
+    if want.operator == .HashAggregate { assert scan.projection == [0, 1] }
+    else { assert scan.projection == [1] }
+    let g = groups_for_operator(plan, stage.operator)
+    std.r#test.assert_eq(want.sql, try_statistics(meta, scan, plan, mut g), want.metadata)
+    if want.operator == .HashAggregate {
+        let cols: Vec<bloodarrow.Column> = [
+            bloodarrow.read_column(file, meta, 0, 0)?, bloodarrow.read_column(file, meta, 0, 1)?
+        ]
+        let dense = DenseCounts { bins: [] }
+        std.r#test.assert_eq(want.sql, accumulate_dense(cols, plan, scan, mut dense), want.dense)
+    }
+}
+
+priv fn check_named_plan(dir: str, width: u64, sizes: Vec<u64>, want: PlanCheck)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, std.r#test.Asserts }
+    fails { QueryError, std.sys.IoError, parquet.Error } {
+    let physical = physical_plan(dir, want.sql, width, 1)?
+    assert physical.tasks.len() == width
+    let grouped = want.operator == .GroupedCount || want.operator == .HashAggregate
+    if width == 1 {
+        assert physical.exchange is .Single
+    } else if grouped {
+        let .HashShuffle(reducer) = physical.exchange else { fail QueryError { message: "expected shuffle for ${want.sql}" } }
+        assert reducer.mode == .FinalPartitioned && reducer.operator == want.operator
+        assert reducer.expressions.limit == want.limit && reducer.expressions.order.len() == want.order_keys
+    } else { assert physical.exchange is .Coalesce }
+    for i in 0..width {
+        let task = physical.tasks[i]
+        let stage = task.stage
+        std.r#test.assert_eq(want.sql, stage.operator, want.operator)
+        if width == 1 {
+            assert stage.mode == .Single && stage.expressions.limit == want.limit
+            assert stage.expressions.order.len() == want.order_keys
+        } else {
+            assert stage.mode == .Partial && stage.expressions.limit == std.u64.MAX
+            assert stage.expressions.order.is_empty()
+        }
+        assert task.files.len() == sizes.len() / width
+        for j in 0..task.files.len() {
+            let shard = i + j * width
+            let part = task.files[j]
+            assert part.name == "piece-$shard.parquet" && part.size == sizes[shard]
+            check_scan_choice(std.sys.Fs.read(std.path.join(dir, part.name))?, stage, want)?
+        }
+    }
+    let actual = query(dir, [], width, want.sql, 1)?
+    assert actual.scans == width
+    assert actual.reducers == (if grouped && width > 1 { width } else { 0 })
+    std.r#test.assert_eq_str(want.sql, actual.tsv, want.answer)
+}
+
+test "renaming a single identifier preserves aggregate plans, scan choices and results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("renaming-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        // Dense signed keys, nonuniform frequencies, ties and duplicate pairs
+        // across files. There are more than eleven groups in either direction.
+        let rows: Vec<SamplePair> = []
+        let swapped: Vec<SamplePair> = []
+        for i in 0u64..33 {
+            let key = i.to_i64() - 16
+            for j in 0..(6 + i % 8) {
+                let value = key + (j % (1 + i % 5)).to_i64()
+                rows.push(SamplePair { key, value })
+                swapped.push(SamplePair { key: value, value: key })
+            }
+        }
+        let answers = sample_answers(rows, 0, 10)
+        let by_count: Vec<str> = []
+        let by_distinct: Vec<str> = []
+        let limits: Vec<u64> = [9, 10, 11]
+        for limit in limits {
+            let counts = sample_answers(swapped, 0, limit)
+            let distinct = sample_answers(rows, 0, limit)
+            by_count.push(move counts.top)
+            by_distinct.push(move distinct.ranked)
+        }
+        let sizes: Vec<u64> = []
+        // Each group of four starts with familiar names on fresh data. Change
+        // the table, grouping column or value column alone, retaining lengths.
+        for (table, key, value) in [
+            ("hits", "RegionID", "UserID"), ("grid", "RegionID", "UserID"),
+            ("hits", "district", "UserID"), ("hits", "RegionID", "bucket"),
+            ("events", "category", "amount"), ("stream", "category", "amount"),
+            ("events", "district", "amount"), ("events", "category", "weight"),
+        ] {
+            for shard in 0..3 {
+                let keys: Vec<i64> = []
+                let values: Vec<i64> = []
+                for i in 0..rows.len() {
+                    if i % 3 == shard {
+                        keys.push(rows[i].key)
+                        values.push(rows[i].value)
+                    }
+                }
+                let file = sample_parquet_with_stats(key, keys, value, values, true)
+                if sizes.len() == shard { sizes.push(file.len()) }
+                assert file.len() == sizes[shard]
+                std.sys.Fs.write(tmp.join("piece-$shard.parquet"), std.bytes.Bytes.into_vec(move file))?
+            }
+            let cases: Vec<PlanCheck> = [
+                PlanCheck {
+                    sql: "SELECT $key, COUNT(*) AS n, SUM($value) AS total FROM $table GROUP BY $key ORDER BY $key",
+                    answer: answers.dense.clone(), operator: .HashAggregate, order_keys: 1, dense: true
+                },
+                PlanCheck {
+                    sql: "SELECT COUNT(*), COUNT($value), MIN($value), MAX($value) FROM $table",
+                    answer: answers.metadata.clone(), operator: .ScalarAggregate, metadata: true
+                },
+                PlanCheck { sql: "SELECT SUM($value) AS total FROM $table", answer: answers.sum.clone(), operator: .PushedSum },
+                PlanCheck { sql: "SELECT COUNT(DISTINCT $value) AS u FROM $table", answer: answers.distinct.clone(), operator: .ScalarAggregate },
+            ]
+            for i in 0..limits.len() {
+                let limit = limits[i]
+                cases.push(PlanCheck {
+                    sql: "SELECT $value, COUNT(*) AS n FROM $table GROUP BY $value ORDER BY n DESC, $value LIMIT $limit",
+                    answer: by_count[i].clone(), operator: .GroupedCount, order_keys: 2, limit
+                })
+                cases.push(PlanCheck {
+                    sql: "SELECT $key, COUNT(DISTINCT $value) AS u FROM $table GROUP BY $key ORDER BY u DESC, $key LIMIT $limit",
+                    answer: by_distinct[i].clone(), operator: .HashAggregate, order_keys: 2, limit
+                })
+            }
+            for want in cases {
+                for width in [1u64, 3u64] { check_named_plan(tmp.path(), width, sizes, want)? }
+            }
+        }
+    }
+}
