@@ -5,6 +5,10 @@ namespace bloodfusion
 // group assignment. Only (0, MAX) denotes an unsplit file.
 priv const TASK_HEADER: str = "BFT\x04"
 priv const REPLY_HEADER: str = "BFR\x04"
+// Analysis is opt-in. Keep ordinary tasks and replies byte compatible.
+priv const ANALYZE_HEADER: str = "BFA\x04"
+priv const METRICS_HEADER: str = "BFM\x04"
+priv const METRICS_BYTES: u64 = 5 * 8
 priv const PART_FIXED_BYTES: u64 = 4 + 3 * 8
 
 priv fn put_text(mut out: std.bytes.Bytes, s: str) {
@@ -139,7 +143,7 @@ priv fn frame_buffer(size: u64) -> std.bytes.Bytes fails { RpcError } {
 
 priv fn encode_task_checked(t: Task) -> std.bytes.Bytes fails { RpcError } {
     let out = frame_buffer(task_bytes(t))?
-    out.push_str(TASK_HEADER)
+    out.push_str(if t.analyze { ANALYZE_HEADER } else { TASK_HEADER })
     put_plan(mut out, t.stage)
     out.push_u32_le(t.files.len().to_u32())
     for file in t.files {
@@ -155,7 +159,8 @@ priv fn encode_task_checked(t: Task) -> std.bytes.Bytes fails { RpcError } {
 
 priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     check_frame_size(bytes.len())?
-    if !std.bytes.starts_with(bytes, TASK_HEADER) { fail RpcError { message: "unsupported task format" } }
+    let analyze = std.bytes.starts_with(bytes, ANALYZE_HEADER)
+    if !analyze && !std.bytes.starts_with(bytes, TASK_HEADER) { fail RpcError { message: "unsupported task format" } }
     let r = std.bytes.Reader.new(bytes[TASK_HEADER.len()..bytes.len()])
     let stage = take_plan(mut r)?
     let .Some(n) = r.u32_le() else { fail RpcError { message: "missing file count" } }
@@ -174,13 +179,35 @@ priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
     }
     let counts = take_counts(mut r)?
     let rows = take_rows(mut r)?
-    let task = Task { stage, files, rows, counts }
+    let task = Task { stage, files, rows, counts, analyze }
     if !valid_task_shape(task) { fail RpcError { message: "invalid task shape" } }
     task
 }
 
+priv fn take_metrics(mut r: std.bytes.Reader) -> TaskMetrics fails { RpcError } {
+    let .Some(block) = r.take(METRICS_BYTES) else { fail RpcError { message: "truncated task metrics" } }
+    let stats = TaskMetrics {
+        elapsed_compute: std.bytes.load_u64_le(block, 0),
+        input_rows: std.bytes.load_u64_le(block, 8),
+        row_groups: std.bytes.load_u64_le(block, 16),
+        row_groups_pruned: std.bytes.load_u64_le(block, 24),
+        metadata_rows: std.bytes.load_u64_le(block, 32)
+    }
+    if stats.row_groups_pruned > stats.row_groups || stats.metadata_rows > stats.input_rows {
+        fail RpcError { message: "invalid task metrics" }
+    }
+    stats
+}
+
 priv fn put_reply(mut out: std.bytes.Bytes, reply: Reply) {
-    out.push_str(REPLY_HEADER)
+    if reply.metrics is .Some(stats) {
+        out.push_str(METRICS_HEADER)
+        out.push_u64_le(stats.elapsed_compute)
+        out.push_u64_le(stats.input_rows)
+        out.push_u64_le(stats.row_groups)
+        out.push_u64_le(stats.row_groups_pruned)
+        out.push_u64_le(stats.metadata_rows)
+    } else { out.push_str(REPLY_HEADER) }
     put_text(mut out, reply.error)
     put_counts(mut out, reply.counts)
     put_rows(mut out, reply.rows)
@@ -188,6 +215,7 @@ priv fn put_reply(mut out: std.bytes.Bytes, reply: Reply) {
 
 priv fn encode_reply(reply: Reply) -> std.bytes.Bytes {
     let size = REPLY_HEADER.len() + 4 + reply.error.len() + 4 + 17 * reply.counts.len() + row_block_bytes(reply.rows)
+    if reply.metrics.is_some() { size += METRICS_BYTES }
     let out = frame_buffer(size) catch {
         RpcError { message } => {
             // Preserve the RPC error even when the result cannot fit.
@@ -202,10 +230,12 @@ priv fn encode_reply(reply: Reply) -> std.bytes.Bytes {
 
 priv fn decode_reply(bytes: [u8]) -> Reply fails { RpcError } {
     check_frame_size(bytes.len())?
-    if !std.bytes.starts_with(bytes, REPLY_HEADER) { fail RpcError { message: "unsupported reply format" } }
+    let measured = std.bytes.starts_with(bytes, METRICS_HEADER)
+    if !measured && !std.bytes.starts_with(bytes, REPLY_HEADER) { fail RpcError { message: "unsupported reply format" } }
     let r = std.bytes.Reader.new(bytes[REPLY_HEADER.len()..bytes.len()])
+    let metrics: Option<TaskMetrics> = if measured { .Some(take_metrics(mut r)?) } else { .None }
     let error = take_text(mut r)?
     let counts = take_counts(mut r)?
     let rows = take_rows(mut r)?
-    Reply { error, rows, counts }
+    Reply { error, rows, counts, metrics }
 }

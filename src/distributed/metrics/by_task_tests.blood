@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/stage.rs, mod tests. The first three
+// examples use the upstream counts and task labels verbatim.
+namespace bloodfusion
+
+priv fn output_rows(rows: u64, task_id: Option<u64>) -> Metric {
+    Metric { name: "output_rows", value: rows, task_id }
+}
+
+test "format_metrics_by_task collapses per-task values into a map" {
+    let metrics: Vec<Metric> = [output_rows(100, .Some(0)), output_rows(150, .Some(1)), output_rows(200, .Some(2))]
+    assert format_metrics_by_task(metrics) == "output_rows={0:100, 1:150, 2:200}"
+}
+
+test "format_metrics_by_task keeps task IDs explicit when non-contiguous" {
+    let metrics: Vec<Metric> = [output_rows(100, .Some(0)), output_rows(200, .Some(2))]
+    assert format_metrics_by_task(metrics) == "output_rows={0:100, 2:200}"
+}
+
+test "format_metrics_by_task without task IDs stays scalar" {
+    assert format_metrics_by_task([output_rows(100, .None)]) == "output_rows=100"
+    assert format_metrics_by_task([output_rows(65, .None), output_rows(35, .None)]) == "output_rows=100"
+}
+
+test "per-task metrics combine repeated partitions and sort by priority, name and numeric ID" {
+    let metrics: Vec<Metric> = [
+        Metric { name: "zeta", value: 2 },
+        Metric { name: "elapsed_compute", value: 800, task_id: .Some(10) },
+        output_rows(5, .Some(10)), output_rows(7, .Some(2)), output_rows(8, .Some(10)),
+        Metric { name: "alpha", value: 3 },
+        Metric { name: "elapsed_compute", value: 50, task_id: .Some(2) },
+        Metric { name: "elapsed_compute", value: 450, task_id: .Some(10) },
+        Metric { name: "output_batches", value: 2, task_id: .Some(10) },
+        Metric { name: "output_bytes", value: 2_048, task_id: .Some(10) }
+    ]
+    let entries = format_each_metric_by_task(metrics)
+    assert entries == ["output_rows={2:7, 10:13}", "elapsed_compute={2:50ns, 10:1.25µs}",
+                       "output_bytes={10:2.0 KB}", "output_batches={10:2}", "alpha=3", "zeta=2"]
+    assert format_metrics_by_task(metrics) == std.text.join(entries, ", ")
+    assert metrics[2].value == 5 && metrics[4].value == 8
+}
+
+test "per-task metrics retain min start and max end internally but hide timestamps in display" {
+    let metrics: Vec<Metric> = [
+        Metric { name: "end_timestamp", value: 93, task_id: .Some(2) },
+        Metric { name: "start_timestamp", value: 24, task_id: .Some(2) },
+        Metric { name: "end_timestamp", value: 48, task_id: .Some(2) },
+        Metric { name: "start_timestamp", value: 11, task_id: .Some(2) },
+        output_rows(9, .Some(2))
+    ]
+    let combined = sorted_for_display_by_task_id(aggregate_by_task_id(metrics))
+    assert combined.len() == 3
+    assert combined[1].name == "start_timestamp" && combined[1].value == 11
+    assert combined[2].name == "end_timestamp" && combined[2].value == 93
+    assert format_metrics_by_task(metrics) == "output_rows={2:9}"
+    assert format_metrics_by_task([Metric { name: "end_timestamp", value: 93 }]) == ""
+}
+
+test "metrics_by_task_id partitions raw samples and drops only taskless rows" {
+    let metrics: Vec<Metric> = [output_rows(5, .Some(2)), output_rows(8, .None), output_rows(9, .Some(0)),
+                                output_rows(7, .Some(2)), Metric { name: "end_timestamp", value: 12, task_id: .Some(2) }]
+    let groups = metrics_by_task_id(metrics)
+    assert groups.len() == 2 && !groups.contains(1)
+    let two = groups.get(2)?
+    assert two.len() == 3 && two[0].value == 5 && two[1].value == 7 && two[2].name == "end_timestamp"
+    assert format_metrics_by_task(two) == "output_rows={2:12}"
+    assert format_metrics_by_task(groups.get(0)?) == "output_rows={0:9}"
+    assert metrics_by_task_id([output_rows(8, .None)]).is_empty()
+    // Rust Option sorts None before Some. The first sample determines the
+    // wrapper when a caller mixes labelled and unlabelled values of one name.
+    assert format_metrics_by_task(metrics) == "output_rows=8, 0:9, 2:12"
+}
+
+test "metrics_suffix renders empty, missing and populated plan metrics" {
+    assert metrics_suffix(.None) == ", metrics=[]"
+    assert metrics_suffix(.Some(format_metrics_by_task([]))) == ", metrics=[]"
+    assert metrics_suffix(.Some("output_rows=3, elapsed_compute=50ns")) == ", metrics=[output_rows=3, elapsed_compute=50ns]"
+}
+
+test "per-task metrics use DataFusion count, time and size display units" {
+    // datafusion-common 56, display/human_readable.rs.
+    let counts: Vec<(u64, str)> = [
+        (0, "0"), (999, "999"), (1_000, "1.00 K"), (10_100, "10.10 K"), (99_999, "100.00 K"),
+        (1_532_000, "1.53 M"), (123_456_789, "123.5 M"), (1_000_000_000, "1.00 B"),
+        (999_999_999_999, "1000.0 B"), (42_000_000_000_000, "42.00 T")
+    ]
+    for (count, expected) in counts {
+        assert format_metrics_by_task([output_rows(count, .None)]) == "output_rows=$expected"
+    }
+    let elapsed: Vec<(u64, str)> = [
+        (0, "1ns"), (1, "1ns"), (999, "999ns"), (1_000, "1.00µs"), (1_234, "1.23µs"),
+        (999_999, "1000.00µs"), (1_000_000, "1.00ms"), (11_295_377, "11.30ms"),
+        (999_999_999, "1000.00ms"), (1_000_000_000, "1.00s"), (1_234_567_890, "1.23s")
+    ]
+    for (nanos, expected) in elapsed {
+        assert format_metrics_by_task([Metric { name: "elapsed_compute", value: nanos }]) == "elapsed_compute=$expected"
+    }
+    let metrics: Vec<Metric> = [
+        Metric { name: "mem_used", value: 3_145_728 },
+        Metric { name: "spilled_bytes", value: 2_047 },
+        Metric { name: "spill_count", value: 1 },
+        Metric { name: "spilled_rows", value: 1_234 }
+    ]
+    assert format_metrics_by_task(metrics) == "spill_count=1, spilled_bytes=2047.0 B, spilled_rows=1.23 K, mem_used=3.0 MB"
+}

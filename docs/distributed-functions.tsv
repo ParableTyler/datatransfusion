@@ -881,7 +881,7 @@ src/explain_analyze.rs	57	<DistributedAnalyzeExec as ExecutionPlan>::children	pr
 src/explain_analyze.rs	61	<DistributedAnalyzeExec as ExecutionPlan>::apply_expressions	production	unmapped	-	-
 src/explain_analyze.rs	68	<DistributedAnalyzeExec as ExecutionPlan>::required_input_distribution	production	unmapped	-	-
 src/explain_analyze.rs	72	<DistributedAnalyzeExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
-src/explain_analyze.rs	83	<DistributedAnalyzeExec as ExecutionPlan>::execute	production	unmapped	-	-
+src/explain_analyze.rs	83	<DistributedAnalyzeExec as ExecutionPlan>::execute	production	partial	src/distributed/explain_analyze.blood	PhysicalPlan.execute_analyze
 src/explain_analyze.rs	122	create_output_batch	production	unmapped	-	-
 src/metrics/aggregate_by_name.rs	10	aggregate_by_name	production	unmapped	-	-
 src/metrics/aggregate_by_name.rs	46	tests::keeps_only_labels_shared_by_all_instances	test	unmapped	-	-
@@ -1381,17 +1381,17 @@ src/stage.rs	192	multiply_stats	production	unmapped	-	-
 src/stage.rs	211	multiply_precision	production	unmapped	-	-
 src/stage.rs	226	DistributedTaskContext::from_ctx	production	unmapped	-	-
 src/stage.rs	257	explain_analyze	production	unmapped	-	-
-src/stage.rs	277	display_plan_ascii	production	unmapped	-	-
-src/stage.rs	292	display_ascii	production	unmapped	-	-
+src/stage.rs	277	display_plan_ascii	production	partial	src/distributed/explain_analyze.blood	display_plan_ascii
+src/stage.rs	292	display_ascii	production	partial	src/distributed/explain_analyze.blood	display_ascii
 src/stage.rs	371	display_inner_ascii	production	unmapped	-	-
 src/stage.rs	403	display_inner_distributed_leaf	production	unmapped	-	-
-src/stage.rs	453	aggregate_by_task_id	production	unmapped	-	-
-src/stage.rs	490	sorted_for_display_by_task_id	production	unmapped	-	-
-src/stage.rs	513	format_metrics_by_task	production	unmapped	-	-
-src/stage.rs	518	format_each_metric_by_task	production	unmapped	-	-
-src/stage.rs	550	metrics_suffix	production	unmapped	-	-
+src/stage.rs	453	aggregate_by_task_id	production	ported	src/distributed/metrics/by_task.blood	aggregate_by_task_id
+src/stage.rs	490	sorted_for_display_by_task_id	production	ported	src/distributed/metrics/by_task.blood	sorted_for_display_by_task_id
+src/stage.rs	513	format_metrics_by_task	production	ported	src/distributed/metrics/by_task.blood	format_metrics_by_task
+src/stage.rs	518	format_each_metric_by_task	production	ported	src/distributed/metrics/by_task.blood	format_each_metric_by_task
+src/stage.rs	550	metrics_suffix	production	ported	src/distributed/metrics/by_task.blood	metrics_suffix
 src/stage.rs	558	find_task_id_label	production	unmapped	-	-
-src/stage.rs	568	metrics_by_task_id	production	unmapped	-	-
+src/stage.rs	568	metrics_by_task_id	production	ported	src/distributed/metrics/by_task.blood	metrics_by_task_id
 src/stage.rs	581	format_tasks_for_stage	production	ported	src/distributed/stage.blood	format_tasks_for_stage
 src/stage.rs	587	stage_partition_count	production	ported	src/distributed/stage.blood	stage_partition_count
 src/stage.rs	611	display_plan_graphviz	production	unmapped	-	-

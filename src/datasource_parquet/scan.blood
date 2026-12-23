@@ -99,19 +99,42 @@ priv fn matches_filters(columns: Vec<bloodarrow.Column>, i: u64, filters: [Bound
     true
 }
 
-priv fn scan_parquet(file: [u8], first_group: u64, end_group: u64, plan: Plan, mut g: Groups)
-    fails { parquet.Error } {
+priv fn scan_parquet(file: [u8], first_group: u64, end_group: u64, plan: Plan, mut g: Groups,
+                     analyze: bool = false) -> TaskMetrics fails { parquet.Error } {
     let meta = parquet.read_metadata_slice(file)?
     narrow_row_groups(mut meta, first_group, end_group)?
+    let metrics = TaskMetrics { input_rows: meta.num_rows.to_u64(), row_groups: meta.row_groups.len() }
     let scan = bind_scan(meta, plan)?
-    if scan.excluded { return }
-    if try_statistics(meta, scan, plan, mut g) { return }
+    if scan.excluded {
+        metrics.row_groups_pruned = metrics.row_groups
+        return metrics
+    }
+    if try_statistics(meta, scan, plan, mut g) {
+        metrics.metadata_rows = metrics.input_rows
+        return metrics
+    }
     if g.operator == .PushedSum {
         pushed_aggregate(file, meta, scan, plan, mut g)?
-        return
+        if analyze {
+            // filter_sum_slice exposes no counters. Repeat its exact
+            // metadata check on the parsed footer. Row filters do not count.
+            for i in 0..metrics.row_groups {
+                if meta.row_groups[i].num_rows == 0 || !parquet.row_group_can_match(meta, i, scan.predicates)? {
+                    metrics.row_groups_pruned += 1
+                }
+            }
+        }
+        return metrics
     }
     let dense = DenseCounts { bins: [] }
     let stream = projected_stream(file, move meta, scan)?
+    if analyze {
+        // Capture the original access plan. Selection and batch release
+        // can mark more groups as skipped after decoding has begun.
+        for i in 0..metrics.row_groups {
+            if !stream.access.should_scan(i) { metrics.row_groups_pruned += 1 }
+        }
+    }
     while true {
         let .Some(batch) = next_batch(mut stream)? else { break }
         if g.operator == .GroupedCount {
@@ -134,4 +157,5 @@ priv fn scan_parquet(file: [u8], first_group: u64, end_group: u64, plan: Plan, m
         }
     }
     merge_dense(dense, plan, mut g)
+    metrics
 }

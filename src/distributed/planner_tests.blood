@@ -20,7 +20,7 @@ test "whole file scan tasks cap at available inputs and use round robin" {
     assert scan_tasks(p, files.slice(0, 1), 4)[0].stage.mode == .Single
 }
 
-priv fn reduce_for_test(sql: str, move replies: Vec<Reply>) -> str needs { std.sys.Fs }
+priv fn reduce_for_test(sql: str, move replies: Vec<Reply>) -> str needs { std.sys.Fs, std.sys.Clock }
     fails { RpcError, SqlError, QueryError } {
     let plan = parse_sql(sql)?
     let count = replies.len()
@@ -35,7 +35,7 @@ priv fn reduce_for_test(sql: str, move replies: Vec<Reply>) -> str needs { std.s
 }
 
 test "partial top one is unsafe until after equal keys have met" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
         let parts: Vec<Reply> = [
             Reply { counts: [Frequency { key: .Some(-2), count: 4 }, Frequency { key: .Some(5), count: 5 }] },
             Reply { counts: [Frequency { key: .Some(-2), count: 4 }, Frequency { key: .None, count: 6 }] },
@@ -46,7 +46,7 @@ test "partial top one is unsafe until after equal keys have met" {
 }
 
 test "overlapping distinct values count once per key across workers" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
         let sql = "SELECT k, COUNT(DISTINCT x) AS n, SUM(v) FROM events GROUP BY k ORDER BY n DESC, k"
         let a = Row { key: .Some(1), cells: [Cell.of(2), Cell.of(3)], distinct: [17, -5] }
         let b = Row { key: .Some(1), cells: [Cell.of(2), Cell.of(-4)], distinct: [17, 29] }
@@ -57,7 +57,7 @@ test "overlapping distinct values count once per key across workers" {
 }
 
 test "invalid tasks and missing files fail the request" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
         let sql = "SELECT COUNT(*) FROM events"
         for name in ["../other.parquet", "no.parquet", "/p.parquet", "table.csv"] {
             let task = Task { stage: stage_plan(parse_sql(sql)?, .Single), files: [Part { name: name.clone(), size: 2 }] }
@@ -95,7 +95,7 @@ test "complete distinct groups send only the winning cardinalities" {
 }
 
 test "stages reject empty scans, files on reducers and pre-aggregated scan inputs" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
         let sql = "SELECT k, COUNT(*) FROM events GROUP BY k"
         let plan = parse_sql(sql)?
         let tasks: Vec<Task> = [
@@ -153,7 +153,7 @@ test "equivalent inputs encode the same executable task without SQL or output al
 }
 
 test "ordered exchanges produce sorted runs even when fetch exceeds local rows" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Fixed } {
         for suffix in ["", " LIMIT 100"] {
             let plan = parse_sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n DESC, k$suffix")?
             let task = Task { stage: stage_plan(plan, .FinalPartitioned), counts: [

@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Apache DataFusion 55.3.0, datasource-parquet/src/{metrics,
+// row_group_filter}.rs and physical-expr-common/src/metrics/elapsed_compute.rs.
+namespace bloodfusion
+
+/// Counters for a completed worker task. elapsed_compute is worker time
+/// in nanoseconds, excluding request decoding and reply encoding.
+/// input_rows counts assigned rows before pruning for scans and incoming
+/// partial aggregate states for reducers. Only scans have Parquet counters.
+/// row_groups_pruned counts groups excluded by metadata. metadata_rows
+/// counts rows answered by an exact aggregate from the footer.
+@derive(Copy, Eq)
+pub struct TaskMetrics {
+    pub elapsed_compute: u64 = 0
+    pub input_rows: u64 = 0
+    pub row_groups: u64 = 0
+    pub row_groups_pruned: u64 = 0
+    pub metadata_rows: u64 = 0
+}

@@ -52,6 +52,24 @@ the maximum parallelism available on small inputs. When workers outnumber
 files, a single file can supply several tasks. Each owns a contiguous range
 of whole Parquet row groups. The ranges appear in `explain` output.
 
+### Inspect a running plan
+
+`explain` prints the plan without starting workers. `analyze` runs it once
+and prints the actual stage and task measurements. Use the query above.
+
+```sh
+target/bloodfusion analyze bench/data local:4 "$sql" 1
+target/bloodfusion analyze bench/data 4 "$sql" 1
+```
+
+[PhysicalPlan.execute_analyze](src/distributed/explain_analyze.blood) returns
+both the original result and structured per-task measurements. Scan inputs
+count assigned rows before pruning. Reducer inputs count partial aggregate
+states. Worker times exclude the wire codec. Request and reply bytes
+exclude TCP framing and are reported only for remote calls. The pushed
+sum kernel exposes no pruning counter, so analysis repeats its metadata
+check on the parsed footer. Use ordinary queries for timing comparisons.
+
 ### Compare engines and worker counts
 
 With the [benchmark binaries and eight ClickBench shards](bench/README.md#reproduce)

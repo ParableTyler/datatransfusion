@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/stage.rs, aggregate_by_task_id through
+// metrics_by_task_id. Blood keeps the numeric task label directly on each
+// sample. A Vec<Metric> is a snapshot of the operator's scalar metrics.
+namespace bloodfusion
+
+priv struct Metric {
+    name: str
+    value: u64
+    task_id: Option<u64> = .None
+}
+
+@derive(Eq, Hash)
+priv struct MetricKey { name: str, task_id: Option<u64> }
+
+// Aggregate only samples from the same task. A missing label is a separate
+// bucket, even when task zero also ran. DataFusion's Time::add records at
+// least one nanosecond per sample and its atomic counters wrap on overflow.
+priv fn aggregate_by_task_id(metrics: Vec<Metric>) -> Vec<Metric> {
+    let totals: Map<MetricKey, u64> = Map.new()
+    for metric in metrics {
+        let key = MetricKey { name: metric.name.clone(), task_id: metric.task_id }
+        let sample = if metric.name == "elapsed_compute" { std.num.max(1, metric.value) } else { metric.value }
+        let value = if totals.lookup(key) is .Some(current) {
+            match metric.name {
+                "start_timestamp" => std.num.min(current, sample),
+                "end_timestamp" => std.num.max(current, sample),
+                _ => current.wrapping_add(sample),
+            }
+        } else { sample }
+        totals.insert(move key, value)
+    }
+    let result = Vec.with_capacity<Metric>(totals.len())
+    let entries = Map.into_entries(move totals)
+    for (key, value) in move entries {
+        result.push(Metric { name: move key.name, value, task_id: key.task_id })
+    }
+    result
+}
+
+// DataFusion 56, physical-expr-common/src/metrics/value.rs,
+// MetricValue::display_sort_key for built-in scalar metrics and named counts.
+priv fn metric_display_sort_key(name: str) -> u64 {
+    match name {
+        "output_rows" => 0,
+        "elapsed_compute" => 1,
+        "output_bytes" => 2,
+        "output_batches" => 3,
+        "page_index_pages_skipped_by_fully_matched" | "limit_pruned_rows" => 8,
+        "spill_count" => 10,
+        "spilled_bytes" => 11,
+        "spilled_rows" => 12,
+        "mem_used" => 13,
+        "start_timestamp" => 18,
+        "end_timestamp" => 19,
+        _ => 14,
+    }
+}
+
+priv fn sorted_for_display_by_task_id(move metrics: Vec<Metric>) -> Vec<Metric> {
+    metrics.sort_by { a, b =>
+        let left = metric_display_sort_key(a.name)
+        let right = metric_display_sort_key(b.name)
+        if left != right { return left.cmp(right) }
+        if a.name != b.name { return a.name.cmp(b.name) }
+        match (a.task_id, b.task_id) {
+            (.Some(x), .Some(y)) => x.cmp(y),
+            (.None, .None) => .Equal,
+            (.Some(_), .None) => .Greater,
+            (.None, .Some(_)) => .Less,
+        }
+    }
+    move metrics
+}
+
+// DataFusion 56, common/src/display/human_readable.rs. Counts use decimal
+// multiples, byte sizes use binary multiples, and times are in nanoseconds.
+priv fn human_readable_count(count: u64) -> str {
+    if count < 1_000 { return "$count" }
+    let (divisor, unit) = if count >= 1_000_000_000_000 { (1_000_000_000_000.0f64, "T") }
+        else if count >= 1_000_000_000 { (1_000_000_000.0f64, "B") }
+        else if count >= 1_000_000 { (1_000_000.0f64, "M") }
+        else { (1_000.0f64, "K") }
+    let scaled = count.to_f64() / divisor
+    let digits: u64 = if scaled >= 100.0 { 1 } else { 2 }
+    "${std.text.fmt_f64_fixed_ties_even(scaled, digits)} $unit"
+}
+
+priv fn human_readable_size(bytes: u64) -> str {
+    let (divisor, unit) = if bytes >= 2u64 << 40 { (1u64 << 40, "TB") }
+        else if bytes >= 2u64 << 30 { (1u64 << 30, "GB") }
+        else if bytes >= 2u64 << 20 { (1u64 << 20, "MB") }
+        else if bytes >= 2u64 << 10 { (1u64 << 10, "KB") }
+        else { (1u64, "B") }
+    "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / divisor.to_f64(), 1)} $unit"
+}
+
+priv fn human_readable_duration(nanos: u64) -> str {
+    if nanos < 1_000 { return "${nanos}ns" }
+    let (divisor, unit) = if nanos >= 1_000_000_000 { (1_000_000_000.0f64, "s") }
+        else if nanos >= 1_000_000 { (1_000_000.0f64, "ms") }
+        else { (1_000.0f64, "µs") }
+    "${std.text.fmt_f64_fixed_ties_even(nanos.to_f64() / divisor, 2)}$unit"
+}
+
+priv fn format_metric_value(metric: Metric) -> str {
+    match metric.name {
+        "elapsed_compute" => if metric.value == 0 { "NOT RECORDED" } else { human_readable_duration(metric.value) },
+        "output_bytes" | "spilled_bytes" | "mem_used" => human_readable_size(metric.value),
+        _ => human_readable_count(metric.value),
+    }
+}
+
+priv fn format_metrics_by_task(metrics: Vec<Metric>) -> str {
+    std.text.join(format_each_metric_by_task(metrics), ", ")
+}
+
+// Each contiguous name becomes one entry. The first label determines
+// whether to wrap the values in braces, as in the upstream formatter.
+priv fn format_each_metric_by_task(metrics: Vec<Metric>) -> Vec<str> {
+    let sorted = sorted_for_display_by_task_id(aggregate_by_task_id(metrics))
+    let result: Vec<str> = []
+    let i: u64 = 0
+    while i < sorted.len() {
+        let first = i
+        let name = sorted[i].name
+        if name == "start_timestamp" || name == "end_timestamp" { i += 1; continue }
+        let labelled = sorted[i].task_id.is_some()
+        let group = "$name="
+        if labelled { group.push("{") }
+        while i < sorted.len() && sorted[i].name == name {
+            if first != i { group.push(", ") }
+            if sorted[i].task_id is .Some(id) { group.push("$id:") }
+            group.push(format_metric_value(sorted[i]))
+            i += 1
+        }
+        if labelled { group.push("}") }
+        result.push(move group)
+    }
+    result
+}
+
+priv fn metrics_suffix(formatted: Option<str>) -> str {
+    let value = formatted ?? ""
+    ", metrics=[$value]"
+}
+
+// Keep the original samples in input order for task-specific displays.
+priv fn metrics_by_task_id(metrics: Vec<Metric>) -> Map<u64, Vec<Metric>> {
+    let groups: Map<u64, Vec<Metric>> = Map.new()
+    for metric in metrics {
+        if metric.task_id is .Some(id) { groups.push_entry(id, metric.clone()) }
+    }
+    groups
+}

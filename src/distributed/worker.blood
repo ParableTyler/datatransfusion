@@ -1,6 +1,7 @@
 namespace bloodfusion
 
-priv fn scan_part(dir: str, part: Part, plan: Plan, mut g: Groups) needs { std.sys.Fs } fails { QueryError } {
+priv fn scan_part(dir: str, part: Part, plan: Plan, mut g: Groups, analyze: bool = false)
+    -> TaskMetrics needs { std.sys.Fs } fails { QueryError } {
     let name = part.name
     if !name.ends_with(".parquet") || name.contains("/") || name.contains("\\") || name.contains("\0") {
         fail QueryError { message: "expected a Parquet file name" }
@@ -16,8 +17,11 @@ priv fn scan_part(dir: str, part: Part, plan: Plan, mut g: Groups) needs { std.s
         std.sys.IoError { .. } => fail QueryError { message: "cannot map $path" }
     }
     defer { let _ = try std.ReadMap.close(move mapping) }
-    let scanned = try scan_parquet(mapping.view_of(), part.first_group, part.end_group, plan, mut g)
-    if scanned is .Err(e) { fail QueryError { message: "$path: $e" } }
+    let scanned = try scan_parquet(mapping.view_of(), part.first_group, part.end_group, plan, mut g, analyze)
+    match scanned {
+        .Ok(metrics) => metrics
+        .Err(e) => fail QueryError { message: "$path: $e" }
+    }
 }
 
 // Only a sole scan or a reducer sees complete groups. Partial scans must
@@ -35,11 +39,14 @@ priv fn partition_reply(move g: Groups, plan: Plan, complete: bool) -> Reply {
     Reply { rows: move g.rows }
 }
 
-priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs } {
+priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs, std.sys.Clock } {
     if !valid_task_shape(task) { return Reply { error: "invalid task shape" } }
+    let start = if task.analyze { std.sys.Clock.now() } else { 0 }
+    let metrics = TaskMetrics {}
     let plan = task.stage.expressions
     let g = groups_for_operator(plan, task.stage.operator)
     if task.stage.mode == .FinalPartitioned {
+        if task.analyze { metrics.input_rows = task.counts.len() + task.rows.len() }
         if g.operator == .GroupedCount {
             g.freq.counts.reserve(task.counts.len())
             for item in task.counts {
@@ -53,13 +60,26 @@ priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs } {
         }
     } else {
         for part in task.files {
-            scan_part(dir, part, plan, mut g) catch { QueryError { message } => return Reply { error: message } }
+            let scan = scan_part(dir, part, plan, mut g, task.analyze) catch {
+                QueryError { message } => return Reply { error: message }
+            }
+            if task.analyze {
+                metrics.input_rows += scan.input_rows
+                metrics.row_groups += scan.row_groups
+                metrics.row_groups_pruned += scan.row_groups_pruned
+                metrics.metadata_rows += scan.metadata_rows
+            }
         }
     }
-    partition_reply(move g, plan, task.stage.mode != .Partial)
+    let reply = partition_reply(move g, plan, task.stage.mode != .Partial)
+    if task.analyze {
+        metrics.elapsed_compute = std.sys.Clock.now() - start
+        reply.metrics = .Some(metrics)
+    }
+    reply
 }
 
-priv fn handle_request(dir: str, request: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } {
+priv fn handle_request(dir: str, request: [u8]) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } {
     let task = decode_task(request) catch {
         RpcError { message } => return encode_reply(Reply { error: message })
     }

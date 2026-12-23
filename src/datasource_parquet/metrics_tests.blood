@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace bloodfusion
+
+priv fn metric_part(dir: str, name: str, move file: std.bytes.Bytes) -> Part
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = file.len()
+    std.sys.Fs.write(std.path.join(dir, name), std.bytes.Bytes.into_vec(move file))?
+    Part { name: name.clone(), size }
+}
+
+priv fn metric_scan(dir: str, files: Vec<Part>, sql: str, expected: str) -> TaskMetrics
+    needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { QueryError, SqlError } {
+    let plan = parse_sql(sql)?
+    let task = Task { stage: stage_plan(plan, .Single), files: files.clone() }
+    let plain = execute_task(dir, task)
+    task.analyze = true
+    let measured = execute_task(dir, task)
+    for reply in [plain.clone(), measured.clone()] {
+        if !reply.error.is_empty() { fail QueryError { message: reply.error.clone() } }
+        std.r#test.assert_eq_str(sql, format_rows(reply.rows, plan), expected)
+    }
+    assert plain.metrics.is_none()
+    let .Some(counters) = measured.metrics else { fail QueryError { message: "missing metrics for $sql" } }
+    counters
+}
+
+// The middle group has a damaged k page. Every successful filtered read of
+// k must have avoided that page, by statistics or by the first decoded filter.
+test "worker pruning counts only groups skipped by metadata across all scan operators" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("metrics-prune-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let files: Vec<Part> = [metric_part(tmp.path(), "data.parquet", broken_middle_page()?)?]
+        for (sql, expected, pruned) in [
+            ("SELECT COUNT(*), SUM(v) FROM t WHERE k > 8", "2\t33", 1u64),
+            ("SELECT MIN(v), MAX(v) FROM t WHERE k > 8", "16\t17", 1),
+            ("SELECT k, COUNT(*) FROM t WHERE k > 8 GROUP BY k ORDER BY k", "9\t1\n10\t1", 1),
+            ("SELECT k, SUM(v) FROM t WHERE k > 8 GROUP BY k ORDER BY k", "9\t17\n10\t16", 1),
+            ("SELECT SUM(k) FROM t WHERE k < 0", "NULL", 3),
+            ("SELECT k, COUNT(*) FROM t WHERE missing > 0 GROUP BY k", "", 3),
+            ("SELECT SUM(k) FROM t WHERE v <> 0 AND v <> 1", "26", 0),
+            ("SELECT k, SUM(v) FROM t WHERE v <> 0 AND v <> 1 GROUP BY k ORDER BY k", "7\t15\n9\t17\n10\t16", 0)
+        ] {
+            let m = metric_scan(tmp.path(), files, sql, expected)?
+            assert m.input_rows == 5 && m.row_groups == 3 && m.metadata_rows == 0
+            std.r#test.assert_eq(sql, m.row_groups_pruned, pruned)
+        }
+    }
+}
+
+test "worker metrics add assigned groups across files and credit only exact footer answers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("metrics-footer-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let first = metric_part(tmp.path(), "first.parquet", broken_middle_page()?)?
+        first.first_group = 1
+        first.end_group = 3
+        let other = sample_grouped_parquet("k", [8, 3, -5], "v", [9, -9, 1], [3], false)
+        let second = metric_part(tmp.path(), "second.parquet", move other)?
+        let files: Vec<Part> = [first.clone(), second]
+        let all = metric_scan(tmp.path(), files, "SELECT COUNT(*) FROM t", "7")?
+        assert all.input_rows == 7 && all.row_groups == 3 && all.row_groups_pruned == 0 && all.metadata_rows == 7
+        let mixed = metric_scan(tmp.path(), files, "SELECT COUNT(*), MIN(k), MAX(k) FROM t", "7\t-5\t10")?
+        assert mixed.input_rows == 7 && mixed.row_groups == 3 && mixed.row_groups_pruned == 0 && mixed.metadata_rows == 4
+        let plan = parse_sql("SELECT COUNT(*) FROM t WHERE k > 8")?
+        let task = Task { stage: stage_plan(plan, .Partial), files: [first], analyze: true }
+        let partial = execute_task(tmp.path(), task)
+        let .Some(m) = partial.metrics else { assert false; return }
+        assert partial.rows[0].cells[0].lo == 1
+        assert m.input_rows == 4 && m.row_groups == 2 && m.row_groups_pruned == 1 && m.metadata_rows == 0
+        // A failing scan must not return counters for previously completed files.
+        task.stage = stage_plan(parse_sql("SELECT SUM(k) FROM t")?, .Partial)
+        task.files = [files[1].clone(), files[0].clone()]
+        let failed = execute_task(tmp.path(), task)
+        assert !failed.error.is_empty() && failed.metrics.is_none()
+    }
+}
+
+test "reducers time only analyzed tasks and count states instead of source rows" {
+    provide { std.sys.Fs.Empty, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.nanos(37))
+        let count = parse_sql("SELECT k, COUNT(*) FROM t GROUP BY k")?
+        let sum = parse_sql("SELECT k, SUM(v) FROM t GROUP BY k")?
+        let counts: Vec<Frequency> = [Frequency { key: .Some(4), count: 70 }, Frequency { key: .Some(4), count: 30 }]
+        let rows: Vec<Row> = [Row { key: .Some(4), cells: [Cell.of(70)] }, Row { key: .Some(4), cells: [Cell.of(30)] }]
+        for task in [
+            Task { stage: stage_plan(count, .FinalPartitioned), counts },
+            Task { stage: stage_plan(sum, .FinalPartitioned), rows }
+        ] {
+            let before = std.sys.Clock.Test.reading()
+            let plain = execute_task("unused", task)
+            assert plain.metrics.is_none() && std.sys.Clock.Test.reading() == before
+            let measured = task.clone()
+            measured.analyze = true
+            let reply = execute_task("unused", measured)
+            assert reply.rows.len() == 1 && reply.rows[0].cells[0].lo == 100
+            assert reply.metrics == .Some(TaskMetrics { elapsed_compute: 37, input_rows: 2 })
+        }
+        let empty = Task { stage: stage_plan(count, .FinalPartitioned), analyze: true }
+        assert execute_task("unused", empty).metrics == .Some(TaskMetrics { elapsed_compute: 37 })
+    }
+}

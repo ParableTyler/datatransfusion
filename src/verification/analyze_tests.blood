@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from datafusion-distributed 6.0.0, tests/metrics_collection.rs
+// (aggregation, UNION, per-task display and failure) and src/stage.rs.
+namespace bloodfusion
+
+priv const ANALYZE_GROUPS: str = "SELECT bucket, COUNT(DISTINCT reading), SUM(reading) AS total FROM observations WHERE reading >= 0 GROUP BY bucket ORDER BY total DESC, bucket LIMIT 2 OFFSET 1"
+priv const ANALYZE_UNION: str = "SELECT bucket, COUNT(*) AS n FROM observations WHERE reading >= 0 GROUP BY bucket UNION ALL SELECT bucket, COUNT(*) FROM observations WHERE reading < 0 GROUP BY bucket ORDER BY bucket, n LIMIT 6 OFFSET 1"
+
+priv fn analysis_segment(negative: bool) -> std.bytes.Bytes {
+    let readings: Vec<i64> = [5, -11, 7, 6, -2, 9, 7, 8, 8, 11, 3]
+    if negative {
+        for value in mut readings { if value > 0 { value = -value } }
+    }
+    sample_grouped_parquet("bucket", [1, 2, 3, 4, 2, 4, 3, 5, 5, 1, 4],
+        "reading", readings, [4, 3, 4], true)
+}
+
+// Two unequal files. One negative-only group in a, two mixed groups in b.
+// All groups carry exact statistics. Shared keys and values cross the files.
+priv fn analyze_files(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = sample_grouped_parquet("bucket", [0, 2, 1, 4, 2, 2, 1],
+        "reading", [-9, -3, 5, 3, 10, 10, 8], [2, 5], true)
+    let second = analysis_segment(false)
+    std.sys.Fs.write(std.path.join(dir, "a.parquet"), std.bytes.Bytes.into_vec(move first))?
+    std.sys.Fs.write(std.path.join(dir, "b.parquet"), std.bytes.Bytes.into_vec(move second))?
+}
+
+// Compare logical counts and task labels, independently of the clock,
+// indentation, metric order and duration units.
+priv fn compact_report(report: str) -> str {
+    report.replace(" ", "").replace("\t", "").replace("\n", "").replace("\r", "")
+}
+
+priv fn check_root_rows(report: str, expected: u64) needs { std.r#test.Asserts } {
+    let root = compact_report(report).split("Stage")[0]
+    assert root.contains("DistributedExec") && root.contains("elapsed=")
+    let fields = root.split("output_rows=")
+    assert fields.len() == 2
+    let value = fields[1]
+    let n = 0u64
+    while n < value.len() && std.text.is_ascii_digit(value.byte(n)) { n += 1 }
+    std.r#test.assert_eq_str("root output rows", value[..n], "$expected")
+}
+
+priv fn check_scan_report(report: str, pruned: str) needs { std.r#test.Asserts } {
+    let text = compact_report(report)
+    assert text.contains("Stage") && text.contains("elapsed_compute=") && !text.contains("metrics=[]")
+    assert text.contains("input_rows={0:7,1:11}")
+    assert text.contains("row_groups={0:2,1:3}")
+    assert text.contains("row_groups_pruned=$pruned")
+}
+
+// Ensure instrumentation does not change the rows, cardinalities or plan
+// later seen by an ordinary execution of this same prepared object.
+priv fn analyzed_rows(physical: PhysicalPlan, workers: Vec<std.sys.SocketAddr>, expected: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, std.r#test.Asserts }
+    fails { QueryError } {
+    let original = physical.explain()
+    let analyzed = physical.execute_analyze(workers)?
+    let actual = analyzed.result
+    let ordinary = physical.execute(workers)?
+    std.r#test.assert_eq_str("analyzed result", format_rows(actual.rows, physical.logical), expected)
+    std.r#test.assert_eq_str("ordinary result", format_rows(ordinary.rows, physical.logical), expected)
+    assert actual.scans == ordinary.scans && actual.reducers == ordinary.reducers
+    assert actual.partial_rows == ordinary.partial_rows
+    let scans = 0u64
+    let reducers = 0u64
+    let partials = 0u64
+    for stage in analyzed.stages {
+        for task in stage.tasks {
+            if stage.reducer { reducers += 1 }
+            else { scans += 1; partials += task.output_rows }
+            assert (task.request_bytes > 0) == !workers.is_empty()
+            assert (task.reply_bytes > 0) == !workers.is_empty()
+        }
+    }
+    assert scans == actual.scans && reducers == actual.reducers && partials == actual.partial_rows
+    assert physical.explain() == original
+    check_root_rows(analyzed.plan, actual.rows.len())
+    analyzed.plan.clone()
+}
+
+test "analyze reports pruning and post-offset rows on reused local and TCP plans" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("analyze-workers-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        analyze_files(tmp.path())?
+        let grouped = prepare(tmp.path(), parse_sql(ANALYZE_GROUPS)?, PlannerConfig { workers: 2, bytes_per_task: 1 })?
+        let .Union(inputs) = parse_query(ANALYZE_UNION)? else { assert false; return }
+        let union = prepare_union(tmp.path(), inputs, PlannerConfig { workers: 3, bytes_per_task: 1 })?
+        let endpoints: Vec<std.sys.SocketAddr> = []
+        let children = Vec.new_linear<std.sys.PipeChild>()
+        defer cleanup(move children)
+        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+            for spec in ["local:2", "2"] {
+                let cmd = std.sys.command(bin)
+                cmd.args = ["analyze", tmp.path().clone(), spec.clone(), ANALYZE_GROUPS, "1"]
+                let out = std.sys.Process.run(cmd)?
+                assert out.stdout.contains("request_bytes=") == (spec == "2")
+                assert out.stdout.contains("reply_bytes=") == (spec == "2")
+                check_root_rows(out.stdout, 2)
+                check_scan_report(out.stdout, "{0:1,1:0}")
+            }
+            let cmd = std.sys.command(bin)
+            cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
+            cmd.stderr = .Inherit
+            for i in 0..3 {
+                children.push_linear(std.sys.spawn_stdin(cmd)?)
+                endpoints.push(ready(mut children[i])?)
+            }
+        }
+        let targets: Vec<Vec<std.sys.SocketAddr>> = [[]]
+        if !endpoints.is_empty() { targets.push(move endpoints) }
+        for workers in targets {
+            let scans = workers.slice(0, std.num.min(workers.len(), 2))
+            // Totals before offset, in order, are 29, 21, 20, 16 and 14.
+            let expected = "4\t3\t21\n2\t1\t20"
+            let before = analyzed_rows(grouped, scans, expected)?
+            check_scan_report(before, "{0:1,1:0}")
+            let results = "1\t4\n2\t2\n2\t3\n3\t2\n4\t4\n5\t2"
+            let combined = analyzed_rows(union, workers, results)?
+            // The second child's task 0 executes on outer slot 2. Each
+            // child owns one scan stage and its own task numbering.
+            let stages = compact_report(combined).split("Stage")
+            assert stages.len() == 4 && stages[0].contains("DistributedUnionExec")
+            assert stages[1].starts_with("0c0") && stages[1].contains("input_rows={0:7,1:11}")
+            assert stages[1].contains("row_groups_pruned={0:1,1:0}")
+            assert stages[2].starts_with("1c0") && stages[2].contains("HashShuffle")
+            assert stages[3].starts_with("2c1") && stages[3].contains("input_rows={0:18}")
+            assert stages[3].contains("row_groups_pruned={0:2}")
+
+            // Reuse must observe rescans, not accumulated or cached counters.
+            let path = tmp.join("b.parquet")?
+            let bytes = std.sys.Fs.read(path)?
+            let negative = analysis_segment(true)
+            assert negative.len() == bytes.len()
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move negative))?
+            let changed = analyzed_rows(grouped, scans, "1\t2\t13\n4\t1\t3")?
+            check_scan_report(changed, "{0:1,1:3}")
+            std.sys.Fs.write(path, b"invalid")?
+            let .Err(problem) = try grouped.execute_analyze(scans) else { assert false; return }
+            assert problem.message.contains("b.parquet")
+            std.sys.Fs.write(path, bytes)?
+            check_scan_report(analyzed_rows(grouped, scans, expected)?, "{0:1,1:0}")
+            check_scan_report(before, "{0:1,1:0}")
+        }
+    }
+}
+
+test "analyze distinguishes metadata rows, pruned input, and no scheduled tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("analyze-empty-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        analyze_files(tmp.path())?
+        let metadata = "SELECT COUNT(*), MIN(reading), MAX(reading) FROM observations"
+        let report = analyzed_rows(physical_plan(tmp.path(), metadata, 2, 1)?, [], "18\t-11\t11")?
+        check_scan_report(report, "{0:0,1:0}")
+        assert compact_report(report).contains("metadata_rows={0:7,1:11}")
+
+        let pruned = "SELECT bucket, COUNT(*) FROM observations WHERE reading > 90 GROUP BY bucket"
+        let empty = analyzed_rows(physical_plan(tmp.path(), pruned, 2, 1)?, [], "")?
+        check_scan_report(empty, "{0:2,1:3}")
+        for (sql, expected) in [("$metadata LIMIT 0", ""), ("$metadata WHERE reading > 5 AND reading < 1", "0\tNULL\tNULL")] {
+            let no_tasks = analyzed_rows(physical_plan(tmp.path(), sql, 2, 1)?, [], expected)?
+            assert !no_tasks.contains("input_rows=")
+        }
+    }
+}
+
+test "analyze attributes only the assigned row groups to each split scan" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("analyze-splits-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = analysis_segment(false)
+        std.sys.Fs.write(tmp.join("split.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let sql = "SELECT bucket, COUNT(*) FROM observations WHERE reading > 7 GROUP BY bucket ORDER BY bucket"
+        let grouped = analyzed_rows(physical_plan(tmp.path(), sql, 3, 1)?, [], "1\t1\n4\t1\n5\t2")?
+        let text = compact_report(grouped)
+        assert text.contains("input_rows={0:4,1:3,2:4}")
+        assert text.contains("row_groups={0:1,1:1,2:1}")
+        assert text.contains("row_groups_pruned={0:1,1:0,2:0}")
+        let scalar = physical_plan(tmp.path(), "SELECT COUNT(*) FROM observations", 3, 1)?
+        let metadata = analyzed_rows(scalar, [], "11")?
+        assert compact_report(metadata).contains("metadata_rows={0:4,1:3,2:4}")
+    }
+}

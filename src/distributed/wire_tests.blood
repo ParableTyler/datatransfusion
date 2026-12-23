@@ -238,3 +238,31 @@ test "outgoing frame sizes are checked before capacity reservation" {
     assert valid_state_row(t.stage.expressions, reply.rows[0], true)
     assert reply.rows[0].distinct == t.rows[0].distinct
 }
+
+test "analyze frames retain task instructions and metrics without changing normal messages" {
+    let t = Task { stage: stage_plan(distinct_state_plan(), .FinalPartitioned), rows: [distinct_state_row()] }
+    let normal = encode_task(t)
+    assert !decode_task(normal)?.analyze
+    t.analyze = true
+    let measured = encode_task(t)
+    assert measured.len() == normal.len()
+    assert !std.bytes.eq(normal, measured)
+    let copy = decode_task(measured)?
+    assert copy.analyze && copy.rows[0].distinct == t.rows[0].distinct
+    let metrics = TaskMetrics { elapsed_compute: std.u64.MAX, input_rows: 900, row_groups: 3,
+                                row_groups_pruned: 1, metadata_rows: 202 }
+    let data = Reply { rows: t.rows.clone() }
+    let plain = encode_reply(data)
+    assert decode_reply(plain)?.metrics.is_none()
+    data.metrics = .Some(metrics)
+    let frame = encode_reply(data)
+    assert frame.len() == plain.len() + 40
+    let output = decode_reply(frame)?
+    assert output.metrics == .Some(metrics) && output.rows[0].distinct == t.rows[0].distinct
+    for i in 0..frame.len() { assert (try decode_reply(frame.view_range(0, i))).is_err() }
+    frame.put_u64_le(4 + 3 * 8, 4)
+    assert (try decode_reply(frame)).is_err()
+    frame.put_u64_le(4 + 3 * 8, 1)
+    frame.put_u64_le(4 + 4 * 8, 901)
+    assert (try decode_reply(frame)).is_err()
+}

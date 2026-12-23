@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// datafusion-distributed 6.0.0, src/explain_analyze.rs and src/stage.rs.
+// This executor has one operator pipeline per task. Metrics arrive in the
+// reply for that pipeline rather than an asynchronous operator tree.
+namespace bloodfusion
+
+/// Worker counters and the actual request/reply payload sizes measured at
+/// the coordinator. In-process tasks never send bytes over the transport.
+@derive(Copy)
+pub struct TaskProfile {
+    pub stats: TaskMetrics
+    pub output_rows: u64
+    pub request_bytes: u64
+    pub reply_bytes: u64
+}
+
+/// Stages are numbered in execution order. Each task index is local to its
+/// stage, including when multiple union inputs share one worker slot.
+pub struct StageProfile {
+    pub child: Option<u64>
+    pub reducer: bool
+    pub tasks: Vec<TaskProfile>
+    priv operator: AggregateExec
+    priv mode: AggregateMode
+}
+
+priv struct ExecutionMetrics {
+    enabled: bool = false
+    stages: Vec<StageProfile> = []
+}
+
+priv fn record_stage(mut execution: ExecutionMetrics, child: Option<u64>,
+                                      plan: StagePlan, replies: Vec<Reply>) fails { QueryError } {
+    let tasks = Vec.with_capacity<TaskProfile>(replies.len())
+    for reply in replies {
+        let .Some(stats) = reply.metrics else { fail QueryError { message: "worker omitted requested task metrics" } }
+        if plan.mode == .FinalPartitioned && (stats.row_groups != 0 || stats.metadata_rows != 0) {
+            fail QueryError { message: "unexpected scan metrics on reducer" }
+        }
+        tasks.push(TaskProfile {
+            stats, output_rows: reply.rows.len() + reply.counts.len(),
+            request_bytes: reply.request_bytes, reply_bytes: reply.reply_bytes
+        })
+    }
+    execution.stages.push(StageProfile {
+        child, tasks, reducer: plan.mode == .FinalPartitioned, operator: plan.operator, mode: plan.mode
+    })
+}
+
+/// One execution, with both exact measurements and the human-readable plan.
+/// elapsed_ns covers execution through the final offset, excluding display.
+pub struct AnalyzedQuery {
+    pub result: QueryRows
+    pub elapsed_ns: u64
+    pub stages: Vec<StageProfile>
+    pub plan: str
+}
+
+/// Execute the prepared query once. Worker errors abort analysis. No
+/// results or counters are stored on the reusable plan.
+pub fn PhysicalPlan.execute_analyze(physical: PhysicalPlan, endpoints: Vec<std.sys.SocketAddr>) -> AnalyzedQuery
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    let metrics = ExecutionMetrics { enabled: true }
+    let start = std.sys.Clock.now()
+    let result = execute_with_metrics(physical, endpoints, mut metrics)?
+    let elapsed_ns = std.sys.Clock.now() - start
+    let plan = display_plan_ascii(physical, result, elapsed_ns, metrics.stages)
+    AnalyzedQuery { result, elapsed_ns, stages: move metrics.stages, plan }
+}
+
+priv fn stage_metrics(stage: StageProfile) -> Vec<Metric> {
+    let metrics: Vec<Metric> = []
+    for i in 0..stage.tasks.len() {
+        let task = stage.tasks[i]
+        let task_id: Option<u64> = .Some(i)
+        metrics.push(Metric { name: "output_rows", value: task.output_rows, task_id })
+        metrics.push(Metric { name: "elapsed_compute", value: task.stats.elapsed_compute, task_id })
+        metrics.push(Metric { name: "input_rows", value: task.stats.input_rows, task_id })
+        if !stage.reducer {
+            metrics.push(Metric { name: "row_groups", value: task.stats.row_groups, task_id })
+            metrics.push(Metric { name: "row_groups_pruned", value: task.stats.row_groups_pruned, task_id })
+            metrics.push(Metric { name: "metadata_rows", value: task.stats.metadata_rows, task_id })
+        }
+        if task.request_bytes > 0 {
+            metrics.push(Metric { name: "request_bytes", value: task.request_bytes, task_id })
+            metrics.push(Metric { name: "reply_bytes", value: task.reply_bytes, task_id })
+        }
+    }
+    metrics
+}
+
+// The coordinator is always the single-task root. A hash exchange shares
+// one partition range across all reducers. Each scan owns a distinct slice.
+priv fn display_ascii(stage: StageProfile, number: u64) -> str {
+    let count = stage.tasks.len()
+    let shape = format_tasks_for_stage(count, if stage.reducer { count } else { 1 }, stage.reducer)
+    let label = if stage.child is .Some(i) { " c$i" } else { "" }
+    let source = if stage.reducer { "HashShuffle" } else { "ParquetScan" }
+    let text = "  ┌───── Stage $number$label ── $shape\n"
+    text.push("  │ ${stage.mode} ${stage.operator} ← $source")
+    text.push(metrics_suffix(.Some(format_metrics_by_task(stage_metrics(stage)))))
+    text.push("\n  └──────────────────────────────────────────────────\n")
+    text
+}
+
+priv fn display_plan_ascii(physical: PhysicalPlan, result: QueryRows, elapsed_ns: u64, stages: Vec<StageProfile>) -> str {
+    let text = "┌───── DistributedExec ── output_rows=${result.rows.len()}, elapsed=${human_readable_duration(elapsed_ns)}\n"
+    text.push("│ scan=${human_readable_duration(result.scan_ns)}, partition=${human_readable_duration(result.partition_ns)}, merge=${human_readable_duration(result.merge_ns)}\n")
+    if physical.offset > 0 { text.push("│ Offset ${physical.offset}\n") }
+    if physical.logical.limit != std.u64.MAX { text.push("│ Fetch ${physical.logical.limit}\n") }
+    if !physical.logical.order.is_empty() { text.push("│ Order keys=${physical.logical.order.len()}\n") }
+    if physical.exchange is .Union(union) {
+        text.push("│ DistributedUnionExec inputs=${union.children.len()}, slots=${union.task_idx_map.len()}\n")
+        for i in 0..union.children.len() {
+            if union.children[i].exchange is .Empty { text.push("│ c$i EmptyExec\n") }
+        }
+    } else if physical.exchange is .Empty { text.push("│ EmptyExec\n") }
+    else if physical.exchange is .Coalesce { text.push("│ Coalesce → FinalAggregate\n") }
+    text.push("└──────────────────────────────────────────────────\n")
+    for i in 0..stages.len() { text.push(display_ascii(stages[i], i)) }
+    text
+}

@@ -3,6 +3,7 @@ namespace bloodfusion
 priv fn usage() -> str {
     let text = "Usage: bloodfusion query DIR local|local:N|N|HOST:PORT,... 'SQL' [BYTES_PER_TASK]\n"
     text.push("       bloodfusion explain DIR N 'SQL' [BYTES_PER_TASK]\n")
+    text.push("       bloodfusion analyze DIR local|local:N|N|HOST:PORT,... 'SQL' [BYTES_PER_TASK]\n")
     text.push("       bloodfusion worker DIR HOST:PORT\n")
     text.push(BENCH_USAGE)
     text
@@ -66,7 +67,7 @@ priv fn run(args: Vec<str>)
     defer cleanup(move children)
     if args.len() == 3 && (args[0] == "worker" || args[0] == "managed-worker") {
         serve(address(args[2])?, args[1], args[0] == "managed-worker")?
-    } else if (args.len() == 4 || args.len() == 5) && (args[0] == "query" || args[0] == "explain") {
+    } else if (args.len() == 4 || args.len() == 5) && (args[0] == "query" || args[0] == "explain" || args[0] == "analyze") {
         let budget = if args.len() == 5 { positive(args[4], std.u64.MAX)? } else { 16 * 1024 * 1024 }
         if args[0] == "explain" {
             std.sys.Stdio.write_out(explain(args[1], args[3], positive(args[2], 64)?, budget)?)?
@@ -75,6 +76,12 @@ priv fn run(args: Vec<str>)
         let local = args[2].starts_with("local:")
         let endpoints = if local { [] } else { cluster(args[1], args[2], mut children)? }
         let width = if local { positive(args[2][6..args[2].len()], 64)? } else { endpoints.len() }
+        if args[0] == "analyze" {
+            let physical = physical_plan(args[1], args[3], width, budget)?
+            let analyzed = physical.execute_analyze(endpoints)?
+            std.sys.Stdio.write_out(analyzed.plan)?
+            return
+        }
         let start = std.sys.Clock.now()
         let result = query(args[1], endpoints, width, args[3], budget)?
         let elapsed = std.sys.Clock.now() - start

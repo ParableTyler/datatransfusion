@@ -27,6 +27,7 @@ priv struct StagePlan {
 
 priv struct Task {
     stage: StagePlan
+    analyze: bool = false
     files: Vec<Part> = []
     rows: Vec<Row> = []
     counts: Vec<Frequency> = []
@@ -67,6 +68,10 @@ priv fn valid_task_shape(t: Task) -> bool {
 
 priv struct Reply {
     error: str = ""
+    metrics: Option<TaskMetrics> = .None
+    // Measured by the coordinator, excluding the framing length words.
+    request_bytes: u64 = 0
+    reply_bytes: u64 = 0
     rows: Vec<Row> = []
     counts: Vec<Frequency> = []
 }

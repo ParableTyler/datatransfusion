@@ -39,18 +39,19 @@ priv fn explain_union(union: ChildrenIsolatorUnionExec, output: Plan) -> str {
 // Missing partitions are empty. The aggregate worker protocol sends each
 // specialized leaf individually, including when two children share a slot.
 priv fn execute_union(union: ChildrenIsolatorUnionExec, output: Plan, endpoints: Vec<std.sys.SocketAddr>,
-                      query_id: u64, offset: u64) -> QueryRows
+                      query_id: u64, offset: u64, mut metrics: ExecutionMetrics) -> QueryRows
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let indexes: Vec<u64> = []
     for i in 0..union.task_idx_map.len() { indexes.push(i) }
     let start = std.sys.Clock.now()
+    let analyze = metrics.enabled
     let slots: Vec<Vec<Reply>> = std.tasks.par_map(indexes) { slot =>
         let replies: Vec<Reply> = []
         for assignment in union.task_idx_map[slot] {
             let child = union.children[assignment.child_index]
             if child.exchange is .Empty { continue }
             let task = child.tasks[assignment.context.task_index]
-            let reply = run_task(child.dir, task, endpoints, offset + slot)
+            let reply = run_task(child.dir, task, endpoints, offset + slot, analyze)
             let failed = !reply.error.is_empty()
             replies.push(move reply)
             if failed { break }
@@ -81,7 +82,7 @@ priv fn execute_union(union: ChildrenIsolatorUnionExec, output: Plan, endpoints:
         let branch = if child.exchange is .Empty { empty_aggregate(child.logical) } else {
             let partials = std.mem.replace(mut parts[i], [])
             let start_at = stage_contiguous_rand_offset(query_id, i + 1, 0, endpoints.len()) ?? 0
-            finish_aggregate(child, endpoints, start_at, move partials, 0)?
+            finish_aggregate(child, endpoints, start_at, move partials, 0, mut metrics, .Some(i))?
         }
         result.scans += branch.scans
         result.reducers += branch.reducers

@@ -108,3 +108,21 @@ Streaming exchanges and memory limits are the next major execution gap.
 More SQL coverage will need typed expressions, joins and a general plan
 representation. The present tests and benchmark results cover only the
 documented subset.
+
+
+## Per-task measurements
+
+The [analysis executor](src/distributed/explain_analyze.blood) retains exact
+counters from the same execution as the result. It assigns scan and reducer
+stages separate numbers and keeps task labels local to the union child.
+The [formatter](src/distributed/metrics/by_task.blood) translates the scalar
+aggregation, task grouping, ordering and display logic from Distributed
+6.0.0 `stage.rs`. A task combines several operators, so its worker clock
+includes file access and scheduling delays.
+
+The optional version 4 `BFA` request has the ordinary task layout. A
+successful `BFM` reply carries five little-endian u64 values after the
+header and before the standard reply body. In order they are worker
+nanoseconds, assigned rows, assigned groups, pruned groups and rows
+answered from statistics. An ordinary error reply aborts analysis.
+Unmeasured `BFT` and `BFR` frames have unchanged layouts.

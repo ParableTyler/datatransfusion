@@ -50,16 +50,16 @@ doctests and workspace examples outside this crate are also excluded.
 
 Each mapped production entry names the Blood file and function to inspect.
 The status describes the individual function. It does not establish parity
-for its enclosing Rust type or module. The initial review mapped 40 of the
+for its enclosing Rust type or module. The review mapped 49 of the
 827 production entries. Other algorithms described in [PORT.md](../PORT.md)
 have yet to be traced to individual functions.
 
 | Status | Production entries | Meaning |
 | --- | ---: | --- |
-| `ported` | 27 | The Blood implementation carries over the function's algorithm. Type, ownership and error handling follow Blood conventions. |
+| `ported` | 33 | The Blood implementation carries over the function's algorithm. Type, ownership and error handling follow Blood conventions. |
 | `adapted` | 7 | The Blood version changes the contract or supporting interface. |
-| `partial` | 6 | Only the path used by the current aggregate plans is implemented. |
-| `unmapped` | 787 | No reviewed function mapping yet. |
+| `partial` | 9 | Only the path used by the current aggregate plans is implemented. |
+| `unmapped` | 778 | No reviewed function mapping yet. |
 
 To find the next unmapped production functions, run
 
@@ -77,6 +77,12 @@ The [dialer](../src/distributed/events/defaults/routing.blood) uses numeric
 query IDs, a deterministic hash and typed socket errors. Upstream uses UUIDs,
 a seeded RNG and tagged DataFusion errors. See [remaining dependencies](UPSTREAM.md)
 for physical plan, stream and transport requirements.
+
+[Per-task formatting](../src/distributed/metrics/by_task.blood) uses a typed
+task index and supports scalar metrics. [Analysis](../src/distributed/explain_analyze.blood)
+collects one set per fused task in its reply. The upstream worker reports
+one set per operator asynchronously. The reported scan counts cover
+assigned rows before pruning, including footer-only aggregates.
 
 ### Get the pinned Rust reference
 
