@@ -13,6 +13,7 @@ query.
 **Status** · Experimental. The planner handles a single aggregate query over
 one directory. It has no joins, arbitrary expressions, spill, retries, object
 stores or Arrow Flight compatibility. [Port map](PORT.md) ·
+[Upstream inventory](docs/UPSTREAM.md) · [Verification](docs/VERIFICATION.md) ·
 [Benchmarks and raw results](bench/README.md) ·
 [BloodArrow](https://github.com/ParableTyler/bloodarrow)
 
@@ -24,7 +25,7 @@ the private BloodArrow repository. Run from this checkout.
 
 ```sh
 blood pkg fetch
-blood check && blood test --release && blood lint
+blood check && BLOOD_NO_VERDICT_CACHE=1 blood test --release && blood lint
 mkdir -p target
 blood build --release -o target/bloodfusion
 ```
@@ -40,8 +41,11 @@ target/bloodfusion explain bench/data 4 "$sql"
 target/bloodfusion query bench/data 4 "$sql"
 ```
 
-Results are headerless TSV on stdout. Stage counts and elapsed nanoseconds go
-to stderr. The optional last argument sets target bytes per scan task. The
+Results are headerless TSV on stdout. The coordinator reports task counts
+and wall times in nanoseconds on stderr. Scan and merge times include their
+worker calls. Partition time covers the coordinator's hash shuffle. Total
+time also includes planning and TSV formatting. The optional last argument
+sets target bytes per scan task. The
 default is 16 MiB. Pass `1` to exercise every available worker on small files.
 A single file still goes to one worker.
 
@@ -56,10 +60,15 @@ stdout only after every engine returns matching results.
 target/bloodfusion scale 8 15 > target/scaling.tsv
 ```
 
+The [separate Blood benchmark package](bench/lane/README.md) runs saved
+release binaries independently of ongoing source changes. It compares full
+results before reporting timings and warns when the host is busy.
+
 ### SQL surface
 
-* Name the input directory `events` or `hits` in SQL. Use unquoted ASCII
-  column names. Resolution is case insensitive. Each referenced column must
+* Use any unquoted table identifier after `FROM`. It names the single input
+  directory for this query. Use unquoted ASCII column names. Resolution is
+  case insensitive. Each referenced column must
   occur in at least one file. Missing fields in individual files yield NULL.
 * Select an optional integer grouping key followed by one or more of
   `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `MIN` and `MAX`.
@@ -71,8 +80,9 @@ target/bloodfusion scale 8 15 > target/scaling.tsv
   deterministic output. NULL sorts last ascending and first descending.
 * Supply flat signed INT32 or INT64 columns. The vector path supports
   uncompressed and Snappy Parquet V1/V2 with PLAIN or dictionary encoding.
-  Simple SUM and COUNT(*) queries use Blood's native Parquet filter and sum
-  kernels. Those also support additional encodings and codecs.
+  Unfiltered COUNT, MIN and MAX can use exact footer statistics. Simple SUM
+  and COUNT(*) queries use Blood's native Parquet filter and sum kernels.
+  Those also support additional encodings and codecs.
 
 ### Persistent workers
 
@@ -91,7 +101,8 @@ target/bloodfusion worker bench/data 127.0.0.1:7802
 target/bloodfusion query bench/data 127.0.0.1:7801,127.0.0.1:7802 'SELECT SUM(amount) FROM events'
 ```
 
-Use the same binary everywhere. The current protocol is version 2.
+Use the same binary everywhere. The coordinator sends typed aggregate stages
+using protocol version 3. Older workers cannot decode these plans.
 Use only trusted files and a trusted network. The binary TCP protocol is
 unauthenticated and unencrypted. Workers handle one request at a time.
 Intermediate results are in memory with a 128 MiB limit per message. A failed

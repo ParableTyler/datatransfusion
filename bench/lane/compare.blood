@@ -1,0 +1,86 @@
+namespace lane
+
+// Keep these definitions independent of either engine checkout.
+priv fn queries() -> Vec<str> { ["Q2", "Q5", "Q8", "Q9", "Q16"] }
+
+priv fn sql(name: str) -> str fails { LaneError } {
+    match name {
+        "Q2" => "SELECT COUNT(*) AS n FROM hits WHERE AdvEngineID <> 0"
+        "Q5" => "SELECT COUNT(DISTINCT UserID) AS u FROM hits"
+        "Q8" => "SELECT AdvEngineID, COUNT(*) AS n FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY n DESC, AdvEngineID"
+        "Q9" => "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 10"
+        "Q16" => "SELECT UserID, COUNT(*) AS n FROM hits GROUP BY UserID ORDER BY n DESC, UserID LIMIT 10"
+        _ => fail LaneError { message: "unknown query $name" }
+    }
+}
+
+priv fn metric(fields: Vec<str>, key: str, context: str) -> u64 fails { LaneError } {
+    let result: u64 = 0
+    for field in fields {
+        let parts = field.split("=")
+        if parts[0] != key { continue }
+        if result != 0 || parts.len() != 2 { fail LaneError { message: "$context: invalid $key" } }
+        result = std.num.parse_u64(parts[1]) ?? 0
+        if result == 0 { fail LaneError { message: "$context: invalid $key" } }
+    }
+    if result == 0 { fail LaneError { message: "$context: missing $key" } }
+    result
+}
+
+priv fn checked_time(expected: str, actual: str, fields: Vec<str>, width: u64, context: str) -> u64 fails { LaneError } {
+    if actual.trim().is_empty() || actual != expected {
+        fail LaneError { message: "$context: result mismatch\nexpected:\n$expected\ngot:\n$actual" }
+    }
+    if metric(fields, "scans", context)? != width { fail LaneError { message: "$context: unexpected scan count" } }
+    metric(fields, "elapsed_ns", context)?
+}
+
+priv fn median(samples: Vec<u64>) -> u64 {
+    let sorted = samples.clone()
+    sorted.sort()
+    let i = sorted.len() / 2
+    if sorted.len() % 2 == 1 { return sorted[i] }
+    sorted[i - 1] + (sorted[i] - sorted[i - 1]) / 2
+}
+
+priv fn summary(base: Vec<u64>, candidate: Vec<u64>) -> str {
+    let wins: u64 = 0
+    let losses: u64 = 0
+    for i in 0..base.len() {
+        if candidate[i] < base[i] { wins += 1 }
+        if candidate[i] > base[i] { losses += 1 }
+    }
+    "${base.len()}\t${median(base)}\t${median(candidate)}\t$losses\t$wins\t${base.len() - wins - losses}"
+}
+
+priv struct Report {
+    samples: str = "query\tmode\tphase\tpair\tposition\trole\trevision\telapsed_ns\tmetrics\n"
+    summary: str = "query\tmode\tpairs\tbaseline_median_ns\tcandidate_median_ns\tbaseline_wins\tcandidate_wins\tties\n"
+}
+
+priv fn compare(name: str, revisions: Vec<str>, mode: str, width: u64, pairs: u64, mut report: Report)
+    needs { std.sys.Process } fails { LaneError, std.sys.IoError } {
+    let statement = sql(name)?
+    let expected = ""
+    let times: Vec<Vec<u64>> = [[], []]
+    let roles = ["baseline", "candidate"]
+    for pair in 0..=pairs {
+        // Pair zero is the sole warmup for each binary. Its first result is
+        // the oracle, including row order, field separators and final newline.
+        let phase = if pair == 0 { "warmup" } else { "timed" }
+        let (first, second) = std.perf.stats.abba_order(pair)
+        let order = [first, second]
+        for position in 0..2 {
+            let i = order[position]
+            let rev = revisions[i]
+            let context = "$name $mode $phase $pair ${roles[i]} $rev"
+            let output = execute(rev, ["query", "bench/hits", mode.clone(), statement.clone(), "1"], context)?
+            if pair == 0 && position == 0 { expected = output.stdout.clone() }
+            let fields = std.text.split_whitespace(output.stderr)
+            let ns = checked_time(expected, output.stdout, fields, width, context)?
+            report.samples.push("$name\t$mode\t$phase\t$pair\t${position + 1}\t${roles[i]}\t$rev\t$ns\t${std.text.join(fields, " ")}\n")
+            if pair > 0 { times[i].push(ns) }
+        }
+    }
+    report.summary.push("$name\t$mode\t${summary(times[0], times[1])}\n")
+}

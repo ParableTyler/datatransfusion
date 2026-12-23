@@ -1,0 +1,32 @@
+namespace lane
+
+// The pinned executable checks actual result rows across all engines. Confirm
+// that its report includes the full five-query suite with all expected samples.
+priv fn check_suite(tsv: str, width: u64, reps: u64) fails { LaneError } {
+    let lines = tsv.lines()
+    if lines.is_empty() || lines[0] != "query\tengine\tworkers_or_threads\tmedian_ns\tsamples_ns" {
+        fail LaneError { message: "missing clickbench header" }
+    }
+    let seen: Vec<str> = []
+    for i in 1..lines.len() {
+        let fields = lines[i].split("\t")
+        if fields.len() != 5 || fields[2] != "$width" { fail LaneError { message: "invalid clickbench row $i" } }
+        let key = "${fields[0]}/${fields[1]}"
+        let values: Vec<u64> = []
+        for sample in fields[4].split(",") {
+            let ns = std.num.parse_u64(sample) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail LaneError { message: "invalid clickbench sample for $key" }
+            }
+            values.push(ns)
+        }
+        if seen.contains(key) || values.len() != reps || fields[3] != "${median(values)}" {
+            fail LaneError { message: "duplicate or inconsistent clickbench row for $key" }
+        }
+        seen.push(key)
+    }
+    for name in queries() {
+        for engine in ["bloodfusion", "bloodfusion-local", "clickhouse", "duckdb", "datafusion"] {
+            if !seen.contains("$name/$engine") { fail LaneError { message: "missing $name/$engine" } }
+        }
+    }
+}

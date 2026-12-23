@@ -1,0 +1,151 @@
+namespace lane
+
+priv const ROOT: str = ".tools/benchmark-lane"
+priv const DIR_MODE: u32 = 493u32 // 0755 before umask
+
+priv struct LaneError { message: str }
+
+priv fn label(value: str) -> str fails { LaneError } {
+    if value.is_empty() || value == "." || value == ".." {
+        fail LaneError { message: "expected a revision or run name" }
+    }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' {
+            fail LaneError { message: "invalid revision or run name: $value" }
+        }
+    }
+    value.clone()
+}
+
+priv fn binary(rev: str) -> str { "$ROOT/snapshots/$rev/bloodfusion" }
+
+priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+priv fn snapshot(rev: str, source: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, LaneError } {
+    let hash = digest(source)?
+    std.sys.Fs.make_dir_all("$ROOT/snapshots")?
+    std.sys.Fs.create_dir_mode("$ROOT/snapshots/$rev", DIR_MODE)?
+    let path = binary(rev)
+    let staging = "${path}.partial"
+    let _ = std.sys.Fs.copy_file_with(source, staging, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    if digest(staging)? != hash { fail LaneError { message: "$source changed during copy" } }
+    std.sys.Fs.rename(staging, path)?
+    std.sys.Stdio.write_out("$hash  $path\n")?
+}
+
+priv fn load_note(when: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+    let cpus = std.os.cpu_count()
+    let load = std.perf.host_loadavg_1m() ?? -1.0
+    let warning = if load < 0.0 { "load unavailable" } else if load >= cpus.to_f64() {
+        "high load, repeat on a quiet host before inferring a performance change"
+    } else { "" }
+    if !warning.is_empty() { std.sys.Stdio.eprintln("WARNING ($when, 1m load $load, $cpus CPUs): $warning") }
+    "$when\t${std.time.format_rfc3339(std.sys.Clock.wall())}\n${when}_cpus\t$cpus\n${when}_load_1m\t$load\n${when}_warning\t$warning\n"
+}
+
+priv fn execute(rev: str, args: Vec<str>, context: str) -> std.sys.Output
+    needs { std.sys.Process } fails { LaneError, std.sys.IoError } {
+    let cmd = std.sys.command(binary(rev))
+    cmd.args = args.clone()
+    std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail LaneError { message: "$context failed:\n${output.stderr}\n${output.stdout}" }
+        _ => ?
+    }
+}
+
+priv fn verify_inputs() needs { std.sys.Fs } fails { LaneError, std.sys.IoError } {
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list("bench/hits")? {
+        if entry.kind == .File && entry.name.ends_with(".parquet") { files.push(entry.name.clone()) }
+    }
+    files.sort()
+    for i in 0..8 {
+        if files.len() != 8 || files[i] != "hits_${i}.parquet" {
+            fail LaneError { message: "expected only hits_0.parquet through hits_7.parquet in bench/hits" }
+        }
+    }
+}
+
+priv fn positive(value: str, max: u64) -> u64 fails { LaneError } {
+    let n = std.num.parse_u64(value) ?? 0
+    if n == 0 || n > max { fail LaneError { message: "expected 1 to $max, got '$value'" } }
+    n
+}
+
+priv fn workload(names: Vec<str>) -> Vec<str> fails { LaneError } {
+    if names.is_empty() { return queries() }
+    let selected: Vec<str> = []
+    for name in names {
+        let _ = sql(name)?
+        if selected.contains(name) { fail LaneError { message: "repeated query $name" } }
+        selected.push(name.clone())
+    }
+    selected
+}
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc }
+    fails { LaneError, std.sys.IoError } {
+    if args.len() == 3 && args[0] == "snapshot" {
+        snapshot(label(args[1])?, args[2])?
+        return
+    }
+    let paired = args.len() >= 6 && args[0] == "compare"
+    if !paired && !(args.len() == 5 && args[0] == "clickbench") {
+        fail LaneError { message: "usage: lane snapshot REV BINARY\n       lane compare RUN BASE CANDIDATE N|local:N PAIRS [Q2 Q5 Q8 Q9 Q16]\n       lane clickbench RUN REV N REPS" }
+    }
+    let dir = "$ROOT/runs/${label(args[1])?}"
+    if std.sys.Fs.exists(dir)? { fail LaneError { message: "run already exists: $dir" } }
+    let revisions: Vec<str> = [label(args[2])?]
+    if paired { revisions.push(label(args[3])?) }
+    let mode = if paired { args[4] } else { args[3] }
+    let width = if paired && mode.starts_with("local:") { positive(mode[6..mode.len()], 8)? } else { positive(mode, 8)? }
+    let reps = positive(if paired { args[5] } else { args[4] }, 100)?
+    let names = if paired { workload(args.slice(6, args.len()))? } else { [] }
+    verify_inputs()?
+    let hashes: Vec<str> = []
+    let metadata = "key\tvalue\ncommand\t${std.text.join(args, " ")}\n"
+    for rev in revisions {
+        let hash = digest(binary(rev))?
+        hashes.push(hash.clone())
+        metadata.push("sha256/$rev\t$hash\n")
+    }
+    metadata.push(load_note("start"))
+    let report = Report {}
+    if paired {
+        for name in names { compare(name, revisions, mode, width, reps, mut report)? }
+    } else {
+        let output = execute(revisions[0], ["clickbench", "$width", "$reps"], "clickbench")?
+        check_suite(output.stdout, width, reps)?
+        report.samples = output.stdout.clone()
+        report.summary = output.stderr.clone()
+    }
+    metadata.push(load_note("end"))
+    for i in 0..revisions.len() {
+        if digest(binary(revisions[i]))? != hashes[i] { fail LaneError { message: "binary changed during run" } }
+    }
+    // A failed query or changed executable must never publish partial timing data.
+    std.sys.Fs.make_dir_all("$ROOT/runs")?
+    std.sys.Fs.create_dir_mode(dir, DIR_MODE)?
+    std.sys.write_text("$dir/metadata.tsv", metadata)?
+    std.sys.write_text("$dir/samples.tsv", report.samples)?
+    let filename = if paired { "summary.tsv" } else { "charts.txt" }
+    std.sys.write_text("$dir/$filename", report.summary)?
+    std.sys.Stdio.write_out(report.summary)?
+    std.sys.Stdio.eprintln("saved $dir")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        run(std.os.args()) catch {
+            LaneError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); return 1 }
+        }
+        0
+    }
+}

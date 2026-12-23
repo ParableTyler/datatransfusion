@@ -1,0 +1,72 @@
+namespace lane
+
+test "the result gate checks the entire ordered TSV and a unique positive timer" {
+    let rows = "3\t19\n5\t12\n"
+    let fields = std.text.split_whitespace("scans=4 scan_ns=55 elapsed_ns=123 merge_ns=20\n")
+    assert checked_time(rows, rows, fields, 4, "Q9")? == 123
+    for wrong in ["", "5\t12\n3\t19\n", "3\t19\n", "3\t19\n5\t12", "3\t19\n5\t13\n"] {
+        assert (try checked_time(rows, wrong, fields, 4, "Q9")).is_err()
+    }
+    assert (try checked_time("", "", fields, 4, "Q9")).is_err()
+    for invalid in ["scans=4", "elapsed_ns=1", "scans=3 elapsed_ns=1", "scans=4 elapsed_ns=0",
+        "scans=4 elapsed_ns=abc", "scans=4 elapsed_ns=1 elapsed_ns=2"] {
+        assert (try checked_time(rows, rows, std.text.split_whitespace(invalid), 4, "Q9")).is_err()
+    }
+}
+
+test "pair wins compare matching runs before sorting, and ties count separately" {
+    assert summary([8, 1, 5], [4, 2, 5]) == "3\t5\t4\t1\t1\t1"
+    assert summary([20, 10], [11, 12]) == "2\t15\t11\t1\t1\t0"
+    assert median([std.u64.MAX - 2, std.u64.MAX]) == std.u64.MAX - 1
+}
+
+test "run names stay in the lane and query selection is explicit" {
+    for bad in ["", ".", "..", "../target", "/tmp/out", "a\tb"] { assert (try label(bad)).is_err() }
+    assert label("v1.2-build_3")? == "v1.2-build_3"
+    assert workload([])? == ["Q2", "Q5", "Q8", "Q9", "Q16"]
+    assert workload(["Q16", "Q5"])? == ["Q16", "Q5"]
+    assert (try workload(["Q5", "Q5"])).is_err()
+    assert (try workload(["Q1"])).is_err()
+}
+
+test "a successful process with empty output cannot pass the warmup" {
+    provide { std.sys.Process.Test } {
+        let report = Report {}
+        let failed = try {
+            compare("Q5", ["a", "b"], "local:2", 2, 2, mut report)?
+            false
+        } catch { LaneError { .. } => true, _ => ? }
+        assert failed
+        assert report.samples.lines().len() == 1
+        assert report.summary.lines().len() == 1
+    }
+}
+
+test "the competitor report needs all engines and consistent raw samples" {
+    let tsv = "query\tengine\tworkers_or_threads\tmedian_ns\tsamples_ns\n"
+    for name in queries() {
+        for engine in ["bloodfusion", "bloodfusion-local", "duckdb", "datafusion", "clickhouse"] {
+            tsv.push("$name\t$engine\t2\t4\t2,7\n")
+        }
+    }
+    check_suite(tsv, 2, 2)?
+    assert (try check_suite(tsv, 1, 2)).is_err()
+    assert (try check_suite(tsv, 2, 3)).is_err()
+    assert (try check_suite(tsv.replace("2,7", "2,9"), 2, 2)).is_err()
+    assert (try check_suite(tsv.replace("Q16\tclickhouse\t2\t4\t2,7\n", ""), 2, 2)).is_err()
+    assert (try check_suite(tsv.replace("datafusion", "duckdb"), 2, 2)).is_err()
+}
+
+test "snapshot copies survive source changes and cannot be overwritten" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("release", "first")?
+        snapshot("a", "release")?
+        std.sys.write_text("release", "second")?
+        let failed = try {
+            snapshot("a", "release")?
+            false
+        } catch { std.sys.IoError { .. } => true, _ => ? }
+        assert failed
+        assert std.sys.Fs.read_text(binary("a"))? == "first"
+    }
+}

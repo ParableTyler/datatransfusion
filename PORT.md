@@ -2,27 +2,36 @@
 
 BloodFusion currently implements the scan–aggregate–exchange path. The table
 distinguishes code adapted from upstream from code specific to this project.
-Paths refer to the linked version of each source project.
+The [upstream inventory](docs/UPSTREAM.md) tracks remaining dependencies and integration tests.
 
 | Component | Upstream reference | Blood implementation and differences |
 | --- | --- | --- |
-| SQL and logical planning | DataFusion SQL, logical expressions | [Handwritten parser](src/sql/sql.blood) for one relation, integer predicates and aggregates. No general logical optimizer. |
+| SQL and logical planning | DataFusion SQL, logical expressions | [Handwritten parser](src/sql/sql.blood) for one relation, integer predicates and aggregates. The [optimizer](src/optimizer/) intersects signed integer ranges, removes redundant predicates and detects contradictions. No general logical optimizer. |
 | Physical planning | [DataFusion Distributed 6.0.0](https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/src) · `events/defaults/file_scan_config.rs`, `routing.rs`, `distributed_planner` | [Planner](src/distributed/planner.blood) adapts the scan size estimator, round-robin file assignment and stage boundaries. One partition per task, whole files only. A shared stage offset rotates assignments. |
 | Schema and scan | [DataFusion 55.3.0](https://docs.rs/crate/datafusion-datasource-parquet/55.3.0/source/src/) · `access_plan.rs`, `row_group_filter.rs`, `opener/mod.rs`, [schema rewriter](https://docs.rs/crate/datafusion-physical-expr-adapter/55.3.0/source/src/schema_rewriter.rs) | [File binding, pruning and selection](src/datasource_parquet/). Missing nullable fields, signed min/max bounds, skip/scan/selection and full-match proofs. No type-coercion engine or page index. |
 | Columnar reader | [Arrow Rust Parquet 59.3.2](https://docs.rs/crate/parquet/59.3.2/source/src/) · `file/serialized_reader.rs`, `column/reader.rs`, `arrow/record_reader`, `arrow/arrow_reader/selection/algebra.rs` | [BloodArrow](https://github.com/ParableTyler/bloodarrow/tree/54cde467fa697790ce6c35681dee425d23ad918c) adapts page handling, dictionary decoding and null padding. BloodFusion consumes the integer vectors directly. BloodArrow can also return Arrow RecordBatch values. [Access plan](src/datasource_parquet/access_plan.blood) implements run intersection. |
 | Aggregation | DataFusion [primitive](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/native.rs) and [grouped](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/groups.rs) distinct accumulators and [top-K heap](https://docs.rs/crate/datafusion-physical-plan/55.3.0/source/src/aggregates/topk/heap.rs) | [Physical operators](src/physical_plan/) adapt both distinct states and the bounded heap. The compact integer counters and dense sum table are BloodFusion-specific. |
-| Exchange and execution | DataFusion Distributed · `execution_plans/network_shuffle.rs`, `network_coalesce.rs`, `distributed_planner/push_fetch_into_network_coalesce.rs` | [Coordinator](src/distributed/coordinator.blood) and [workers](src/distributed/worker.blood) implement partial and final stages. The coordinator relays states over a [custom binary protocol](src/distributed/wire.blood). No peer-to-peer streaming or upstream plan codec. |
+| Exchange and execution | DataFusion Distributed · `execution_plans/network_shuffle.rs`, `network_coalesce.rs`, `distributed_planner/push_fetch_into_network_coalesce.rs` | [Coordinator](src/distributed/coordinator.blood) and [workers](src/distributed/worker.blood) implement partial and final stages. The coordinator relays states over a [custom binary protocol](src/distributed/wire.blood). The [stage codec](src/distributed/plan_codec.blood) implements the aggregate subset in a private binary format. Peer-to-peer streaming and upstream protobuf compatibility are outstanding. |
+| Physical optimization | DataFusion 55.3.0 · `physical-optimizer/src/aggregate_statistics.rs`, `physical-plan/src/sorts/merge.rs` | [Metadata aggregation](src/physical_plan/statistics.blood) requires exact information for the entire projection. [Ordered merge](src/physical_plan/sort_preserving_merge.blood) uses a stable loser tree over materialized partitions. |
 
 ## Execution contract
 
-1. Bind references against the union of the files' schemas. Choose the
-   aggregate implementation from the expressions. Estimate scan tasks as the
+1. Parse SQL once and bind references against the union of the files'
+   schemas. Simplify predicates after binding. Contradictions and LIMIT 0
+   dispatch no tasks. Empty global aggregates retain SQL count and null
+   semantics. Choose an aggregate implementation from the expressions.
+   Estimate scan tasks as the
    ceiling of total bytes divided by the task budget, capped by file count and
    worker count. Assign each sorted file name to exactly one task.
-2. Each scan task parses the same SQL and builds partial state over its files.
-   A missing predicate field excludes the file. A missing aggregate input
-   contributes nulls. Simple scalar sums and counts can stay inside the
-   existing Blood Parquet kernels. Other plans decode projected columns.
+2. The coordinator builds a typed plan per stage. Partial scans receive
+   predicates without final sorting or limits. Reducers receive aggregate
+   and ordering expressions without scan predicates. Single scans see the
+   full plan. A missing predicate field excludes the file. A missing aggregate input
+   contributes nulls. Unfiltered scalar counts and extremes can use the
+   footer when every requested value is exact. If any proof fails, no
+   partial result is committed and the file follows its normal scan path.
+   Simple sums and counts can use Blood's Parquet kernels. Other plans
+   decode projected columns.
 3. A single scan owns the entire input, so it can return final counts and
    drop the distinct values. For a multi-scan scalar query the coordinator
    merges partial states. A global distinct count uses a set of values.
@@ -30,8 +39,9 @@ Paths refer to the linked version of each source project.
    query with multiple tasks, hash the grouping key to a reducer. Every copy
    of a key, including NULL, goes to the same reducer. Exact distinct counts
    transmit the distinct values so overlapping sets are counted once.
-4. Apply top-K only to *complete* groups, then sort and limit the combined
-   winners again. A key ranked second in each input can still win globally.
+4. Apply top-K only to *complete* groups. Each ordered reducer returns a
+   sorted run, even if its local limit exceeds its group count. The
+   coordinator merges the runs up to the global limit. A key ranked second in each input can still win globally.
    [Regression tests](src/distributed/planner_tests.blood) exercise this case.
    The grouped COUNT operator ranks entries directly in the completed hash
    table. Only the retained keys need output rows.
@@ -40,8 +50,9 @@ Use `bloodfusion explain` to inspect file assignment, aggregate selection,
 exchange and limit placement. It reads metadata without executing a worker.
 The coordinator uses the same physical plan and task handler for both
 `local:N` and `N`. In-process tasks share memory and return typed results.
-TCP tasks send SQL and file names or partial results over the wire. Both
-ends must run the same version of BloodFusion.
+Protocol version 3 sends the physical operator, mode, typed expressions
+and either file assignments or partial states. Workers bind column positions
+per file without parsing SQL. Both ends must use the same protocol version.
 
 ## Boundaries for future work
 

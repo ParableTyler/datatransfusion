@@ -1,0 +1,73 @@
+# Upstream port inventory
+
+The target is the [DataFusion Distributed 6.0.0 library][distributed] at
+`f20232f5a3ce0ccd724366339ef2466f87e94245`. Its [planner][planner] accepts an
+existing physical plan. The first milestone is to distribute a tree of Blood
+operators that a caller can construct without SQL. See
+[PORT.md](../PORT.md) for the current execution contract.
+
+The [workspace][workspace] targets DataFusion 56 and the [library][manifest]
+uses Arrow 60. The [DataFusion 55.3.0][df] and [Arrow Rust 59.3.2][arrow] paths identify
+sources for individual algorithms. For interoperability, compare against the
+6.0.0 worker and its actual protocol dependencies.
+
+## Dependencies and ownership
+
+| Upstream source | Blood implementation | Work needed by the distributed library |
+| --- | --- | --- |
+| Arrow Rust `arrow-array/src/record_batch.rs`, `arrow-ipc/src/`, `parquet/src/column/reader.rs` | Blood's `arrow` and `parquet` packages plus [BloodArrow][bloodarrow] `src/column.blood` and `src/batch.blood` | Keep decoding, arrays and IPC in these packages. Exercise batch boundaries, zero-column row counts, nulls and dictionary streams through the query engine. |
+| DataFusion `datasource-parquet/src/{access_plan,row_group_filter,page_filter}.rs`, `physical-expr-adapter/src/schema_rewriter.rs` | [Scan and pruning](../src/datasource_parquet/) bind signed integer columns per file. | Keep scan policy here. Add source partitions, schema coercion, page pruning and object-store reads. |
+| DataFusion `sql/src/planner.rs`, `expr/src/logical_plan/plan.rs` | [Parser](../src/sql/sql.blood) builds a [single-table aggregate plan](../src/logical_expr/plan.blood). | Extend expressions, optimizer rules, joins, unions and windows independently of the network layer. |
+| DataFusion `physical-plan/src/execution_plan.rs`, `execution/src/memory_pool/` | [Operators](../src/physical_plan/) accumulate in-memory groups. | Give operators a common interface for schema, children, ordering, partitioning, statistics and cancellable batch streams. Add memory reservations and spill. |
+
+Keep the distributed planner and runtime in BloodFusion. Upstream
+`distributed-iceberg`, `distributed-cli`, `distributed-console` and
+`distributed-remote-worker` are [sibling packages][siblings]. Keep integrations
+and deployment tools outside the library's execution dependencies.
+
+## Distributed implementation
+
+Source paths start at [`datafusion/distributed/src/`][source]. Each row
+identifies where to extend the Blood implementation or what to introduce.
+
+| Area and upstream source | Current boundary in Blood | Missing behavior |
+| --- | --- | --- |
+| Stage planning · `stage.rs`, `distributed_planner/{inject_network_boundaries,prepare_network_boundaries}.rs` | [Planner](../src/distributed/planner.blood) selects a single scan, coalesce or hash shuffle for an aggregate. | Walk arbitrary physical trees, preserve partitioning and order, eliminate redundant boundaries, isolate union children and support broadcast joins and optional partial reduction. |
+| Placement · `events/defaults/`, `events/route_tasks.rs`, `worker_resolver.rs` | Whole files and a fixed worker list determine placement. | Separate tasks from local partitions. Resolve workers at execution time and expose sizing, leaf splitting and routing hooks. |
+| Plan serialization · `codec/{physical_plan,distributed_codec,user_codec}.rs` | [Typed plan codec](../src/distributed/plan_codec.blood) covers the Blood aggregate subset. [Wire messages](../src/distributed/wire.blood) carry custom state blocks. | Encode physical children, expressions, partitioning and extensions. Upstream uses DataFusion protobuf with shared conversion state. The Blood format is private. |
+| Task lifetime · `coordinator/query_coordinator.rs`, `worker/{session_builder,task_data}.rs` | [Worker](../src/distributed/worker.blood) executes a request to completion. | Register a plan by query, stage and task. Share its session across partition requests, propagate configuration and errors, invoke rewrite and completion hooks, and release state on cancellation. |
+| Exchange · `execution_plans/network_{shuffle,coalesce,broadcast}.rs`, `worker/worker_connection_pool.rs` | [Coordinator](../src/distributed/coordinator.blood) collects replies before relaying grouped states. [Sorted merge](../src/physical_plan/sort_preserving_merge.blood) takes in-memory runs. | Stream partitions directly between workers with bounded buffering. Implement direct and two-phase shuffle, broadcast reuse and ordered merging of streams. |
+| Channels · `protocol/worker_channel.rs`, [`protocol/grpc/worker.proto`][rpc] | [TCP](../src/distributed/transport.blood) has one request and reply per connection. Local calls bypass TCP. | Share a channel interface across local and remote execution. Implement bidirectional coordinator messages, streaming `ExecuteTask` with Flight data, `GetWorkerInfo`, version selection and retries for channel setup. |
+| Runtime planning · `coordinator/prepare_dynamic_plan.rs`, `execution_plans/sampler.rs`, `dynamic_filtering/`, `work_unit_feed/` | Task sizes, input files and predicates are fixed before dispatch. | Sample stages, choose task counts from runtime statistics, propagate filters across boundaries and feed work to open partitions. |
+| Diagnostics · `metrics/`, `explain_analyze.rs` | Static explain and coordinator timings. | Return per-task operator metrics, reconstruct the executed plan and support distributed analysis and plan dumps. |
+
+## Implementation order and checks
+
+Use the [6.0.0 integration tests][tests] as behavioral references. For each
+step, compare local and remote results, ordering guarantees and failure paths.
+
+1. Build the batch and physical operator interfaces. Preserve row counts in
+   `empty_columns_between_workers.rs` and aggregate states in `distributed_aggregation.rs`.
+2. Generalize static planning and serialization. Exercise unequal task and
+   partition counts in `task_estimator_test.rs` and round-trip a custom node
+   as in `custom_extension_codec.rs`.
+3. Implement task registration and streaming channels locally, then across
+   processes. Verify cancellation and late errors with `stateful_data_cleanup.rs`
+   and `error_propagation.rs`. Check protocol compatibility with a Rust peer.
+4. Add exchanges and multi-input plans. Exercise `shuffle.rs`,
+   `distributed_unions.rs` and `empty_build_partitions.rs` to catch duplicate
+   work, lost ordering and stalled consumers.
+5. Use task metrics to test adaptive sizing, remote predicates and asynchronous
+   inputs against `metrics_collection.rs`, `dynamic_filtering/` and `work_unit_feed.rs`.
+
+[distributed]: https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed
+[workspace]: https://github.com/datafusion-contrib/datafusion-distributed/blob/f20232f5a3ce0ccd724366339ef2466f87e94245/Cargo.toml
+[manifest]: https://github.com/datafusion-contrib/datafusion-distributed/blob/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/Cargo.toml
+[siblings]: https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion
+[source]: https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/src
+[planner]: https://github.com/datafusion-contrib/datafusion-distributed/blob/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/src/distributed_planner/distributed_query_planner.rs
+[rpc]: https://github.com/datafusion-contrib/datafusion-distributed/blob/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/src/protocol/grpc/worker.proto
+[tests]: https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/tests
+[df]: https://github.com/apache/datafusion/tree/55.3.0/datafusion
+[arrow]: https://github.com/apache/arrow-rs/tree/59.3.2
+[bloodarrow]: https://github.com/ParableTyler/bloodarrow/tree/54cde467fa697790ce6c35681dee425d23ad918c/src
