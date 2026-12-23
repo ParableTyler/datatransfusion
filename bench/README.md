@@ -1,6 +1,11 @@
 # Benchmark report
 
-**Latest correctness run** · [Native Blood build d11f854](results/d11f854/README.md)
+**Latest correctness run** · [Native Blood build 1c2bea0](results/1c2bea0/README.md)
+passed 144 full-result checks on aggregate unions and multiple distinct
+counts. Four engines ran nine queries on eight million rows. The host was
+under heavy load.
+
+**Earlier correctness run** · [Native Blood build d11f854](results/d11f854/README.md)
 passed 410 result checks on the original eight shards and a separate
 single-file input. Timings were recorded under contention.
 

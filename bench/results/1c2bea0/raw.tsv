@@ -1,0 +1,145 @@
+suite	mode	query	engine	phase	run	elapsed_ns	metrics
+union-all	local:4	regions2	duckdb	warmup	0	239000000	n/a
+union-all	local:4	regions2	duckdb	timed	1	111000000	n/a
+union-all	local:4	regions2	clickhouse	warmup	0	208000000	n/a
+union-all	local:4	regions2	clickhouse	timed	1	294000000	n/a
+union-all	local:4	regions2	datafusion	warmup	0	103000000	n/a
+union-all	local:4	regions2	datafusion	timed	1	93000000	n/a
+union-all	local:4	regions2	bloodfusion	warmup	0	336404375	scans=4 partial_rows=6832 reducers=4 scan_ns=306456666 partition_ns=50000 merge_ns=28623667 elapsed_ns=336404375
+union-all	local:4	regions2	bloodfusion	timed	1	310328958	scans=4 partial_rows=6832 reducers=4 scan_ns=289354458 partition_ns=56541 merge_ns=20654459 elapsed_ns=310328958
+union-all	local:4	segments3	duckdb	warmup	0	83000000	n/a
+union-all	local:4	segments3	duckdb	timed	1	48000000	n/a
+union-all	local:4	segments3	clickhouse	warmup	0	34000000	n/a
+union-all	local:4	segments3	clickhouse	timed	1	51000000	n/a
+union-all	local:4	segments3	datafusion	warmup	0	39000000	n/a
+union-all	local:4	segments3	datafusion	timed	1	37000000	n/a
+union-all	local:4	segments3	bloodfusion	warmup	0	79574583	scans=4 partial_rows=4 reducers=0 scan_ns=79187708 partition_ns=0 merge_ns=76875 elapsed_ns=79574583
+union-all	local:4	segments3	bloodfusion	timed	1	148003333	scans=4 partial_rows=4 reducers=0 scan_ns=147438958 partition_ns=0 merge_ns=41667 elapsed_ns=148003333
+union-all	local:4	page5	duckdb	warmup	0	212000000	n/a
+union-all	local:4	page5	duckdb	timed	1	256000000	n/a
+union-all	local:4	page5	clickhouse	warmup	0	121000000	n/a
+union-all	local:4	page5	clickhouse	timed	1	101000000	n/a
+union-all	local:4	page5	datafusion	warmup	0	78000000	n/a
+union-all	local:4	page5	datafusion	timed	1	68000000	n/a
+union-all	local:4	page5	bloodfusion	warmup	0	243741958	scans=5 partial_rows=32 reducers=0 scan_ns=243372083 partition_ns=0 merge_ns=2958 elapsed_ns=243741958
+union-all	local:4	page5	bloodfusion	timed	1	286870417	scans=5 partial_rows=32 reducers=0 scan_ns=286547833 partition_ns=0 merge_ns=4042 elapsed_ns=286870417
+union-all	local:4	duplicates2	duckdb	warmup	0	12000000	n/a
+union-all	local:4	duplicates2	duckdb	timed	1	9000000	n/a
+union-all	local:4	duplicates2	clickhouse	warmup	0	22000000	n/a
+union-all	local:4	duplicates2	clickhouse	timed	1	18000000	n/a
+union-all	local:4	duplicates2	datafusion	warmup	0	9000000	n/a
+union-all	local:4	duplicates2	datafusion	timed	1	6000000	n/a
+union-all	local:4	duplicates2	bloodfusion	warmup	0	19198375	scans=4 partial_rows=24 reducers=4 scan_ns=18885792 partition_ns=4125 merge_ns=35583 elapsed_ns=19198375
+union-all	local:4	duplicates2	bloodfusion	timed	1	17678333	scans=4 partial_rows=24 reducers=4 scan_ns=17382000 partition_ns=4834 merge_ns=38833 elapsed_ns=17678333
+union-all	TCP 4	regions2	duckdb	warmup	0	500000000	n/a
+union-all	TCP 4	regions2	duckdb	timed	1	111000000	n/a
+union-all	TCP 4	regions2	clickhouse	warmup	0	101000000	n/a
+union-all	TCP 4	regions2	clickhouse	timed	1	156000000	n/a
+union-all	TCP 4	regions2	datafusion	warmup	0	89000000	n/a
+union-all	TCP 4	regions2	datafusion	timed	1	85000000	n/a
+union-all	TCP 4	regions2	bloodfusion	warmup	0	267808334	scans=4 partial_rows=6832 reducers=4 scan_ns=239518792 partition_ns=155000 merge_ns=27745458 elapsed_ns=267808334
+union-all	TCP 4	regions2	bloodfusion	timed	1	422233250	scans=4 partial_rows=6832 reducers=4 scan_ns=392191542 partition_ns=150417 merge_ns=28965626 elapsed_ns=422233250
+union-all	TCP 4	segments3	duckdb	warmup	0	41000000	n/a
+union-all	TCP 4	segments3	duckdb	timed	1	37000000	n/a
+union-all	TCP 4	segments3	clickhouse	warmup	0	27000000	n/a
+union-all	TCP 4	segments3	clickhouse	timed	1	40000000	n/a
+union-all	TCP 4	segments3	datafusion	warmup	0	32000000	n/a
+union-all	TCP 4	segments3	datafusion	timed	1	32000000	n/a
+union-all	TCP 4	segments3	bloodfusion	warmup	0	69523500	scans=4 partial_rows=4 reducers=0 scan_ns=69217000 partition_ns=0 merge_ns=55500 elapsed_ns=69523500
+union-all	TCP 4	segments3	bloodfusion	timed	1	73794458	scans=4 partial_rows=4 reducers=0 scan_ns=73503542 partition_ns=0 merge_ns=58083 elapsed_ns=73794458
+union-all	TCP 4	page5	duckdb	warmup	0	77000000	n/a
+union-all	TCP 4	page5	duckdb	timed	1	83000000	n/a
+union-all	TCP 4	page5	clickhouse	warmup	0	120000000	n/a
+union-all	TCP 4	page5	clickhouse	timed	1	95000000	n/a
+union-all	TCP 4	page5	datafusion	warmup	0	195000000	n/a
+union-all	TCP 4	page5	datafusion	timed	1	210000000	n/a
+union-all	TCP 4	page5	bloodfusion	warmup	0	558096166	scans=5 partial_rows=32 reducers=0 scan_ns=557411208 partition_ns=0 merge_ns=25167 elapsed_ns=558096166
+union-all	TCP 4	page5	bloodfusion	timed	1	379630875	scans=5 partial_rows=32 reducers=0 scan_ns=379341209 partition_ns=0 merge_ns=25375 elapsed_ns=379630875
+union-all	TCP 4	duplicates2	duckdb	warmup	0	20000000	n/a
+union-all	TCP 4	duplicates2	duckdb	timed	1	23000000	n/a
+union-all	TCP 4	duplicates2	clickhouse	warmup	0	25000000	n/a
+union-all	TCP 4	duplicates2	clickhouse	timed	1	35000000	n/a
+union-all	TCP 4	duplicates2	datafusion	warmup	0	29000000	n/a
+union-all	TCP 4	duplicates2	datafusion	timed	1	16000000	n/a
+union-all	TCP 4	duplicates2	bloodfusion	warmup	0	23087541	scans=4 partial_rows=24 reducers=4 scan_ns=22226875 partition_ns=10167 merge_ns=593500 elapsed_ns=23087541
+union-all	TCP 4	duplicates2	bloodfusion	timed	1	20138041	scans=4 partial_rows=24 reducers=4 scan_ns=19320292 partition_ns=4583 merge_ns=571542 elapsed_ns=20138041
+multidistinct	local:4	scalar2	duckdb	warmup	0	55000000	n/a
+multidistinct	local:4	scalar2	duckdb	timed	1	41000000	n/a
+multidistinct	local:4	scalar2	clickhouse	warmup	0	34000000	n/a
+multidistinct	local:4	scalar2	clickhouse	timed	1	41000000	n/a
+multidistinct	local:4	scalar2	datafusion	warmup	0	49000000	n/a
+multidistinct	local:4	scalar2	datafusion	timed	1	47000000	n/a
+multidistinct	local:4	scalar2	bloodfusion	warmup	0	63157666	scans=4 partial_rows=4 reducers=0 scan_ns=47206042 partition_ns=0 merge_ns=15701750 elapsed_ns=63157666
+multidistinct	local:4	scalar2	bloodfusion	timed	1	60999500	scans=4 partial_rows=4 reducers=0 scan_ns=46659875 partition_ns=0 merge_ns=14115791 elapsed_ns=60999500
+multidistinct	local:4	scalar3	duckdb	warmup	0	43000000	n/a
+multidistinct	local:4	scalar3	duckdb	timed	1	40000000	n/a
+multidistinct	local:4	scalar3	clickhouse	warmup	0	107000000	n/a
+multidistinct	local:4	scalar3	clickhouse	timed	1	90000000	n/a
+multidistinct	local:4	scalar3	datafusion	warmup	0	132000000	n/a
+multidistinct	local:4	scalar3	datafusion	timed	1	121000000	n/a
+multidistinct	local:4	scalar3	bloodfusion	warmup	0	205764542	scans=4 partial_rows=4 reducers=0 scan_ns=154770125 partition_ns=0 merge_ns=50742042 elapsed_ns=205764542
+multidistinct	local:4	scalar3	bloodfusion	timed	1	112957167	scans=4 partial_rows=4 reducers=0 scan_ns=83966500 partition_ns=0 merge_ns=28739416 elapsed_ns=112957167
+multidistinct	local:4	grouped2	duckdb	warmup	0	89000000	n/a
+multidistinct	local:4	grouped2	duckdb	timed	1	631000000	n/a
+multidistinct	local:4	grouped2	clickhouse	warmup	0	188000000	n/a
+multidistinct	local:4	grouped2	clickhouse	timed	1	250000000	n/a
+multidistinct	local:4	grouped2	datafusion	warmup	0	230000000	n/a
+multidistinct	local:4	grouped2	datafusion	timed	1	332000000	n/a
+multidistinct	local:4	grouped2	bloodfusion	warmup	0	274814833	scans=4 partial_rows=23 reducers=4 scan_ns=226311167 partition_ns=3625 merge_ns=48047667 elapsed_ns=274814833
+multidistinct	local:4	grouped2	bloodfusion	timed	1	313412250	scans=4 partial_rows=23 reducers=4 scan_ns=169243042 partition_ns=5458 merge_ns=143907917 elapsed_ns=313412250
+multidistinct	local:4	grouped3	duckdb	warmup	0	128000000	n/a
+multidistinct	local:4	grouped3	duckdb	timed	1	213000000	n/a
+multidistinct	local:4	grouped3	clickhouse	warmup	0	73000000	n/a
+multidistinct	local:4	grouped3	clickhouse	timed	1	63000000	n/a
+multidistinct	local:4	grouped3	datafusion	warmup	0	76000000	n/a
+multidistinct	local:4	grouped3	datafusion	timed	1	68000000	n/a
+multidistinct	local:4	grouped3	bloodfusion	warmup	0	127733583	scans=4 partial_rows=8188 reducers=4 scan_ns=115387875 partition_ns=91209 merge_ns=11962208 elapsed_ns=127733583
+multidistinct	local:4	grouped3	bloodfusion	timed	1	155818334	scans=4 partial_rows=8188 reducers=4 scan_ns=138831667 partition_ns=120125 merge_ns=16617958 elapsed_ns=155818334
+multidistinct	local:4	repeated	duckdb	warmup	0	50000000	n/a
+multidistinct	local:4	repeated	duckdb	timed	1	96000000	n/a
+multidistinct	local:4	repeated	clickhouse	warmup	0	64000000	n/a
+multidistinct	local:4	repeated	clickhouse	timed	1	47000000	n/a
+multidistinct	local:4	repeated	datafusion	warmup	0	93000000	n/a
+multidistinct	local:4	repeated	datafusion	timed	1	21000000	n/a
+multidistinct	local:4	repeated	bloodfusion	warmup	0	38059250	scans=4 partial_rows=19 reducers=4 scan_ns=37126458 partition_ns=2625 merge_ns=648375 elapsed_ns=38059250
+multidistinct	local:4	repeated	bloodfusion	timed	1	36307625	scans=4 partial_rows=19 reducers=4 scan_ns=34914500 partition_ns=4209 merge_ns=1115541 elapsed_ns=36307625
+multidistinct	TCP 4	scalar2	duckdb	warmup	0	45000000	n/a
+multidistinct	TCP 4	scalar2	duckdb	timed	1	81000000	n/a
+multidistinct	TCP 4	scalar2	clickhouse	warmup	0	82000000	n/a
+multidistinct	TCP 4	scalar2	clickhouse	timed	1	109000000	n/a
+multidistinct	TCP 4	scalar2	datafusion	warmup	0	128000000	n/a
+multidistinct	TCP 4	scalar2	datafusion	timed	1	76000000	n/a
+multidistinct	TCP 4	scalar2	bloodfusion	warmup	0	162250875	scans=4 partial_rows=4 reducers=0 scan_ns=132651917 partition_ns=0 merge_ns=29352625 elapsed_ns=162250875
+multidistinct	TCP 4	scalar2	bloodfusion	timed	1	169121208	scans=4 partial_rows=4 reducers=0 scan_ns=72729875 partition_ns=0 merge_ns=96158166 elapsed_ns=169121208
+multidistinct	TCP 4	scalar3	duckdb	warmup	0	104000000	n/a
+multidistinct	TCP 4	scalar3	duckdb	timed	1	66000000	n/a
+multidistinct	TCP 4	scalar3	clickhouse	warmup	0	50000000	n/a
+multidistinct	TCP 4	scalar3	clickhouse	timed	1	369000000	n/a
+multidistinct	TCP 4	scalar3	datafusion	warmup	0	107000000	n/a
+multidistinct	TCP 4	scalar3	datafusion	timed	1	371000000	n/a
+multidistinct	TCP 4	scalar3	bloodfusion	warmup	0	565547459	scans=4 partial_rows=4 reducers=0 scan_ns=546308542 partition_ns=0 merge_ns=17672208 elapsed_ns=565547459
+multidistinct	TCP 4	scalar3	bloodfusion	timed	1	530038875	scans=4 partial_rows=4 reducers=0 scan_ns=507197833 partition_ns=0 merge_ns=22428666 elapsed_ns=530038875
+multidistinct	TCP 4	grouped2	duckdb	warmup	0	464000000	n/a
+multidistinct	TCP 4	grouped2	duckdb	timed	1	457000000	n/a
+multidistinct	TCP 4	grouped2	clickhouse	warmup	0	94000000	n/a
+multidistinct	TCP 4	grouped2	clickhouse	timed	1	76000000	n/a
+multidistinct	TCP 4	grouped2	datafusion	warmup	0	171000000	n/a
+multidistinct	TCP 4	grouped2	datafusion	timed	1	94000000	n/a
+multidistinct	TCP 4	grouped2	bloodfusion	warmup	0	142668417	scans=4 partial_rows=23 reducers=4 scan_ns=96669209 partition_ns=7500 merge_ns=45762666 elapsed_ns=142668417
+multidistinct	TCP 4	grouped2	bloodfusion	timed	1	200662583	scans=4 partial_rows=23 reducers=4 scan_ns=128035500 partition_ns=3000 merge_ns=69157834 elapsed_ns=200662583
+multidistinct	TCP 4	grouped3	duckdb	warmup	0	505000000	n/a
+multidistinct	TCP 4	grouped3	duckdb	timed	1	813000000	n/a
+multidistinct	TCP 4	grouped3	clickhouse	warmup	0	531000000	n/a
+multidistinct	TCP 4	grouped3	clickhouse	timed	1	549000000	n/a
+multidistinct	TCP 4	grouped3	datafusion	warmup	0	533000000	n/a
+multidistinct	TCP 4	grouped3	datafusion	timed	1	815000000	n/a
+multidistinct	TCP 4	grouped3	bloodfusion	warmup	0	1401903875	scans=4 partial_rows=8188 reducers=4 scan_ns=1163530000 partition_ns=188500 merge_ns=236855625 elapsed_ns=1401903875
+multidistinct	TCP 4	grouped3	bloodfusion	timed	1	1131349083	scans=4 partial_rows=8188 reducers=4 scan_ns=1062608667 partition_ns=279875 merge_ns=68157792 elapsed_ns=1131349083
+multidistinct	TCP 4	repeated	duckdb	warmup	0	463000000	n/a
+multidistinct	TCP 4	repeated	duckdb	timed	1	190000000	n/a
+multidistinct	TCP 4	repeated	clickhouse	warmup	0	150000000	n/a
+multidistinct	TCP 4	repeated	clickhouse	timed	1	538000000	n/a
+multidistinct	TCP 4	repeated	datafusion	warmup	0	183000000	n/a
+multidistinct	TCP 4	repeated	datafusion	timed	1	123000000	n/a
+multidistinct	TCP 4	repeated	bloodfusion	warmup	0	58327584	scans=4 partial_rows=19 reducers=4 scan_ns=49410333 partition_ns=7000 merge_ns=6207625 elapsed_ns=58327584
+multidistinct	TCP 4	repeated	bloodfusion	timed	1	150102334	scans=4 partial_rows=19 reducers=4 scan_ns=141427500 partition_ns=4750 merge_ns=8018667 elapsed_ns=150102334
