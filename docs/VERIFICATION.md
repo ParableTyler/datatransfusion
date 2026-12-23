@@ -25,12 +25,36 @@ an earlier verdict. The separate seeded command exercises only tests with
 seed parameters. It complements the whole-suite invocations above. Use a
 fresh range such as `--seeds 5000:128` to vary the generated inputs.
 
+### Exercise real worker processes and external engines
+
+With the [three comparison CLIs](../bench/README.md#reproduce) installed,
+run the whole suite with the two integration switches set.
+
+```sh
+mkdir -p target
+blood build --release -o target/bloodfusion
+BLOOD_NO_VERDICT_CACHE=1 BLOODFUSION_TEST_BIN="$PWD/target/bloodfusion" \
+  BLOODFUSION_TEST_ENGINES=1 blood test --release
+```
+
+`BLOODFUSION_TEST_BIN` starts managed workers for the transport, routing
+and plan reuse tests. `BLOODFUSION_TEST_ENGINES=1` runs the [differential
+test](../src/verification/engine_parity_tests.blood). It writes fresh
+Parquet files with skewed signed values and unequal groups. Each of five
+queries compares full ordered rows against a source-row oracle. With both
+switches set, the paths are DuckDB, ClickHouse, DataFusion and BloodFusion
+at widths one and four locally and over TCP. Without the switches the
+regular tests run in-process and use loopback sockets.
+
 ## What these checks detect
 
 * [Source checks](../src/verification/independence_tests.blood) inspect the
-  production Blood files under `src/`, including the native timing loop.
+  production Blood files under `src/`, including the native timing loop,
+  and the BloodArrow source selected by `package.lock`. The check fails if
+  that exact package is absent. It ignores stale copies in the local cache.
   They derive column names and query IDs from the suites, look for fixture
-  paths and known numeric literals, and reject use of functions and
+  paths and known numeric literals in decimal, binary, octal and hexadecimal,
+  and reject use of functions and
   constants declared by the benchmark driver and external CLI adapters.
   Only the main entry point may use the benchmark command and help text.
   The two harness files and test files are excluded. This is a lexical
@@ -45,6 +69,14 @@ fresh range such as `--seeds 5000:128` to vary the generated inputs.
   inputs equivalent while renaming identifiers. They check operator
   choices as well as results, so an algorithm chosen only for a particular
   benchmark column can fail even when its answer is correct.
+* [Row-group tests](../src/verification/row_group_tests.blood) trace each
+  group through the partial replies to detect repeated or missing input.
+  An exhaustive small-input oracle checks the maximum rows per partition
+  for every possible contiguous split. [Stream tests](../src/datasource_parquet/stream_tests.blood)
+  use damaged pages to expose unnecessary reads and suppressed errors.
+* [Typed plan tests](../src/verification/prepared_tests.blood) vary scan
+  and reducer widths independently, execute the same plan repeatedly and
+  verify recovery after restoring a truncated input.
 * [Planning and transport tests](../src/distributed/) exercise typed stage
   round trips, malformed or incompatible frames, missing files, nullable
   keys, duplicate distinct values and the placement of sorting and limits.

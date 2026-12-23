@@ -1,0 +1,58 @@
+run	query	mode	width	results_checked	measured	median_ns	validated_scans
+suite	Q2	bloodfusion	4	10	5	5437250	4 (suite gate)
+suite	Q2	bloodfusion-local	4	10	5	4649125	4 (suite gate)
+suite	Q2	datafusion	4	10	5	6000000	n/a
+suite	Q2	duckdb	4	10	5	13000000	n/a
+suite	Q2	clickhouse	4	10	5	16000000	n/a
+suite	Q5	bloodfusion	4	10	5	64497500	4 (suite gate)
+suite	Q5	bloodfusion-local	4	10	5	60852833	4 (suite gate)
+suite	Q5	datafusion	4	10	5	42000000	n/a
+suite	Q5	duckdb	4	10	5	38000000	n/a
+suite	Q5	clickhouse	4	10	5	31000000	n/a
+suite	Q8	bloodfusion	4	10	5	14056917	4 (suite gate)
+suite	Q8	bloodfusion-local	4	10	5	14616334	4 (suite gate)
+suite	Q8	datafusion	4	10	5	4000000	n/a
+suite	Q8	duckdb	4	10	5	7000000	n/a
+suite	Q8	clickhouse	4	10	5	15000000	n/a
+suite	Q9	bloodfusion	4	10	5	203435875	4 (suite gate)
+suite	Q9	bloodfusion-local	4	10	5	169231625	4 (suite gate)
+suite	Q9	datafusion	4	10	5	143000000	n/a
+suite	Q9	duckdb	4	10	5	86000000	n/a
+suite	Q9	clickhouse	4	10	5	98000000	n/a
+suite	Q16	bloodfusion	4	10	5	76891291	4 (suite gate)
+suite	Q16	bloodfusion-local	4	10	5	59059875	4 (suite gate)
+suite	Q16	datafusion	4	10	5	66000000	n/a
+suite	Q16	duckdb	4	10	5	67000000	n/a
+suite	Q16	clickhouse	4	10	5	70000000	n/a
+rowgroups-local1	coverage	datafusion	1	5	4	54000000	n/a
+rowgroups-local1	coverage	local:1	1	5	4	72890396	1
+rowgroups-local1	boundary	datafusion	1	5	4	2500000	n/a
+rowgroups-local1	boundary	local:1	1	5	4	2283958	1
+rowgroups-local1	tail	datafusion	1	5	4	1500000	n/a
+rowgroups-local1	tail	local:1	1	5	4	1212521	1
+rowgroups-local1	Q2	datafusion	1	5	4	44000000	n/a
+rowgroups-local1	Q2	local:1	1	5	4	29321104	1
+rowgroups-local1	Q5	datafusion	1	5	4	147500000	n/a
+rowgroups-local1	Q5	local:1	1	5	4	104101520	1
+rowgroups-local1	Q8	datafusion	1	5	4	68000000	n/a
+rowgroups-local1	Q8	local:1	1	5	4	29838562	1
+rowgroups-local1	Q9	datafusion	1	5	4	257500000	n/a
+rowgroups-local1	Q9	local:1	1	5	4	254661437	1
+rowgroups-local1	Q16	datafusion	1	5	4	329500000	n/a
+rowgroups-local1	Q16	local:1	1	5	4	191981854	1
+rowgroups-local4	coverage	datafusion	4	5	4	46000000	n/a
+rowgroups-local4	coverage	local:4	4	5	4	25559604	4
+rowgroups-local4	boundary	datafusion	4	5	4	3000000	n/a
+rowgroups-local4	boundary	local:4	4	5	4	2493687	4
+rowgroups-local4	tail	datafusion	4	5	4	2000000	n/a
+rowgroups-local4	tail	local:4	4	5	4	1643438	4
+rowgroups-local4	Q2	datafusion	4	5	4	23500000	n/a
+rowgroups-local4	Q2	local:4	4	5	4	11761500	4
+rowgroups-local4	Q5	datafusion	4	5	4	93500000	n/a
+rowgroups-local4	Q5	local:4	4	5	4	62792104	4
+rowgroups-local4	Q8	datafusion	4	5	4	20500000	n/a
+rowgroups-local4	Q8	local:4	4	5	4	10486167	4
+rowgroups-local4	Q9	datafusion	4	5	4	109500000	n/a
+rowgroups-local4	Q9	local:4	4	5	4	100900104	4
+rowgroups-local4	Q16	datafusion	4	5	4	79000000	n/a
+rowgroups-local4	Q16	local:4	4	5	4	65458167	4

@@ -16,7 +16,7 @@ The [upstream inventory](docs/UPSTREAM.md) tracks remaining dependencies and int
 
 ## Execution contract
 
-1. Parse SQL once and bind references against the union of the files'
+1. Parse SQL once or take a caller-constructed plan. Bind references against the union of the files'
    schemas. Simplify predicates after binding. Contradictions and LIMIT 0
    dispatch no tasks. Empty global aggregates retain SQL count and null
    semantics. Choose an aggregate implementation from the expressions.
@@ -34,13 +34,18 @@ The [upstream inventory](docs/UPSTREAM.md) tracks remaining dependencies and int
    footer when every requested value is exact. If any proof fails, no
    partial result is committed and the file follows its normal scan path.
    Simple sums and counts can use Blood's Parquet kernels. Other plans
-   decode projected columns.
+   pull one [projected batch](src/datasource_parquet/stream.blood) per
+   surviving row group. Each batch has its own row count, even with no
+   columns. When the filter is uncertain and payload columns remain,
+   evaluate the predicate columns first. If no row matches, the payload
+   pages stay unread. Cancellation and decode errors end the scan stream.
 3. A single scan owns the entire input, so it can return final counts and
    drop the distinct values. For a multi-scan scalar query the coordinator
    merges partial states. A global distinct count uses a set of values.
    Grouped distinct counts use a set of (group slot, value) pairs. For a grouped
    query with multiple tasks, hash the grouping key to a reducer. Every copy
-   of a key, including NULL, goes to the same reducer. Exact distinct counts
+   of a key, including NULL, goes to the same reducer. The typed planner
+   accepts a shuffle width independent of scan count. Exact distinct counts
    transmit the distinct values so overlapping sets are counted once.
 4. Apply top-K only to *complete* groups. Each ordered reducer returns a
    sorted run, even if its local limit exceeds its group count. The
@@ -60,6 +65,9 @@ integers are little-endian u64 values. Only `(0, u64::MAX)` means the whole
 file. A worker validates its range and the footer row count before any
 pushdown and keeps the original absolute page offsets. Workers bind column positions
 per file without parsing SQL. Both ends must use the same protocol version.
+[Routing](src/distributed/transport.blood) can select another worker during
+connection setup. A single deadline covers the distinct addresses. A failure
+after connection ends the request without replaying it.
 
 ## Boundaries for future work
 

@@ -1,0 +1,11 @@
+key	value
+command	clickbench d11f854-suite d11f854 4 5
+sha256/d11f854	aacae6d7a0cbb33bf9e343a93cb47868f73fe60fa206fdf51a1b9d9ebb36eb8b
+start	2026-12-23T07:40:34.790377Z
+start_cpus	12
+start_load_1m	24.3466796875
+start_warning	high load, repeat on a quiet host before inferring a performance change
+end	2026-12-23T07:40:55.902851Z
+end_cpus	12
+end_load_1m	33.44677734375
+end_warning	high load, repeat on a quiet host before inferring a performance change

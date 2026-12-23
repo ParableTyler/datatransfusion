@@ -11,8 +11,8 @@ engine, FFI wrapper or external database is involved in executing a BloodFusion
 query.
 
 **Status** · Experimental. The planner handles a single aggregate query over
-one directory. It has no joins, arbitrary expressions, spill, retries, object
-stores or Arrow Flight compatibility. [Port map](PORT.md) ·
+one directory. Joins, arbitrary expressions, spill, recovery after task
+delivery, object stores and Arrow Flight compatibility remain open. [Port map](PORT.md) ·
 [Upstream inventory](docs/UPSTREAM.md) · [Verification](docs/VERIFICATION.md) ·
 [Benchmarks and raw results](bench/README.md) ·
 [BloodArrow](https://github.com/ParableTyler/bloodarrow)
@@ -85,6 +85,36 @@ results before reporting timings and warns when the host is busy.
   and COUNT(*) queries use Blood's native Parquet filter and sum kernels.
   Those also support additional encodings and codecs.
 
+### Prepare a plan from Blood
+
+The SQL entry point and the typed API share the same optimizer and workers.
+Construct a `bloodfusion.Plan` directly or call `bloodfusion.parse_sql`.
+In a Blood package with a dependency on `bloodfusion`, the following code
+prepares a grouped count once and executes it in the local pool.
+
+```blood
+let request = bloodfusion.Plan {
+    group_by: "k",
+    aggregates: [bloodfusion.Aggregate { kind: .Count, column: "" }],
+    filters: [], order: [bloodfusion.SortKey { index: 0, descending: false }], limit: 10
+}
+let config = bloodfusion.PlannerConfig { workers: 4, bytes_per_task: 1, shuffle_partitions: .Some(2) }
+let physical = bloodfusion.prepare(dir, request, config)?
+let result = physical.execute([])?
+```
+
+Supply `dir` and handle `bloodfusion.QueryError` under `std.sys.Host` and
+`std.tasks.PoolTasks`. Use lowercase identifiers and zero-based output sort
+positions. Pass TCP addresses instead of `[]` to run on workers. The result
+has typed rows with a nullable key, aggregate cells and stage metrics.
+A cell's `valid` flag distinguishes NULL from zero. The signed high word and
+unsigned low word store a 128-bit integer.
+
+The plan captures file names and sizes. Reuse it only while the input is
+immutable. Prepare a new plan after a data change. By default a grouped
+shuffle has as many reducers as scans. An explicit width can range from
+one through `workers`. A single scan needs no reducer.
+
 ### Persistent workers
 
 Automatic local workers listen on ephemeral loopback ports and exit with
@@ -106,5 +136,7 @@ Use the same binary everywhere. The coordinator sends typed aggregate stages
 using protocol version 4. Older workers cannot decode these plans.
 Use only trusted files and a trusted network. The binary TCP protocol is
 unauthenticated and unencrypted. Workers handle one request at a time.
-Intermediate results are in memory with a 128 MiB limit per message. A failed
-worker fails the query. Restart the query after fixing the cause.
+Intermediate results are in memory with a 128 MiB limit per message. If a connection
+fails, the coordinator tries distinct addresses in rotation within one
+five-second budget. After connection, an error fails the query. A lost
+reply can mean the task has already executed, so it is never replayed.

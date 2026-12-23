@@ -1,0 +1,81 @@
+query	phase	pair	position	engine	mode	elapsed_ns	metrics
+coverage	warmup	0	1	datafusion	1	48000000	n/a
+coverage	warmup	0	2	d11f854	local:1	73633917	scans=1 partial_rows=1 reducers=0 scan_ns=72916583 partition_ns=0 merge_ns=0 elapsed_ns=73633917
+coverage	timed	1	1	d11f854	local:1	73072542	scans=1 partial_rows=1 reducers=0 scan_ns=72423667 partition_ns=0 merge_ns=0 elapsed_ns=73072542
+coverage	timed	1	2	datafusion	1	71000000	n/a
+coverage	timed	2	1	datafusion	1	50000000	n/a
+coverage	timed	2	2	d11f854	local:1	72687250	scans=1 partial_rows=1 reducers=0 scan_ns=72033167 partition_ns=0 merge_ns=0 elapsed_ns=72687250
+coverage	timed	3	1	d11f854	local:1	72708250	scans=1 partial_rows=1 reducers=0 scan_ns=72070084 partition_ns=0 merge_ns=0 elapsed_ns=72708250
+coverage	timed	3	2	datafusion	1	47000000	n/a
+coverage	timed	4	1	datafusion	1	58000000	n/a
+coverage	timed	4	2	d11f854	local:1	81518375	scans=1 partial_rows=1 reducers=0 scan_ns=80736042 partition_ns=0 merge_ns=0 elapsed_ns=81518375
+boundary	warmup	0	1	datafusion	1	3000000	n/a
+boundary	warmup	0	2	d11f854	local:1	2132458	scans=1 partial_rows=1 reducers=0 scan_ns=1366125 partition_ns=0 merge_ns=0 elapsed_ns=2132458
+boundary	timed	1	1	d11f854	local:1	1755541	scans=1 partial_rows=1 reducers=0 scan_ns=1169792 partition_ns=0 merge_ns=0 elapsed_ns=1755541
+boundary	timed	1	2	datafusion	1	3000000	n/a
+boundary	timed	2	1	datafusion	1	3000000	n/a
+boundary	timed	2	2	d11f854	local:1	2550375	scans=1 partial_rows=1 reducers=0 scan_ns=1859375 partition_ns=0 merge_ns=0 elapsed_ns=2550375
+boundary	timed	3	1	d11f854	local:1	5284292	scans=1 partial_rows=1 reducers=0 scan_ns=3100500 partition_ns=0 merge_ns=0 elapsed_ns=5284292
+boundary	timed	3	2	datafusion	1	2000000	n/a
+boundary	timed	4	1	datafusion	1	2000000	n/a
+boundary	timed	4	2	d11f854	local:1	2017542	scans=1 partial_rows=1 reducers=0 scan_ns=1330167 partition_ns=0 merge_ns=0 elapsed_ns=2017542
+tail	warmup	0	1	datafusion	1	1000000	n/a
+tail	warmup	0	2	d11f854	local:1	1283958	scans=1 partial_rows=1 reducers=0 scan_ns=583958 partition_ns=0 merge_ns=0 elapsed_ns=1283958
+tail	timed	1	1	d11f854	local:1	1058083	scans=1 partial_rows=1 reducers=0 scan_ns=533250 partition_ns=0 merge_ns=0 elapsed_ns=1058083
+tail	timed	1	2	datafusion	1	2000000	n/a
+tail	timed	2	1	datafusion	1	1000000	n/a
+tail	timed	2	2	d11f854	local:1	1218750	scans=1 partial_rows=1 reducers=0 scan_ns=530667 partition_ns=0 merge_ns=0 elapsed_ns=1218750
+tail	timed	3	1	d11f854	local:1	1494250	scans=1 partial_rows=1 reducers=0 scan_ns=821708 partition_ns=0 merge_ns=0 elapsed_ns=1494250
+tail	timed	3	2	datafusion	1	2000000	n/a
+tail	timed	4	1	datafusion	1	1000000	n/a
+tail	timed	4	2	d11f854	local:1	1206292	scans=1 partial_rows=1 reducers=0 scan_ns=522542 partition_ns=0 merge_ns=0 elapsed_ns=1206292
+Q2	warmup	0	1	datafusion	1	19000000	n/a
+Q2	warmup	0	2	d11f854	local:1	28610708	scans=1 partial_rows=1 reducers=0 scan_ns=27931833 partition_ns=0 merge_ns=0 elapsed_ns=28610708
+Q2	timed	1	1	d11f854	local:1	28310792	scans=1 partial_rows=1 reducers=0 scan_ns=27660791 partition_ns=0 merge_ns=0 elapsed_ns=28310792
+Q2	timed	1	2	datafusion	1	17000000	n/a
+Q2	timed	2	1	datafusion	1	19000000	n/a
+Q2	timed	2	2	d11f854	local:1	34146500	scans=1 partial_rows=1 reducers=0 scan_ns=33450292 partition_ns=0 merge_ns=0 elapsed_ns=34146500
+Q2	timed	3	1	d11f854	local:1	28671334	scans=1 partial_rows=1 reducers=0 scan_ns=27886708 partition_ns=0 merge_ns=0 elapsed_ns=28671334
+Q2	timed	3	2	datafusion	1	97000000	n/a
+Q2	timed	4	1	datafusion	1	69000000	n/a
+Q2	timed	4	2	d11f854	local:1	29970875	scans=1 partial_rows=1 reducers=0 scan_ns=28247375 partition_ns=0 merge_ns=0 elapsed_ns=29970875
+Q5	warmup	0	1	datafusion	1	307000000	n/a
+Q5	warmup	0	2	d11f854	local:1	113929666	scans=1 partial_rows=1 reducers=0 scan_ns=113234833 partition_ns=0 merge_ns=0 elapsed_ns=113929666
+Q5	timed	1	1	d11f854	local:1	96512291	scans=1 partial_rows=1 reducers=0 scan_ns=95708916 partition_ns=0 merge_ns=0 elapsed_ns=96512291
+Q5	timed	1	2	datafusion	1	384000000	n/a
+Q5	timed	2	1	datafusion	1	191000000	n/a
+Q5	timed	2	2	d11f854	local:1	105607041	scans=1 partial_rows=1 reducers=0 scan_ns=104896250 partition_ns=0 merge_ns=0 elapsed_ns=105607041
+Q5	timed	3	1	d11f854	local:1	155313250	scans=1 partial_rows=1 reducers=0 scan_ns=154575667 partition_ns=0 merge_ns=0 elapsed_ns=155313250
+Q5	timed	3	2	datafusion	1	104000000	n/a
+Q5	timed	4	1	datafusion	1	92000000	n/a
+Q5	timed	4	2	d11f854	local:1	102596000	scans=1 partial_rows=1 reducers=0 scan_ns=101902791 partition_ns=0 merge_ns=0 elapsed_ns=102596000
+Q8	warmup	0	1	datafusion	1	33000000	n/a
+Q8	warmup	0	2	d11f854	local:1	29443917	scans=1 partial_rows=8 reducers=0 scan_ns=28766667 partition_ns=0 merge_ns=0 elapsed_ns=29443917
+Q8	timed	1	1	d11f854	local:1	30932000	scans=1 partial_rows=8 reducers=0 scan_ns=28778333 partition_ns=0 merge_ns=0 elapsed_ns=30932000
+Q8	timed	1	2	datafusion	1	162000000	n/a
+Q8	timed	2	1	datafusion	1	114000000	n/a
+Q8	timed	2	2	d11f854	local:1	28745125	scans=1 partial_rows=8 reducers=0 scan_ns=28018917 partition_ns=0 merge_ns=0 elapsed_ns=28745125
+Q8	timed	3	1	d11f854	local:1	28697167	scans=1 partial_rows=8 reducers=0 scan_ns=28021750 partition_ns=0 merge_ns=0 elapsed_ns=28697167
+Q8	timed	3	2	datafusion	1	20000000	n/a
+Q8	timed	4	1	datafusion	1	22000000	n/a
+Q8	timed	4	2	d11f854	local:1	52010042	scans=1 partial_rows=8 reducers=0 scan_ns=49112250 partition_ns=0 merge_ns=0 elapsed_ns=52010042
+Q9	warmup	0	1	datafusion	1	453000000	n/a
+Q9	warmup	0	2	d11f854	local:1	239675666	scans=1 partial_rows=10 reducers=0 scan_ns=239002291 partition_ns=0 merge_ns=0 elapsed_ns=239675666
+Q9	timed	1	1	d11f854	local:1	215831292	scans=1 partial_rows=10 reducers=0 scan_ns=215186000 partition_ns=0 merge_ns=0 elapsed_ns=215831292
+Q9	timed	1	2	datafusion	1	430000000	n/a
+Q9	timed	2	1	datafusion	1	199000000	n/a
+Q9	timed	2	2	d11f854	local:1	225002041	scans=1 partial_rows=10 reducers=0 scan_ns=224047042 partition_ns=0 merge_ns=0 elapsed_ns=225002041
+Q9	timed	3	1	d11f854	local:1	673551958	scans=1 partial_rows=10 reducers=0 scan_ns=672573750 partition_ns=0 merge_ns=0 elapsed_ns=673551958
+Q9	timed	3	2	datafusion	1	265000000	n/a
+Q9	timed	4	1	datafusion	1	250000000	n/a
+Q9	timed	4	2	d11f854	local:1	284320833	scans=1 partial_rows=10 reducers=0 scan_ns=283622167 partition_ns=0 merge_ns=0 elapsed_ns=284320833
+Q16	warmup	0	1	datafusion	1	126000000	n/a
+Q16	warmup	0	2	d11f854	local:1	115209875	scans=1 partial_rows=10 reducers=0 scan_ns=114468417 partition_ns=0 merge_ns=0 elapsed_ns=115209875
+Q16	timed	1	1	d11f854	local:1	204283333	scans=1 partial_rows=10 reducers=0 scan_ns=203460208 partition_ns=0 merge_ns=0 elapsed_ns=204283333
+Q16	timed	1	2	datafusion	1	181000000	n/a
+Q16	timed	2	1	datafusion	1	318000000	n/a
+Q16	timed	2	2	d11f854	local:1	179680375	scans=1 partial_rows=10 reducers=0 scan_ns=178997667 partition_ns=0 merge_ns=0 elapsed_ns=179680375
+Q16	timed	3	1	d11f854	local:1	259058625	scans=1 partial_rows=10 reducers=0 scan_ns=257883583 partition_ns=0 merge_ns=0 elapsed_ns=259058625
+Q16	timed	3	2	datafusion	1	351000000	n/a
+Q16	timed	4	1	datafusion	1	341000000	n/a
+Q16	timed	4	2	d11f854	local:1	139086292	scans=1 partial_rows=10 reducers=0 scan_ns=138355584 partition_ns=0 merge_ns=0 elapsed_ns=139086292

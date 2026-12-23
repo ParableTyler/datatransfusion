@@ -1,0 +1,13 @@
+key	value
+command	probe d11f854-rowgroups-local1 d11f854 local:1 4
+sha256/d11f854	aacae6d7a0cbb33bf9e343a93cb47868f73fe60fa206fdf51a1b9d9ebb36eb8b
+sha256/datafusion-cli	67e84923ee087e33fcfb625d787a2f3a6b0a342730b3e1c8b1ab09da84e0d0ac
+sha256/hits.parquet	7ed846dde652e0fe737a7d9e57197b5785d9db301e1817335292c8423ff7b814
+start	2026-12-23T07:40:56.154371Z
+start_cpus	12
+start_load_1m	33.44677734375
+start_warning	high load, repeat on a quiet host before inferring a performance change
+end	2026-12-23T07:41:05.86409Z
+end_cpus	12
+end_load_1m	32.99951171875
+end_warning	high load, repeat on a quiet host before inferring a performance change

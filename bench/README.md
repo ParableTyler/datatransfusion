@@ -1,12 +1,15 @@
 # Benchmark report
 
-**These are historical measurements.** The [scaling run](results/scaling.tsv)
+**Latest correctness run** · [Native Blood build d11f854](results/d11f854/README.md)
+passed 410 result checks on the original eight shards and a separate
+single-file input. Timings were recorded under contention.
+
+**Historical measurements below** · The [scaling run](results/scaling.tsv)
 and [second synthetic run](results/synthetic-v2.tsv) used
 `07a1ed7`.
 The original four-engine tables used
 `551f4ca`.
-Both predate the later plan codec. No table measures the current execution
-path. The [standalone runner](lane/README.md) compares saved release builds.
+Both predate the later plan codec. The [standalone runner](lane/README.md) compares saved release builds.
 See [physical plans and comparison scope](PLANS.md) for what the engines do.
 
 All runs shared one Apple M4 Pro (12 CPU cores, 64 GiB) running macOS 27.0
