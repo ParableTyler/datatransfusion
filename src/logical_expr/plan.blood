@@ -45,3 +45,29 @@ priv fn valid_identifier(name: str) -> bool {
     }
     true
 }
+
+// A caller can bypass the SQL parser. Enforce the same invariants on a
+// hand-built plan before binding names or accepting positional expressions.
+priv fn validate_logical(plan: Plan) fails { QueryError } {
+    if plan.aggregates.is_empty() { fail QueryError { message: "invalid logical plan: empty aggregate list" } }
+    if !plan.group_by.is_empty() && !valid_identifier(plan.group_by) {
+        fail QueryError { message: "invalid logical plan: group key" }
+    }
+    let distinct = false
+    for a in plan.aggregates {
+        if !(a.column.is_empty() && a.kind == .Count) && !valid_identifier(a.column) {
+            fail QueryError { message: "invalid logical plan: aggregate input" }
+        }
+        if a.kind == .DistinctCount {
+            if distinct { fail QueryError { message: "invalid logical plan: multiple distinct aggregates" } }
+            distinct = true
+        }
+    }
+    for f in plan.filters {
+        if !valid_identifier(f.column) { fail QueryError { message: "invalid logical plan: predicate column" } }
+    }
+    let columns = plan.aggregates.len() + (if plan.group_by.is_empty() { 0 } else { 1 })
+    for key in plan.order {
+        if key.index >= columns { fail QueryError { message: "invalid logical plan: sort index outside projection" } }
+    }
+}

@@ -1,0 +1,205 @@
+namespace bloodfusion
+
+// Both requests bypass SQL entirely. Rank by count, breaking ties by the key.
+priv fn prepared_request(distinct: bool) -> Plan {
+    let aggregates: Vec<Aggregate> = if distinct {
+        [Aggregate { kind: .DistinctCount, column: "reading" }, Aggregate { kind: .Sum, column: "reading" }]
+    } else { [Aggregate { kind: .Count, column: "" }] }
+    Plan {
+        group_by: "bucket", aggregates,
+        filters: [Filter { column: "reading", op: .Lt, value: 100 }],
+        order: [SortKey { index: 1, descending: true }, SortKey { index: 0, descending: false }],
+        limit: if distinct { std.u64.MAX } else { 4 }
+    }
+}
+
+@derive(Copy)
+priv struct ExpectedBucket { key: i64, count: u64, sum: i64 }
+
+// Full scans and linear membership checks over the original, unpartitioned
+// input. Never use a worker, the physical aggregation code or a TSV formatter.
+priv fn expected_buckets(rows: Vec<SamplePair>, distinct: bool) -> Vec<ExpectedBucket> {
+    let keys: Vec<i64> = []
+    for row in rows {
+        if row.value < 100 && !keys.contains(row.key) { keys.push(row.key) }
+    }
+    let result: Vec<ExpectedBucket> = []
+    for key in keys {
+        let seen: Vec<i64> = []
+        let count = 0u64
+        let sum = 0i64
+        for row in rows {
+            if row.key != key || row.value >= 100 { continue }
+            if !seen.contains(row.value) { seen.push(row.value) }
+            sum += row.value
+            count += 1
+        }
+        if distinct { count = seen.len() }
+        result.push(ExpectedBucket { key, count, sum })
+    }
+    result.sort_by { a, b =>
+        if a.count == b.count { a.key.cmp(b.key) } else { b.count.cmp(a.count) }
+    }
+    if !distinct && result.len() > 4 { result.truncate(4) }
+    result
+}
+
+priv fn check_buckets(rows: Vec<Row>, expected: Vec<ExpectedBucket>, distinct: bool)
+    needs { std.r#test.Asserts } {
+    assert rows.len() == expected.len()
+    for i in 0..rows.len() {
+        let item = rows[i]
+        assert item.key == .Some(expected[i].key) && item.distinct.is_empty()
+        assert item.cells.len() == (if distinct { 2 } else { 1 })
+        let count = item.cells[0]
+        assert count.valid && count.hi == 0 && count.lo == expected[i].count
+        if distinct {
+            let sum = item.cells[1]
+            assert sum.valid && sum.lo == expected[i].sum.to_u64()
+            assert sum.hi == (if expected[i].sum < 0 { -1 } else { 0 })
+        }
+    }
+}
+
+test "prepared typed aggregates preserve exact results at independent scan and shuffle widths" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("typed-shuffle-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let rng = std.rand.seeded(seed)
+        let rows: Vec<SamplePair> = []
+        let scans = rng.range_u64(2, 4)
+        for shard in 0..scans {
+            let pairs: Vec<SamplePair> = []
+            // Every producer sees every bucket and a common duplicate. One
+            // additional bucket must disappear completely under the predicate.
+            for i in 0u64..9 {
+                let key = i.to_i64() - 4
+                pairs.push(SamplePair { key, value: -21 })
+                for _ in 0..rng.range_u64(1, 8) {
+                    pairs.push(SamplePair { key, value: rng.range_i64(-8, 12) })
+                }
+            }
+            pairs.push(SamplePair { key: 300, value: 100 })
+            rng.shuffle(mut pairs)
+            let keys: Vec<i64> = []
+            let values: Vec<i64> = []
+            for pair in pairs {
+                rows.push(pair)
+                keys.push(pair.key)
+                values.push(pair.value)
+            }
+            let file = if shard % 2 == 0 { sample_parquet("bucket", keys, "reading", values) }
+                else { sample_parquet_with_stats("reading", values, "bucket", keys, true) }
+            std.sys.Fs.write(tmp.join("stripe-$shard.parquet"), std.bytes.Bytes.into_vec(move file))?
+        }
+        let partitions: Vec<Option<u64>> = [.None, .Some(1), .Some(2), .Some(3), .Some(4)]
+        rng.shuffle(mut partitions)
+        for distinct in [false, true] {
+            let logical = prepared_request(distinct)
+            let expected = expected_buckets(rows, distinct)
+            for shuffle_partitions in partitions {
+                let config = PlannerConfig { workers: 4, bytes_per_task: 1, shuffle_partitions }
+                let physical = prepare(tmp.path(), logical, config)?
+                let reducers = shuffle_partitions ?? scans
+                let text = physical.explain()
+                assert text.contains("HashShuffle") && text.contains("partitions=$reducers")
+                for _ in 0..2 {
+                    let result = physical.execute([])?
+                    assert result.scans == scans && result.reducers == reducers
+                    assert result.partial_rows == 9 * scans
+                    check_buckets(result.rows, expected, distinct)
+                    assert physical.explain() == text
+                }
+            }
+        }
+    }
+}
+
+test "prepared execution rechecks inputs, propagates failure and recovers on restoration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("typed-reuse-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("bucket", [-1, 2, -1, 2, -1, 2], "reading", [-7, 4, -7, 4, 3, 100], [3, 3], true)
+        let path = tmp.join("original.parquet")?
+        let bytes = std.bytes.Bytes.into_vec(move file)
+        std.sys.Fs.write(path, bytes)?
+        let logical = prepared_request(true)
+        let expected: Vec<ExpectedBucket> = [
+            ExpectedBucket { key: -1, count: 2, sum: -11 },
+            ExpectedBucket { key: 2, count: 1, sum: 8 },
+        ]
+        let single = prepare(tmp.path(), logical, PlannerConfig {
+            workers: 4, bytes_per_task: std.u64.MAX, shuffle_partitions: .Some(4)
+        })?
+        let one = single.execute([])?
+        assert one.scans == 1 && one.reducers == 0
+        check_buckets(one.rows, expected, true)
+
+        let physical = prepare(tmp.path(), logical, PlannerConfig {
+            workers: 4, bytes_per_task: 1, shuffle_partitions: .Some(3)
+        })?
+        let text = physical.explain()
+        // Modifying the caller's logical request must not affect a prepared plan.
+        logical.limit = 0
+        let endpoints: Vec<std.sys.SocketAddr> = []
+        let children = Vec.new_linear<std.sys.PipeChild>()
+        defer cleanup(move children)
+        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+            let cmd = std.sys.command(bin)
+            cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
+            cmd.stderr = .Inherit
+            for i in 0..4 {
+                children.push_linear(std.sys.spawn_stdin(cmd)?)
+                endpoints.push(ready(mut children[i])?)
+            }
+        }
+        let local: Vec<std.sys.SocketAddr> = []
+        let targets: Vec<Vec<std.sys.SocketAddr>> = [local]
+        if !endpoints.is_empty() { targets.push(move endpoints) }
+        for workers in targets {
+            let before = physical.execute(workers)?
+            assert before.scans == 2 && before.reducers == 3 && before.partial_rows == 4
+            check_buckets(before.rows, expected, true)
+            std.sys.Fs.write(path, b"invalid")?
+            let failed = try physical.execute(workers)
+            let .Err(problem) = failed else { fail QueryError { message: "stale file accepted" } }
+            assert problem.message.contains("original.parquet")
+            assert physical.explain() == text
+            std.sys.Fs.write(path, bytes)?
+            let after = physical.execute(workers)?
+            assert after.scans == 2 && after.reducers == 3 && after.partial_rows == 4
+            check_buckets(after.rows, expected, true)
+            check_buckets(before.rows, expected, true)
+        }
+    }
+}
+
+test "prepared scalar plans coalesce wide signed sums without a grouped shuffle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("typed-coalesce-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("x", [std.i64.MIN, -1, std.i64.MIN],
+            "y", [std.i64.MAX, std.i64.MAX, 4], [1, 1, 1], false)
+        std.sys.Fs.write(tmp.join("totals.parquet"), std.bytes.Bytes.into_vec(move file))?
+        let logical = Plan {
+            group_by: "", filters: [], order: [], limit: std.u64.MAX,
+            aggregates: [
+                Aggregate { kind: .Sum, column: "x" }, Aggregate { kind: .Sum, column: "y" },
+                Aggregate { kind: .DistinctCount, column: "x" }
+            ]
+        }
+        let physical = prepare(tmp.path(), logical, PlannerConfig {
+            workers: 4, bytes_per_task: 1, shuffle_partitions: .Some(4)
+        })?
+        let result = physical.execute([])?
+        assert result.scans == 3 && result.reducers == 0 && result.partial_rows == 3
+        assert result.rows.len() == 1 && result.rows[0].key.is_none()
+        assert result.rows[0].distinct.is_empty()
+        let cells = result.rows[0].cells
+        assert cells.len() == 3 && cells[0].valid && cells[1].valid && cells[2].valid
+        // -(2^64) - 1, 2^64 + 2, two distinct signed values.
+        assert cells[0].hi == -2 && cells[0].lo == std.u64.MAX
+        assert cells[1].hi == 1 && cells[1].lo == 2
+        assert cells[2].hi == 0 && cells[2].lo == 2
+    }
+}

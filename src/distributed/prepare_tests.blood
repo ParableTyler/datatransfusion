@@ -1,0 +1,56 @@
+namespace bloodfusion
+
+test "the typed planner rejects invalid expressions before accessing a directory" {
+    provide { std.sys.Fs.Empty } {
+        let count = Aggregate { kind: .Count, column: "" }
+        let valid = Plan { group_by: "", aggregates: [count], filters: [], order: [], limit: std.u64.MAX }
+        for i in 0..8 {
+            let plan = valid.clone()
+            match i {
+                0 => plan.group_by = "a b"
+                1 => plan.aggregates.clear()
+                2 => plan.aggregates[0].kind = .Sum
+                3 => plan.aggregates[0].column = "NaMe"
+                4 => plan.filters.push(Filter { column: "from", op: .Eq, value: 1 })
+                5 => plan.order.push(SortKey { index: 1, descending: false })
+                6 => {
+                    for name in ["a", "b"] {
+                        plan.aggregates.push(Aggregate { kind: .DistinctCount, column: name.clone() })
+                    }
+                }
+                _ => {
+                    plan.group_by = "k"
+                    plan.order.push(SortKey { index: 2, descending: false })
+                }
+            }
+            let .Err(error) = try prepare("unused", plan, PlannerConfig {}) else { assert false; return }
+            assert error.message.starts_with("invalid logical plan")
+        }
+        for options in [PlannerConfig { workers: 0 }, PlannerConfig { bytes_per_task: 0 },
+                        PlannerConfig { shuffle_partitions: .Some(0) }, PlannerConfig { shuffle_partitions: .Some(2) }] {
+            let .Err(error) = try prepare("unused", valid, options) else { assert false; return }
+            assert error.message.starts_with("invalid partition")
+        }
+    }
+}
+
+test "typed empty plans return SQL identities and limit zero returns no rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("typed-empty-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let bytes = sample_parquet("a", [1, 4], "b", [2, 8])
+        std.sys.Fs.write(tmp.join("a.parquet"), std.bytes.Bytes.into_vec(move bytes))?
+        let logical = Plan {
+            group_by: "", aggregates: [Aggregate { kind: .Count, column: "" }, Aggregate { kind: .Sum, column: "b" }],
+            filters: [Filter { column: "a", op: .Lt, value: 2 }, Filter { column: "a", op: .Ge, value: 2 }],
+            order: [], limit: 1
+        }
+        let plan = prepare(tmp.path(), logical, PlannerConfig {})?
+        let out = plan.execute([])?
+        assert out.rows.len() == 1 && out.rows[0].cells[0].lo == 0 && !out.rows[0].cells[1].valid
+        assert out.scans == 0 && out.reducers == 0
+        logical.limit = 0
+        let none = prepare(tmp.path(), logical, PlannerConfig {})?.execute([])?
+        assert none.rows.is_empty() && none.scans == 0
+    }
+}

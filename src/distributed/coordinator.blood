@@ -2,8 +2,7 @@ namespace bloodfusion
 
 // One local partition per reducer. Every producer sends equal keys to the same
 // partition. The coordinator relays partial states, never source records.
-priv fn shuffle(stage: StagePlan, move replies: Vec<Reply>) -> Vec<Task> {
-    let count = replies.len()
+priv fn shuffle(stage: StagePlan, count: u64, move replies: Vec<Reply>) -> Vec<Task> {
     let tasks: Vec<Task> = []
     for _ in 0..count { tasks.push(Task { stage: stage.clone() }) }
     for reply in move replies {
@@ -25,11 +24,12 @@ priv fn dispatch(dir: str, tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>,
     for i in 0..tasks.len() { indexes.push(i) }
     let replies: Vec<Reply> = std.tasks.par_map(indexes) { i =>
         if endpoints.is_empty() { return execute_task(dir, tasks[i]) }
-        let addr = endpoints[(offset + i) % endpoints.len()]
-        let answer = try rpc(addr, encode_task(tasks[i]))
+        let request = encode_task(tasks[i])
+        let answer = if endpoints.len() == 1 { try rpc(endpoints[0], request) }
+            else { try routed_rpc(endpoints, offset + i, request) }
         match answer {
-            .Err(e) => Reply { error: "${addr.text()} ${e.message}" },
-            .Ok(text) => decode_reply(text) ?? Reply { error: "invalid reply from ${addr.text()}" },
+            .Err(e) => Reply { error: e.message.clone() },
+            .Ok(text) => decode_reply(text) ?? Reply { error: "invalid worker reply for task $i" },
         }
     }
     let stage = tasks[0].stage
@@ -73,27 +73,50 @@ pub struct Execution {
     pub merge_ns: u64
 }
 
+/// Materialized final rows. Key is separate from the aggregate cells.
+/// Intermediates such as DISTINCT value lists never appear in the result.
+pub struct QueryRows {
+    pub rows: Vec<Row>
+    pub scans: u64 = 0
+    pub reducers: u64 = 0
+    pub partial_rows: u64 = 0
+    pub scan_ns: u64 = 0
+    pub partition_ns: u64 = 0
+    pub merge_ns: u64 = 0
+}
+
 // An empty endpoint list runs the same scan and reduce tasks in the shared
 // thread pool. Results stay in memory and never pass through the wire codec.
 pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, parallelism: u64, sql: str, bytes_per_task: u64) -> Execution
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
     let width = if endpoints.is_empty() { parallelism } else { endpoints.len() }
     let physical = physical_plan(dir, sql, width, bytes_per_task)?
-    let plan = move physical.logical
+    let result = physical.execute(endpoints)?
+    Execution {
+        tsv: format_rows(result.rows, physical.logical), scans: result.scans, reducers: result.reducers,
+        partial_rows: result.partial_rows, scan_ns: result.scan_ns, partition_ns: result.partition_ns,
+        merge_ns: result.merge_ns
+    }
+}
+
+/// Execute a prepared plan using the supplied workers, or the local pool
+/// when endpoints is empty. The caller may reuse the plan across executions.
+pub fn PhysicalPlan.execute(physical: PhysicalPlan, endpoints: Vec<std.sys.SocketAddr>) -> QueryRows
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    let plan = physical.logical
     if physical.exchange is .Empty {
         // Global COUNT returns zero even with no input. SUM, MIN and MAX
         // retain NULL, while grouped aggregates start without any rows.
+        if plan.limit == 0 || !plan.group_by.is_empty() { return QueryRows { rows: [] } }
         let g = Groups.new(plan)
-        return Execution { tsv: finish(move g.rows, plan), scans: 0, reducers: 0, partial_rows: 0,
-            scan_ns: 0, partition_ns: 0, merge_ns: 0 }
+        return QueryRows { rows: move g.rows }
     }
-    let tasks = move physical.tasks
-    let scans = tasks.len()
+    let scans = physical.tasks.len()
     let offset = if endpoints.is_empty() { 0 } else { std.sys.Clock.now() % endpoints.len() }
     // Wall times at the coordinator include waiting for all tasks in each
     // stage. TCP encoding and transfer belong to the dispatch that does them.
     let start = std.sys.Clock.now()
-    let parts = dispatch(dir, tasks, endpoints, offset)?
+    let parts = dispatch(physical.dir, physical.tasks, endpoints, offset)?
     let scan_ns = std.sys.Clock.now() - start
     let partial_rows: u64 = 0
     for part in parts { partial_rows += part.rows.len() + part.counts.len() }
@@ -111,14 +134,13 @@ pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, parallelism: u64, sql
         merge_ns = std.sys.Clock.now() - merging
     } else if physical.exchange is .HashShuffle(reducer) {
         let partitioning = std.sys.Clock.now()
-        let partitions = shuffle(reducer, move parts)
+        let partitions = shuffle(reducer, physical.reducers, move parts)
         let merging = std.sys.Clock.now()
         partition_ns = merging - partitioning
         reducers = partitions.len()
-        let reduced = dispatch(dir, partitions, endpoints, offset + 1)?
+        let reduced = dispatch(physical.dir, partitions, endpoints, offset + 1)?
         rows = collect_partitions(move reduced, plan)
         merge_ns = std.sys.Clock.now() - merging
     }
-    let tsv = if plan.group_by.is_empty() { finish(move rows, plan) } else { format_rows(rows, plan) }
-    Execution { tsv, scans, reducers, partial_rows, scan_ns, partition_ns, merge_ns }
+    QueryRows { rows, scans, reducers, partial_rows, scan_ns, partition_ns, merge_ns }
 }

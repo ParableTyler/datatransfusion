@@ -118,10 +118,23 @@ priv enum AggregateExec { PushedSum, ScalarAggregate, GroupedCount, HashAggregat
 
 priv enum Exchange { Empty, Single, Coalesce, HashShuffle { reducer: StagePlan } }
 
-priv struct PhysicalPlan {
-    logical: Plan
-    exchange: Exchange
-    tasks: Vec<Task>
+/// A missing shuffle width follows the number of scan tasks. A single
+/// scan or a scalar projection does not need any hash partitions.
+@derive(Copy)
+pub struct PlannerConfig {
+    pub workers: u64 = 1
+    pub bytes_per_task: u64 = 16_777_216
+    pub shuffle_partitions: Option<u64> = .None
+}
+
+/// A reusable plan over an immutable listing. Execution state, endpoints
+/// and partial results are specific to each call to execute.
+pub struct PhysicalPlan {
+    priv dir: str
+    priv logical: Plan
+    priv exchange: Exchange
+    priv tasks: Vec<Task>
+    priv reducers: u64 = 0
 }
 
 priv fn aggregate_exec(plan: Plan) -> AggregateExec {
@@ -144,38 +157,62 @@ priv fn stage_plan(plan: Plan, mode: AggregateMode) -> StagePlan {
     StagePlan { mode, operator: aggregate_exec(plan), expressions }
 }
 
-priv fn plan_stages(logical: Plan, files: Vec<Part>, width: u64) -> PhysicalPlan {
+priv fn plan_stages(dir: str, logical: Plan, files: Vec<Part>, width: u64, partitions: Option<u64>) -> PhysicalPlan {
     let tasks = scan_tasks(logical, files, width)
     let exchange: Exchange = if tasks.len() == 1 { .Single }
         else if logical.group_by.is_empty() { .Coalesce }
         else { .HashShuffle { reducer: stage_plan(logical, .FinalPartitioned) } }
-    PhysicalPlan { logical: logical.clone(), exchange, tasks }
+    let reducers = if exchange is .HashShuffle(_) { partitions ?? tasks.len() } else { 0 }
+    PhysicalPlan { dir: dir.clone(), logical: logical.clone(), exchange, tasks, reducers }
 }
 
 priv fn physical_plan(dir: str, sql: str, workers: u64, budget: u64) -> PhysicalPlan
     needs { std.sys.Fs } fails { QueryError } {
     let logical = parse_sql(sql) catch { SqlError { message } => fail QueryError { message } }
-    let files = files_in(dir)?
-    // Validate the original projection and filter inputs first. A contradiction
-    // may remove every scan, but cannot turn an unknown column into a valid one.
-    let width = scan_width(files, workers, budget)
-    let groups = inspect_inputs(dir, files, logical, width > files.len() && logical.limit > 0)?
-    if logical.limit == 0 { return PhysicalPlan { logical, exchange: .Empty, tasks: [] } }
-    let .Some(filters) = simplify_predicates(logical.filters) else {
-        return PhysicalPlan { logical, exchange: .Empty, tasks: [] }
+    prepare(dir, logical, PlannerConfig {
+        workers: std.num.max(1, workers), bytes_per_task: std.num.max(1, budget)
+    })?
+}
+
+/// Bind and optimize an aggregate plan directly, without serializing it
+/// as SQL. Only file metadata is read before execution.
+pub fn prepare(dir: str, logical: Plan, options: PlannerConfig) -> PhysicalPlan
+    needs { std.sys.Fs } fails { QueryError } {
+    if options.workers == 0 || options.bytes_per_task == 0 {
+        fail QueryError { message: "invalid partition configuration: positive workers and byte budget required" }
     }
-    logical.filters = move filters
+    if options.shuffle_partitions is .Some(n) {
+        if n == 0 || n > options.workers {
+            fail QueryError { message: "invalid partition count: expected 1 through ${options.workers}" }
+        }
+    }
+    validate_logical(logical)?
+    let files = files_in(dir)?
+    // An optimization may eliminate every scan. It must still bind the
+    // original references, including predicates that would disappear.
+    let width = scan_width(files, options.workers, options.bytes_per_task)
+    let filters = simplify_predicates(logical.filters)
+    let empty = logical.limit == 0 || filters.is_none()
+    let groups = inspect_inputs(dir, files, logical, !empty && width > files.len())?
+    if empty {
+        return PhysicalPlan { dir: dir.clone(), logical: logical.clone(), exchange: .Empty, tasks: [] }
+    }
+    let optimized = logical.clone()
+    optimized.filters = filters ?? []
     if width > files.len() {
         let ranges = repartition_inputs(files, groups, width)
-        return plan_stages(logical, ranges, width)
+        return plan_stages(dir, optimized, ranges, width, options.shuffle_partitions)
     }
-    plan_stages(logical, files, width)
+    plan_stages(dir, optimized, files, width, options.shuffle_partitions)
 }
 
 /// Inspect the same stage plan used by query without starting workers or decoding pages.
 pub fn explain(dir: str, sql: str, workers: u64, budget: u64) -> str
     needs { std.sys.Fs } fails { QueryError } {
-    let plan = physical_plan(dir, sql, workers, budget)?
+    physical_plan(dir, sql, workers, budget)?.explain()
+}
+
+pub fn PhysicalPlan.explain(plan: PhysicalPlan) -> str {
     if plan.exchange is .Empty {
         if plan.logical.limit == 0 { return "EmptyExec limit=0\n" }
         return "EmptyExec contradictory predicates\nFinalAggregate\n"
@@ -192,7 +229,7 @@ pub fn explain(dir: str, sql: str, workers: u64, budget: u64) -> str
     let stage = if plan.exchange is .Single { "FinalAggregate" } else { "PartialAggregate" }
     text.push("$stage ${plan.tasks[0].stage.operator}\n")
     if plan.exchange is .HashShuffle(_) {
-        text.push("HashShuffle key=${plan.logical.group_by} partitions=${plan.tasks.len()}\n")
+        text.push("HashShuffle key=${plan.logical.group_by} partitions=${plan.reducers}\n")
         text.push("FinalAggregate per partition\n")
         if !plan.logical.order.is_empty() { text.push("Sort per partition keys=${plan.logical.order.len()}\n") }
         if plan.logical.limit < std.u64.MAX { text.push("LocalLimit ${plan.logical.limit}\n") }

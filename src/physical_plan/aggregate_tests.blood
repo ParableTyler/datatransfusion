@@ -1,5 +1,10 @@
 namespace bloodfusion
 
+priv fn finish(move rows: Vec<Row>, plan: Plan) -> str {
+    order_and_limit(mut rows, plan)
+    format_rows(rows, plan)
+}
+
 test "aggregate states preserve signed and wider-than-64-bit values over the wire" {
     let p = parse_sql("SELECT sum(a), min(b), max(b), count(*) FROM events")?
     let g = Groups.new(p)

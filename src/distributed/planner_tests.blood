@@ -23,7 +23,8 @@ test "whole file scan tasks cap at available inputs and use round robin" {
 priv fn reduce_for_test(sql: str, move replies: Vec<Reply>) -> str needs { std.sys.Fs }
     fails { RpcError, SqlError, QueryError } {
     let plan = parse_sql(sql)?
-    let tasks = shuffle(stage_plan(plan, .FinalPartitioned), move replies)
+    let count = replies.len()
+    let tasks = shuffle(stage_plan(plan, .FinalPartitioned), count, move replies)
     let reduced: Vec<Reply> = []
     for task in tasks {
         let part = decode_reply(handle_request("unused", encode_task(task)))?
@@ -126,7 +127,7 @@ test "single scalar DISTINCT keeps its cardinality without exporting the set" {
 test "scan and reduce stages see only their own part of a plan" {
     let plan = parse_sql("select k, count(*) as n from logs where v >= -4 group by k order by n desc, k limit 3")?
     let files: Vec<Part> = [Part { name: "a.parquet", size: 5 }, Part { name: "b.parquet", size: 5 }]
-    let physical = plan_stages(plan, files, 2)
+    let physical = plan_stages("", plan, files, 2, .None)
     let leaf = decode_task(encode_task(physical.tasks[0]))?
     assert leaf.stage.mode == .Partial && leaf.stage.operator == .GroupedCount
     assert leaf.stage.expressions.filters[0].value == -4
@@ -135,7 +136,7 @@ test "scan and reduce stages see only their own part of a plan" {
     assert reducer.mode == .FinalPartitioned && reducer.operator == .GroupedCount
     assert reducer.expressions.filters.is_empty()
     assert reducer.expressions.order.len() == 2 && reducer.expressions.limit == 3
-    let single = plan_stages(plan, files, 1)
+    let single = plan_stages("", plan, files, 1, .None)
     assert single.tasks[0].stage.mode == .Single && single.tasks[0].stage.expressions.limit == 3
     assert single.tasks[0].stage.expressions.filters.len() == 1
 }

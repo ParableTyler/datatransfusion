@@ -184,11 +184,6 @@ priv fn order_and_limit(mut rows: Vec<Row>, plan: Plan) {
     if rows.len() > plan.limit { rows.truncate(plan.limit) }
 }
 
-priv fn finish(move rows: Vec<Row>, plan: Plan) -> str {
-    order_and_limit(mut rows, plan)
-    format_rows(rows, plan)
-}
-
 priv fn format_rows(rows: Vec<Row>, plan: Plan) -> str {
     let out = std.bytes.Bytes.new()
     let grouped = !plan.group_by.is_empty()

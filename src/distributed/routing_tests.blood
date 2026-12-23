@@ -1,0 +1,133 @@
+namespace bloodfusion
+
+// Hold a loopback TCP port without listening. No other process can claim it
+// between discovery and the connection attempt.
+priv fn refused_port() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+    move fd
+}
+
+priv fn bound_addr(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+}
+
+test "route selection rotates from the chosen worker and attempts each address once" {
+    let a = std.sys.SocketAddr.localhost(1)
+    let b = std.sys.SocketAddr.localhost(2)
+    let c = std.sys.SocketAddr.localhost_v6(2)
+    assert route_order([], 3).is_empty()
+    assert route_order([a, a, a], 0) == [a]
+    assert route_order([a, b, c, b], 2) == [c, b, a]
+    assert route_order([a, b, c, b], std.u64.MAX) == [b, a, c]
+}
+
+test "RPC skips refused addresses and wraps to the next worker without altering the request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let refused = refused_port()?
+        defer std.sys.Net.close_quiet(move refused)
+        let down = bound_addr(refused)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let up = bound_addr(listener)?
+        let request: Vec<u8> = b"\0\xffhello\0"
+        let (_, response) = all { route_echo(listener)?, routed_rpc([up, down, down], 1, request)? }
+        assert std.bytes.eq(response, request)
+        assert (try routed_rpc([], 0, request)).is_err()
+        let .Err(failure) = try routed_rpc([down, down], 0, request) else { assert false; return }
+        assert failure.message.contains(down.text())
+    }
+}
+
+test "RPC connection attempts share one five second deadline" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } {
+        let first = refused_port()?
+        defer std.sys.Net.close_quiet(move first)
+        let second = refused_port()?
+        defer std.sys.Net.close_quiet(move second)
+        let endpoints: Vec<std.sys.SocketAddr> = [bound_addr(first)?, bound_addr(second)?]
+        std.sys.Clock.Test.set_step(std.time.seconds(3))
+        let .Err(failure) = try routed_rpc(endpoints, 0, "request") else { assert false; return }
+        assert failure.message.contains("RPC connection deadline")
+    }
+}
+
+priv fn route_echo(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { RpcError, std.sys.IoError } {
+    wait_socket(listener, .Readable, std.sys.Clock.now() + 8_000_000_000)?
+    echo_once(listener)?
+}
+
+// Read a complete task before either returning a valid worker error or
+// disconnecting mid-reply. A second connection would lose the first error.
+priv fn routing_worker(listener: std.os.Fd, truncate: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { RpcError, std.sys.IoError } {
+    wait_socket(listener, .Readable, std.sys.Clock.now() + 8_000_000_000)?
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = receive_frame(fd, FRAME_TIMEOUT_NS)?
+    if !std.bytes.eq(request, "request") { fail RpcError { message: "wrong request" } }
+    if truncate { std.sys.Net.send(fd, b"\0\0\0\x03x")? }
+    else { send_frame(fd, encode_reply(Reply { error: "worker rejected expression" }))? }
+}
+
+test "RPC never replays a delivered request after a worker error or a truncated reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let refused = refused_port()?
+        defer std.sys.Net.close_quiet(move refused)
+        let endpoints: Vec<std.sys.SocketAddr> = [bound_addr(refused)?, bound_addr(listener)?]
+        let (_, reply) = all { routing_worker(listener, false)?, routed_rpc(endpoints, 1, "request")? }
+        assert decode_reply(reply)?.error == "worker rejected expression"
+        let (_, result) = all { routing_worker(listener, true)?, try routed_rpc(endpoints, 1, "request") }
+        let .Err(failure) = result else { assert false; return }
+        assert failure.message.contains("truncated RPC frame")
+        assert failure.message.contains(endpoints[1].text())
+    }
+}
+
+priv fn accept_task(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs }
+    fails { RpcError, std.sys.IoError } {
+    wait_socket(listener, .Readable, std.sys.Clock.now() + 8_000_000_000)?
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    serve_one(fd, "unused")?
+}
+
+test "a typed task reaches a loopback or managed worker after connection failover" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let refused = refused_port()?
+        defer std.sys.Net.close_quiet(move refused)
+        let down = bound_addr(refused)?
+        let p = parse_sql("SELECT k, COUNT(*) FROM logs GROUP BY k")?
+        let task = Task { stage: stage_plan(p, .FinalPartitioned), counts: [
+            Frequency { key: .Some(-2), count: 5 }, Frequency { key: .Some(-2), count: 3 }
+        ] }
+        let request = encode_task(task)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let up = bound_addr(listener)?
+        let (_, response) = all { accept_task(listener)?, routed_rpc([down, up], 0, request)? }
+        let reply = decode_reply(response)?
+        assert reply.error.is_empty() && format_rows(reply.rows, p) == "-2\t8"
+        // Exercise coordinator placement too. The selected first address
+        // is refused. The same reducer must reach the remaining worker once.
+        let (_, replies) = all {
+            accept_task(listener)?, dispatch("unused", [task.clone()], [down, up], 0)?
+        }
+        assert replies.len() == 1 && format_rows(replies[0].rows, p) == "-2\t8"
+        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+            let tmp = std.r#test.TempDir.with_prefix("routing-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let cmd = std.sys.command(bin)
+            cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
+            cmd.stderr = .Inherit
+            let child = std.sys.spawn_stdin(cmd)?
+            defer std.sys.PipeChild.abort(move child)
+            let remote = routed_rpc([down, ready(mut child)?], 0, request)?
+            assert std.bytes.eq(response, remote)
+        }
+    }
+}

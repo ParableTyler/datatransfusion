@@ -1,0 +1,76 @@
+namespace bloodfusion
+
+// Use the source-row oracle for every engine. The CLI adapter runs each SQL
+// statement once and only its complete, ordered result enters the comparison.
+test "external engines agree with local and distributed queries over generated row groups" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if (std.sys.Env.var_non_empty("BLOODFUSION_TEST_ENGINES") ?? "") != "1" { return }
+        let tmp = std.r#test.TempDir.with_prefix("engine-parity-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let rng = std.rand.seeded(73_409)
+        let key = "k_${rng.next()}"
+        let value = "v_${rng.next()}"
+        let rows: Vec<SamplePair> = []
+        let selected: Vec<SamplePair> = []
+        let reversed: Vec<SamplePair> = []
+        for shard in 0u64..2 {
+            let sizes: Vec<u64> = [17, 83, 33, 49]
+            let keys: Vec<i64> = []
+            let values: Vec<i64> = []
+            for group in 0..sizes.len() {
+                // A hot key, repeated wide pairs and one fully filtered group per file.
+                for i in 0..sizes[group] {
+                    let k = if i == 1 { -4_294_967_297 } else if i % 3 == 0 { -6 } else { rng.range_i64(-13, 14) }
+                    let v = if group == 0 { rng.range_i64(-33, -11) } else if i == 1 { 8_589_934_593 } else { rng.range_i64(-15, 16) }
+                    keys.push(k)
+                    values.push(v)
+                    let row = SamplePair { key: k, value: v }
+                    rows.push(row)
+                    reversed.push(SamplePair { key: v, value: k })
+                    if v >= -3 && k != -6 { selected.push(row) }
+                }
+            }
+            let file = sample_grouped_parquet(key, keys, value, values, sizes, shard == 0)
+            std.sys.Fs.write(tmp.join("segment-$shard.parquet"), std.bytes.Bytes.into_vec(move file))?
+        }
+        let all = sample_answers(rows, -3, 5)
+        let kept = sample_answers(selected, -3, 5)
+        let swapped = sample_answers(reversed, -3, 7)
+        let cases: Vec<(str, str)> = [
+            ("SELECT COUNT(DISTINCT $value), SUM($value) FROM events", all.scalar),
+            ("SELECT COUNT(*), SUM($value) FROM events WHERE $value >= -3", all.filtered),
+            ("SELECT $key, COUNT(DISTINCT $value), SUM($value) FROM events WHERE $value >= -3 AND $key <> -6 GROUP BY $key ORDER BY $key", kept.groups),
+            ("SELECT $key, COUNT(*) AS n FROM events GROUP BY $key ORDER BY n DESC, $key LIMIT 5", all.top),
+            ("SELECT $value, COUNT(DISTINCT $key) AS n FROM events GROUP BY $value ORDER BY n DESC, $value LIMIT 7", swapped.ranked),
+        ]
+
+        let workers: Vec<std.sys.SocketAddr> = []
+        let children = Vec.new_linear<std.sys.PipeChild>()
+        defer cleanup(move children)
+        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+            let cmd = std.sys.command(bin)
+            cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
+            cmd.stderr = .Inherit
+            for i in 0..4 {
+                children.push_linear(std.sys.spawn_stdin(cmd)?)
+                workers.push(ready(mut children[i])?)
+            }
+        }
+        for (sql, expected) in cases {
+            for engine in ["duckdb", "clickhouse", "datafusion"] {
+                let samples = baseline(engine, tmp.path(), 4, 1, sql)?
+                std.r#test.assert_eq_str("$engine $sql", samples[0].tsv, expected)
+            }
+            for width in [1u64, 4u64] {
+                let local = query(tmp.path(), [], width, sql, 1)?
+                assert local.scans == width
+                std.r#test.assert_eq_str("local $width $sql", local.tsv, expected)
+                if !workers.is_empty() {
+                    let remote = query(tmp.path(), workers.slice(0, width), width, sql, 1)?
+                    assert remote.scans == width
+                    std.r#test.assert_eq_str("TCP $width $sql", remote.tsv, expected)
+                }
+            }
+        }
+    }
+}

@@ -5,6 +5,7 @@ pub struct RpcError { pub message: str }
 // One request and one reply per TCP connection. Each binary payload starts with
 // an unsigned, big-endian 32-bit byte count. Neither endpoint trusts the count.
 priv const MAX_FRAME: u64 = 128 * 1024 * 1024
+priv const CONNECT_TIMEOUT_NS: u64 = 5_000_000_000
 priv const FRAME_TIMEOUT_NS: u64 = 15_000_000_000
 priv const REPLY_TIMEOUT_NS: u64 = 120_000_000_000
 
@@ -81,18 +82,59 @@ priv fn receive_frame(fd: std.os.Fd, timeout_ns: u64) -> std.bytes.Bytes
     read_exact(fd, size, deadline)?
 }
 
+// Port of datafusion-distributed 6.0.0, src/events/defaults/routing.rs,
+// dial_with_failover. Preserve the stage's rotation for alternate workers
+// and try each address once. No same-address backoff or task replay.
+priv fn route_order(endpoints: Vec<std.sys.SocketAddr>, start: u64) -> Vec<std.sys.SocketAddr> {
+    if endpoints.is_empty() { return [] }
+    let order = Vec.with_capacity<std.sys.SocketAddr>(endpoints.len())
+    let seen = Set.new<std.sys.SocketAddr>()
+    let next = start % endpoints.len()
+    for _ in 0..endpoints.len() {
+        let addr = endpoints[next]
+        if seen.insert(addr) { order.push(addr) }
+        next = (next + 1) % endpoints.len()
+    }
+    order
+}
+
+priv fn routed_rpc(endpoints: Vec<std.sys.SocketAddr>, start: u64, request: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    check_frame_size(request.len())?
+    let deadline = std.sys.Clock.now() + CONNECT_TIMEOUT_NS
+    let order = route_order(endpoints, start)
+    for i in 0..order.len() {
+        let addr = order[i]
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail RpcError { message: "RPC connection deadline exceeded" } }
+        // Reserve time for remaining workers even if the first dial hangs.
+        let share = std.num.max(1, (deadline - now) / (order.len() - i))
+        let fd = std.sys.Net.connect(addr, std.sys.poll_timespec(.Some(share))) catch {
+            std.sys.IoError { kind, .. } => {
+                if i + 1 == order.len() {
+                    fail RpcError { message: "RPC failed to connect to ${order.len()} worker(s), last ${addr.text()}: ${kind.message()}" }
+                }
+                continue
+            }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        // A lost reply cannot tell us whether the worker ran the task.
+        // After connect, every exit is final, including partial writes.
+        return try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            send_frame(fd, request)?
+            receive_frame(fd, REPLY_TIMEOUT_NS)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail RpcError { message: "RPC ${addr.text()}: ${kind.message()}" }
+            RpcError { message } => fail RpcError { message: "RPC ${addr.text()}: $message" }
+        }
+    }
+    fail RpcError { message: "no RPC endpoints" }
+}
+
 pub fn rpc(addr: std.sys.SocketAddr, request: [u8]) -> std.bytes.Bytes
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
-    try {
-        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
-        defer std.sys.Net.close_quiet(move fd)
-        std.sys.Net.set_nonblocking(fd, true)?
-        send_frame(fd, request)?
-        receive_frame(fd, REPLY_TIMEOUT_NS)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail RpcError { message: "RPC: ${kind.message()}" }
-        _ => ?
-    }
+    routed_rpc([addr], 0, request)?
 }
 
 priv fn serve_one(fd: std.os.Fd, dir: str)
