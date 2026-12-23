@@ -1,0 +1,91 @@
+query	mode	phase	pair	position	role	revision	elapsed_ns	metrics
+Q2	local:4	warmup	0	1	baseline	07a1ed7	6276291	scans=4 partial_rows=4 reducers=0 elapsed_ns=6276291
+Q2	local:4	warmup	0	2	candidate	1c2bea0	4123667	scans=4 partial_rows=4 reducers=0 scan_ns=3105042 partition_ns=0 merge_ns=2375 elapsed_ns=4123667
+Q2	local:4	timed	1	1	candidate	1c2bea0	4359333	scans=4 partial_rows=4 reducers=0 scan_ns=3288167 partition_ns=0 merge_ns=2250 elapsed_ns=4359333
+Q2	local:4	timed	1	2	baseline	07a1ed7	4259084	scans=4 partial_rows=4 reducers=0 elapsed_ns=4259084
+Q2	local:4	timed	2	1	baseline	07a1ed7	4082042	scans=4 partial_rows=4 reducers=0 elapsed_ns=4082042
+Q2	local:4	timed	2	2	candidate	1c2bea0	4312583	scans=4 partial_rows=4 reducers=0 scan_ns=3240791 partition_ns=0 merge_ns=2250 elapsed_ns=4312583
+Q2	local:4	timed	3	1	candidate	1c2bea0	4140792	scans=4 partial_rows=4 reducers=0 scan_ns=3095750 partition_ns=0 merge_ns=1834 elapsed_ns=4140792
+Q2	local:4	timed	3	2	baseline	07a1ed7	4168666	scans=4 partial_rows=4 reducers=0 elapsed_ns=4168666
+Q2	local:4	timed	4	1	baseline	07a1ed7	4299583	scans=4 partial_rows=4 reducers=0 elapsed_ns=4299583
+Q2	local:4	timed	4	2	candidate	1c2bea0	3963167	scans=4 partial_rows=4 reducers=0 scan_ns=2991292 partition_ns=0 merge_ns=2167 elapsed_ns=3963167
+Q2	local:4	timed	5	1	candidate	1c2bea0	4387333	scans=4 partial_rows=4 reducers=0 scan_ns=3328375 partition_ns=0 merge_ns=3375 elapsed_ns=4387333
+Q2	local:4	timed	5	2	baseline	07a1ed7	4161791	scans=4 partial_rows=4 reducers=0 elapsed_ns=4161791
+Q2	local:4	timed	6	1	baseline	07a1ed7	3988958	scans=4 partial_rows=4 reducers=0 elapsed_ns=3988958
+Q2	local:4	timed	6	2	candidate	1c2bea0	4036417	scans=4 partial_rows=4 reducers=0 scan_ns=3130792 partition_ns=0 merge_ns=2542 elapsed_ns=4036417
+Q2	local:4	timed	7	1	candidate	1c2bea0	4198417	scans=4 partial_rows=4 reducers=0 scan_ns=3080625 partition_ns=0 merge_ns=2041 elapsed_ns=4198417
+Q2	local:4	timed	7	2	baseline	07a1ed7	4149750	scans=4 partial_rows=4 reducers=0 elapsed_ns=4149750
+Q2	local:4	timed	8	1	baseline	07a1ed7	4168791	scans=4 partial_rows=4 reducers=0 elapsed_ns=4168791
+Q2	local:4	timed	8	2	candidate	1c2bea0	4063208	scans=4 partial_rows=4 reducers=0 scan_ns=3036250 partition_ns=0 merge_ns=1958 elapsed_ns=4063208
+Q5	local:4	warmup	0	1	baseline	07a1ed7	49810542	scans=4 partial_rows=4 reducers=0 elapsed_ns=49810542
+Q5	local:4	warmup	0	2	candidate	1c2bea0	53692833	scans=4 partial_rows=4 reducers=0 scan_ns=33258208 partition_ns=0 merge_ns=19411875 elapsed_ns=53692833
+Q5	local:4	timed	1	1	candidate	1c2bea0	67117292	scans=4 partial_rows=4 reducers=0 scan_ns=38059459 partition_ns=0 merge_ns=27971583 elapsed_ns=67117292
+Q5	local:4	timed	1	2	baseline	07a1ed7	92132250	scans=4 partial_rows=4 reducers=0 elapsed_ns=92132250
+Q5	local:4	timed	2	1	baseline	07a1ed7	61554916	scans=4 partial_rows=4 reducers=0 elapsed_ns=61554916
+Q5	local:4	timed	2	2	candidate	1c2bea0	61736042	scans=4 partial_rows=4 reducers=0 scan_ns=45090209 partition_ns=0 merge_ns=15435791 elapsed_ns=61736042
+Q5	local:4	timed	3	1	candidate	1c2bea0	55293042	scans=4 partial_rows=4 reducers=0 scan_ns=38402375 partition_ns=0 merge_ns=15878166 elapsed_ns=55293042
+Q5	local:4	timed	3	2	baseline	07a1ed7	54230041	scans=4 partial_rows=4 reducers=0 elapsed_ns=54230041
+Q5	local:4	timed	4	1	baseline	07a1ed7	56632583	scans=4 partial_rows=4 reducers=0 elapsed_ns=56632583
+Q5	local:4	timed	4	2	candidate	1c2bea0	53918125	scans=4 partial_rows=4 reducers=0 scan_ns=35217083 partition_ns=0 merge_ns=17646916 elapsed_ns=53918125
+Q5	local:4	timed	5	1	candidate	1c2bea0	62804625	scans=4 partial_rows=4 reducers=0 scan_ns=42691625 partition_ns=0 merge_ns=18913458 elapsed_ns=62804625
+Q5	local:4	timed	5	2	baseline	07a1ed7	45562417	scans=4 partial_rows=4 reducers=0 elapsed_ns=45562417
+Q5	local:4	timed	6	1	baseline	07a1ed7	49912583	scans=4 partial_rows=4 reducers=0 elapsed_ns=49912583
+Q5	local:4	timed	6	2	candidate	1c2bea0	190047750	scans=4 partial_rows=4 reducers=0 scan_ns=62077459 partition_ns=0 merge_ns=126896000 elapsed_ns=190047750
+Q5	local:4	timed	7	1	candidate	1c2bea0	120479667	scans=4 partial_rows=4 reducers=0 scan_ns=96946459 partition_ns=0 merge_ns=22498666 elapsed_ns=120479667
+Q5	local:4	timed	7	2	baseline	07a1ed7	62701166	scans=4 partial_rows=4 reducers=0 elapsed_ns=62701166
+Q5	local:4	timed	8	1	baseline	07a1ed7	56385292	scans=4 partial_rows=4 reducers=0 elapsed_ns=56385292
+Q5	local:4	timed	8	2	candidate	1c2bea0	60103500	scans=4 partial_rows=4 reducers=0 scan_ns=40944083 partition_ns=0 merge_ns=17259041 elapsed_ns=60103500
+Q8	local:4	warmup	0	1	baseline	07a1ed7	12973875	scans=4 partial_rows=19 reducers=4 elapsed_ns=12973875
+Q8	local:4	warmup	0	2	candidate	1c2bea0	14516208	scans=4 partial_rows=19 reducers=4 scan_ns=13362625 partition_ns=3916 merge_ns=76250 elapsed_ns=14516208
+Q8	local:4	timed	1	1	candidate	1c2bea0	13812000	scans=4 partial_rows=19 reducers=4 scan_ns=12767834 partition_ns=2125 merge_ns=21208 elapsed_ns=13812000
+Q8	local:4	timed	1	2	baseline	07a1ed7	19526333	scans=4 partial_rows=19 reducers=4 elapsed_ns=19526333
+Q8	local:4	timed	2	1	baseline	07a1ed7	16742500	scans=4 partial_rows=19 reducers=4 elapsed_ns=16742500
+Q8	local:4	timed	2	2	candidate	1c2bea0	13916625	scans=4 partial_rows=19 reducers=4 scan_ns=12597791 partition_ns=2625 merge_ns=34041 elapsed_ns=13916625
+Q8	local:4	timed	3	1	candidate	1c2bea0	18368625	scans=4 partial_rows=19 reducers=4 scan_ns=16895125 partition_ns=3167 merge_ns=17750 elapsed_ns=18368625
+Q8	local:4	timed	3	2	baseline	07a1ed7	14225333	scans=4 partial_rows=19 reducers=4 elapsed_ns=14225333
+Q8	local:4	timed	4	1	baseline	07a1ed7	20467459	scans=4 partial_rows=19 reducers=4 elapsed_ns=20467459
+Q8	local:4	timed	4	2	candidate	1c2bea0	15452375	scans=4 partial_rows=19 reducers=4 scan_ns=14268834 partition_ns=2250 merge_ns=17334 elapsed_ns=15452375
+Q8	local:4	timed	5	1	candidate	1c2bea0	17711625	scans=4 partial_rows=19 reducers=4 scan_ns=16569917 partition_ns=2500 merge_ns=16000 elapsed_ns=17711625
+Q8	local:4	timed	5	2	baseline	07a1ed7	13905625	scans=4 partial_rows=19 reducers=4 elapsed_ns=13905625
+Q8	local:4	timed	6	1	baseline	07a1ed7	15793875	scans=4 partial_rows=19 reducers=4 elapsed_ns=15793875
+Q8	local:4	timed	6	2	candidate	1c2bea0	17123542	scans=4 partial_rows=19 reducers=4 scan_ns=15982917 partition_ns=3917 merge_ns=41042 elapsed_ns=17123542
+Q8	local:4	timed	7	1	candidate	1c2bea0	17101125	scans=4 partial_rows=19 reducers=4 scan_ns=15944792 partition_ns=3833 merge_ns=24125 elapsed_ns=17101125
+Q8	local:4	timed	7	2	baseline	07a1ed7	16081125	scans=4 partial_rows=19 reducers=4 elapsed_ns=16081125
+Q8	local:4	timed	8	1	baseline	07a1ed7	13362167	scans=4 partial_rows=19 reducers=4 elapsed_ns=13362167
+Q8	local:4	timed	8	2	candidate	1c2bea0	14469334	scans=4 partial_rows=19 reducers=4 scan_ns=13423542 partition_ns=3542 merge_ns=17500 elapsed_ns=14469334
+Q9	local:4	warmup	0	1	baseline	07a1ed7	133316834	scans=4 partial_rows=8188 reducers=4 elapsed_ns=133316834
+Q9	local:4	warmup	0	2	candidate	1c2bea0	83543625	scans=4 partial_rows=8188 reducers=4 scan_ns=70720750 partition_ns=70833 merge_ns=11630292 elapsed_ns=83543625
+Q9	local:4	timed	1	1	candidate	1c2bea0	149378208	scans=4 partial_rows=8188 reducers=4 scan_ns=128178375 partition_ns=61417 merge_ns=20086208 elapsed_ns=149378208
+Q9	local:4	timed	1	2	baseline	07a1ed7	115486125	scans=4 partial_rows=8188 reducers=4 elapsed_ns=115486125
+Q9	local:4	timed	2	1	baseline	07a1ed7	104081375	scans=4 partial_rows=8188 reducers=4 elapsed_ns=104081375
+Q9	local:4	timed	2	2	candidate	1c2bea0	100668334	scans=4 partial_rows=8188 reducers=4 scan_ns=87062833 partition_ns=58708 merge_ns=12509542 elapsed_ns=100668334
+Q9	local:4	timed	3	1	candidate	1c2bea0	343987791	scans=4 partial_rows=8188 reducers=4 scan_ns=328675917 partition_ns=107375 merge_ns=14164959 elapsed_ns=343987791
+Q9	local:4	timed	3	2	baseline	07a1ed7	93281583	scans=4 partial_rows=8188 reducers=4 elapsed_ns=93281583
+Q9	local:4	timed	4	1	baseline	07a1ed7	72626250	scans=4 partial_rows=8188 reducers=4 elapsed_ns=72626250
+Q9	local:4	timed	4	2	candidate	1c2bea0	85907125	scans=4 partial_rows=8188 reducers=4 scan_ns=70277459 partition_ns=175542 merge_ns=14441958 elapsed_ns=85907125
+Q9	local:4	timed	5	1	candidate	1c2bea0	91455625	scans=4 partial_rows=8188 reducers=4 scan_ns=78769208 partition_ns=72625 merge_ns=11544542 elapsed_ns=91455625
+Q9	local:4	timed	5	2	baseline	07a1ed7	144206458	scans=4 partial_rows=8188 reducers=4 elapsed_ns=144206458
+Q9	local:4	timed	6	1	baseline	07a1ed7	138250875	scans=4 partial_rows=8188 reducers=4 elapsed_ns=138250875
+Q9	local:4	timed	6	2	candidate	1c2bea0	121667833	scans=4 partial_rows=8188 reducers=4 scan_ns=105545542 partition_ns=58750 merge_ns=15029750 elapsed_ns=121667833
+Q9	local:4	timed	7	1	candidate	1c2bea0	94536375	scans=4 partial_rows=8188 reducers=4 scan_ns=77308833 partition_ns=66416 merge_ns=15454917 elapsed_ns=94536375
+Q9	local:4	timed	7	2	baseline	07a1ed7	105245042	scans=4 partial_rows=8188 reducers=4 elapsed_ns=105245042
+Q9	local:4	timed	8	1	baseline	07a1ed7	93282542	scans=4 partial_rows=8188 reducers=4 elapsed_ns=93282542
+Q9	local:4	timed	8	2	candidate	1c2bea0	106990917	scans=4 partial_rows=8188 reducers=4 scan_ns=86562667 partition_ns=68917 merge_ns=19320583 elapsed_ns=106990917
+Q16	local:4	warmup	0	1	baseline	07a1ed7	68873542	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=68873542
+Q16	local:4	warmup	0	2	candidate	1c2bea0	68229209	scans=4 partial_rows=1321458 reducers=4 scan_ns=46379125 partition_ns=5000000 merge_ns=15814292 elapsed_ns=68229209
+Q16	local:4	timed	1	1	candidate	1c2bea0	58993208	scans=4 partial_rows=1321458 reducers=4 scan_ns=39369417 partition_ns=4049458 merge_ns=14406000 elapsed_ns=58993208
+Q16	local:4	timed	1	2	baseline	07a1ed7	55464167	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=55464167
+Q16	local:4	timed	2	1	baseline	07a1ed7	53504416	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=53504416
+Q16	local:4	timed	2	2	candidate	1c2bea0	55127209	scans=4 partial_rows=1321458 reducers=4 scan_ns=34603000 partition_ns=5131125 merge_ns=14278792 elapsed_ns=55127209
+Q16	local:4	timed	3	1	candidate	1c2bea0	56880583	scans=4 partial_rows=1321458 reducers=4 scan_ns=40793750 partition_ns=4234250 merge_ns=10227167 elapsed_ns=56880583
+Q16	local:4	timed	3	2	baseline	07a1ed7	63178500	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=63178500
+Q16	local:4	timed	4	1	baseline	07a1ed7	68453208	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=68453208
+Q16	local:4	timed	4	2	candidate	1c2bea0	56038167	scans=4 partial_rows=1321458 reducers=4 scan_ns=35887125 partition_ns=5645042 merge_ns=13263708 elapsed_ns=56038167
+Q16	local:4	timed	5	1	candidate	1c2bea0	61757959	scans=4 partial_rows=1321458 reducers=4 scan_ns=44569250 partition_ns=4170750 merge_ns=11971709 elapsed_ns=61757959
+Q16	local:4	timed	5	2	baseline	07a1ed7	56166958	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=56166958
+Q16	local:4	timed	6	1	baseline	07a1ed7	53092333	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=53092333
+Q16	local:4	timed	6	2	candidate	1c2bea0	52871500	scans=4 partial_rows=1321458 reducers=4 scan_ns=36028084 partition_ns=5049000 merge_ns=10736916 elapsed_ns=52871500
+Q16	local:4	timed	7	1	candidate	1c2bea0	70889792	scans=4 partial_rows=1321458 reducers=4 scan_ns=42159250 partition_ns=9063583 merge_ns=18357792 elapsed_ns=70889792
+Q16	local:4	timed	7	2	baseline	07a1ed7	102906666	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=102906666
+Q16	local:4	timed	8	1	baseline	07a1ed7	59828292	scans=4 partial_rows=1321458 reducers=4 elapsed_ns=59828292
+Q16	local:4	timed	8	2	candidate	1c2bea0	72068500	scans=4 partial_rows=1321458 reducers=4 scan_ns=51294833 partition_ns=4013458 merge_ns=15248375 elapsed_ns=72068500

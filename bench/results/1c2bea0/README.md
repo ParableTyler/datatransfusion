@@ -13,6 +13,37 @@ The 12-core host had a one-minute load average of 52.74 to 58.11 across
 the run boundaries. The engines also have different timer scopes and
 precision. Use this run to verify results. It cannot establish a speedup.
 
+## Separate timing runs on the partial engine
+
+These observations apply to `1c2bea0`, before the task metrics and
+distributed leaf ports. They cover five integer aggregate queries on the
+eight shards. They do not measure a complete DataFusion port.
+
+- [Engine samples](engine-samples.tsv) contain 275 timed executions over
+  five queries and five engine configurations. Each configuration ran
+  11 times per query in five rotated blocks with one excluded warmup per
+  block. All 400 results matched. The one-minute load was 20.55 at the
+  start and 19.82 at the end.
+- [Alternating release pairs](release-pairs.tsv) compare `07a1ed7` and
+  `1c2bea0` in separate, fresh processes. Pair zero is the warmup for
+  each query. All 90 results matched. The one-minute load was 19.82 at
+  the start and 21.36 at the end.
+- [Exact queries](queries.sql) and [quartiles](quartiles.tsv) use the
+  same Q2, Q5, Q8, Q9 and Q16 identifiers as the [scaling report](../../README.md).
+  The two runs use different process lifetimes. The external engines
+  report milliseconds on their own query timers. BloodFusion measures
+  from SQL parsing through TSV construction, excluding worker startup
+  and printing. No outliers were removed.
+
+Run from the repository root using the [release runner](../../lane/README.md)
+and both archived releases. The 12-core machine was shared throughout.
+
+```sh
+lane="$PWD/.tools/benchmark-lane"
+nice -n 10 "$lane/lane" clickbench new-perf11 1c2bea0 4 11
+nice -n 10 "$lane/lane" compare new-paired8 07a1ed7 1c2bea0 local:4 8
+```
+
 ## Reproducing the inputs
 
 Use the [eight ClickBench shards](../../README.md#reproduce) checked against
