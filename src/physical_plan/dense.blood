@@ -13,7 +13,7 @@ priv struct DenseCounts {
     bins: Vec<Bin>
 }
 
-priv fn accumulate_dense(cols: Vec<bloodarrow.Column>, plan: Plan, scan: Scan, mut state: DenseCounts) -> bool {
+priv fn accumulate_dense(cols: Vec<bloodarrow.Column>, plan: Plan, scan: Scan, mut state: DenseCounts, first_candidate: u64 = 0) -> bool {
     if plan.group_by.is_empty() { return false }
     let value = std.u64.MAX
     for j in 0..plan.aggregates.len() {
@@ -43,8 +43,8 @@ priv fn accumulate_dense(cols: Vec<bloodarrow.Column>, plan: Plan, scan: Scan, m
         return false
     }
     let values = cols[value].values.view_of()
-    for i in 0..keys.len() {
-        if !plan.filters.is_empty() && !matches_filters(cols, i, plan, scan) { continue }
+    for i in first_candidate..keys.len() {
+        if !plan.filters.is_empty() && !matches_filters(cols, i, scan.filters) { continue }
         let idx = (keys[i] - state.base).to_u64()
         state.bins[idx].count += 1
         state.bins[idx].sum.add_i64(values[i])

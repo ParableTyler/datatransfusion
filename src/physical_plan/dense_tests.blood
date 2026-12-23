@@ -2,7 +2,7 @@ namespace bloodfusion
 
 test "dense and generic groups agree for signed keys, filters, overflow and nulls" {
     let plan = parse_sql("SELECT k, COUNT(*) AS n, SUM(x) FROM events WHERE x > 0 GROUP BY k ORDER BY k")?
-    let scan = Scan { group: 0, filters: [1], aggregates: [std.u64.MAX, 1] }
+    let scan = Scan { group: 0, filters: [BoundFilter { slot: 1, op: .Gt, value: 0 }], aggregates: [std.u64.MAX, 1] }
     let columns: Vec<bloodarrow.Column> = [
         bloodarrow.Column { values: [-1, 0, 0, -1], valid: [] },
         bloodarrow.Column { values: [4, std.i64.MAX, std.i64.MAX, -3], valid: [] },

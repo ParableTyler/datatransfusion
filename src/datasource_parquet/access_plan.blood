@@ -34,14 +34,6 @@ pub fn ParquetAccessPlan.is_fully_matched(plan: ParquetAccessPlan, index: u64) -
     plan.should_scan(index) && plan.groups[index].fully_matched
 }
 
-pub fn ParquetAccessPlan.row_group_indexes(plan: ParquetAccessPlan) -> Vec<u64> {
-    let result: Vec<u64> = []
-    for i in 0..plan.groups.len() {
-        if plan.should_scan(i) { result.push(i) }
-    }
-    result
-}
-
 pub fn ParquetAccessPlan.skip(mut plan: ParquetAccessPlan, index: u64) fails { parquet.Error } {
     if index >= plan.groups.len() { fail .InvalidQuery { msg: "row group index out of range" } }
     plan.groups[index].access = .Skip

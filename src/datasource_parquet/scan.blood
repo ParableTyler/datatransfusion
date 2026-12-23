@@ -1,12 +1,16 @@
 namespace bloodfusion
 
+@derive(Copy)
+priv struct BoundFilter { slot: u64, op: Compare, value: i64 }
+
 // Bind once per file. Producers can read files with a different column order.
 // For a vector scan, each entry in projection is decoded once per row group.
 priv struct Scan {
     projection: Vec<u64> = []
     excluded: bool = false
     predicates: Vec<parquet.Predicate> = []
-    filters: Vec<u64> = []
+    filters: Vec<BoundFilter> = []
+    filter_width: u64 = 0
     aggregates: Vec<u64> = []
     group: u64 = 0
 }
@@ -37,12 +41,12 @@ priv fn Scan.project(mut scan: Scan, meta: parquet.FileMetaData, name: str) -> u
 
 priv fn bind_scan(meta: parquet.FileMetaData, plan: Plan) -> Scan fails { parquet.Error } {
     let scan = Scan {}
-    if !plan.group_by.is_empty() { scan.group = scan.project(meta, plan.group_by)? }
+    // Predicate columns form a prefix. A shared input gets one slot.
     for f in plan.filters {
         let i = scan.project(meta, f.column)?
         // A comparison against NULL cannot be true in a WHERE clause.
         if scan.projection[i] == MISSING { scan.excluded = true; return scan }
-        scan.filters.push(i)
+        scan.filters.push(BoundFilter { slot: i, op: f.op, value: f.value })
         let op: parquet.CmpOp = match f.op {
             .Eq => .Eq, .Ne => .Ne, .Lt => .Lt, .Le => .Le, .Gt => .Gt, .Ge => .Ge,
         }
@@ -50,6 +54,8 @@ priv fn bind_scan(meta: parquet.FileMetaData, plan: Plan) -> Scan fails { parque
             col_index: scan.projection[i], op, value: .Int { v: f.value }
         })
     }
+    scan.filter_width = scan.projection.len()
+    if !plan.group_by.is_empty() { scan.group = scan.project(meta, plan.group_by)? }
     for a in plan.aggregates {
         scan.aggregates.push(if a.column.is_empty() { std.u64.MAX } else { scan.project(meta, a.column)? })
     }
@@ -78,13 +84,13 @@ priv fn present(c: bloodarrow.Column, i: u64) -> bool {
     c.valid.is_empty() || c.valid[i]
 }
 
-priv fn matches_filters(columns: Vec<bloodarrow.Column>, i: u64, plan: Plan, scan: Scan) -> bool {
-    for j in 0..plan.filters.len() {
-        let col = scan.filters[j]
+priv fn matches_filters(columns: Vec<bloodarrow.Column>, i: u64, filters: [BoundFilter]) -> bool {
+    for filter in filters {
+        let col = filter.slot
         if !present(columns[col], i) { return false }
         let x = columns[col].values[i]
-        let target = plan.filters[j].value
-        let ok = match plan.filters[j].op {
+        let target = filter.value
+        let ok = match filter.op {
             .Eq => x == target, .Ne => x != target, .Lt => x < target,
             .Le => x <= target, .Gt => x > target, .Ge => x >= target,
         }
@@ -105,28 +111,25 @@ priv fn scan_parquet(file: [u8], first_group: u64, end_group: u64, plan: Plan, m
         return
     }
     let dense = DenseCounts { bins: [] }
-    let access = access_plan(meta, scan.predicates)?
-    for rg in access.row_group_indexes() {
-        let columns: Vec<bloodarrow.Column> = []
-        let rows = meta.row_groups[rg].num_rows.to_u64()
-        for col in scan.projection {
-            if col == MISSING {
-                columns.push(bloodarrow.Column { values: Vec.filled(rows, 0), valid: Vec.filled(rows, false) })
-            } else {
-                columns.push(bloodarrow.read_column(file, meta, rg, col)?)
-            }
-        }
+    let stream = projected_stream(file, move meta, scan)?
+    while true {
+        let .Some(batch) = next_batch(mut stream)? else { break }
         if g.operator == .GroupedCount {
-            tally(mut g.freq, columns, scan, plan, access.is_fully_matched(rg))
-        } else if !accumulate_dense(columns, plan, scan, mut dense) {
-            if access.is_fully_matched(rg) {
-                aggregate_batch(columns, rows, [], plan, scan, mut g)
+            tally(mut g.freq, batch, scan)
+        } else if !accumulate_dense(batch.columns, plan, scan, mut dense, batch.first_candidate) {
+            if batch.fully_matched {
+                aggregate_batch(batch.columns, batch.num_rows, [], plan, scan, mut g)
             } else {
-                let mask: Vec<bool> = Vec.with_capacity(rows)
-                for row in 0..rows { mask.push(matches_filters(columns, row, plan, scan)) }
-                access.select(rg, mask)?
-                let selected = access.selected_rows(rg)
-                aggregate_batch(columns, selected.len(), selected, plan, scan, mut g)
+                let mask: Vec<bool> = Vec.with_capacity(batch.num_rows)
+                for _ in 0..batch.first_candidate { mask.push(false) }
+                for row in batch.first_candidate..batch.num_rows {
+                    mask.push(matches_filters(batch.columns, row, scan.filters))
+                }
+                stream.access.select(batch.group_index, mask)?
+                let selected = stream.access.selected_rows(batch.group_index)
+                // Release selection runs before pulling the next batch.
+                stream.access.skip(batch.group_index)?
+                aggregate_batch(batch.columns, selected.len(), selected, plan, scan, mut g)
             }
         }
     }

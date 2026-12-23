@@ -85,3 +85,52 @@ test "narrowing validates the original footer before discarding unassigned group
     let large = plan_fixture(.Int64, [1, parquet.MAX_RG_ROWS.to_i64() + 1])
     assert (try narrow_row_groups(mut large, 0, 1)).is_err()
 }
+
+test "workers read a zero-group file only through the whole-file sentinel" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("empty-footer-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = sample_grouped_parquet("k", [], "v", [], [], false)
+        let part = Part { name: "fragment.parquet", size: file.len() }
+        std.sys.Fs.write(tmp.join(part.name), std.bytes.Bytes.into_vec(move file))?
+        for (sql, expected) in [
+            ("SELECT COUNT(*) FROM logs", "0"),
+            ("SELECT SUM(v) FROM logs", "NULL"),
+            ("SELECT COUNT(DISTINCT k) FROM logs", "0")
+        ] {
+            let plan = parse_sql(sql)?
+            let g = Groups.new(plan)
+            part.end_group = std.u64.MAX
+            scan_part(tmp.path(), part, plan, mut g)?
+            std.r#test.assert_eq_str(sql, format_rows(g.rows, plan), expected)
+            part.end_group = 1
+            assert (try scan_part(tmp.path(), part, plan, mut g)).is_err()
+        }
+    }
+}
+
+test "disjoint worker intervals never decode a damaged unassigned page" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("disjoint-groups-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = broken_middle_page()?
+        let part = Part { name: "fragment.parquet", size: file.len() }
+        std.sys.Fs.write(tmp.join(part.name), std.bytes.Bytes.into_vec(move file))?
+        for (sql, expected) in [
+            ("SELECT SUM(k) FROM logs", "26"),
+            ("SELECT COUNT(DISTINCT k) FROM logs", "3")
+        ] {
+            let plan = parse_sql(sql)?
+            let g = Groups.new(plan)
+            for index in [0u64, 2] {
+                part.first_group = index
+                part.end_group = index + 1
+                scan_part(tmp.path(), part, plan, mut g)?
+            }
+            std.r#test.assert_eq_str(sql, format_rows(g.rows, plan), expected)
+            part.first_group = 1
+            part.end_group = 2
+            assert (try scan_part(tmp.path(), part, plan, mut g)).is_err()
+        }
+    }
+}

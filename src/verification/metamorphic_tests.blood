@@ -201,7 +201,7 @@ priv fn sample_chunk(mut file: std.bytes.Bytes, mut footer: std.bytes.Bytes,
 
 priv fn sample_grouped_parquet(a: str, xs: Vec<i64>, b: str, ys: Vec<i64>, sizes: [u64], stats: bool)
     -> std.bytes.Bytes {
-    assert !sizes.is_empty() && xs.len() == ys.len()
+    assert xs.len() == ys.len()
     let file = std.bytes.Bytes.new()
     file.push_str("PAR1")
     let footer = std.bytes.Bytes.new()

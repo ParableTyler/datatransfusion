@@ -1,0 +1,109 @@
+namespace bloodfusion
+
+test "empty projections retain row counts and skip zero-row groups" {
+    let scan = Scan {}
+    let meta = plan_fixture(.Int64, [0, 4, 0, 2])
+    let stream = projected_stream(b"", move meta, scan)?
+    for (index, n) in [(1u64, 4u64), (3, 2)] {
+        let .Some(batch) = next_batch(mut stream)? else { fail parquet.Error.InvalidPage }
+        assert batch.group_index == index && batch.num_rows == n && batch.columns.is_empty()
+        assert batch.fully_matched
+    }
+    assert next_batch(mut stream)?.is_none()
+    assert next_batch(mut stream)?.is_none()
+}
+
+test "pulls preserve bound column order, NULL padding and previous batch ownership" {
+    let file = sample_grouped_parquet("k", [3, 4, 5], "v", [13, 14, 15], [2, 1], false)
+    let meta = parquet.read_metadata_slice(file)?
+    let plan = parse_sql("SELECT MIN(v), MAX(k), COUNT(v), MIN(absent) FROM records")?
+    let scan = bind_scan(meta, plan)?
+    assert scan.projection == [1, 0, MISSING]
+    let stream = projected_stream(file, move meta, scan)?
+    let .Some(first) = next_batch(mut stream)? else { fail parquet.Error.InvalidPage }
+    let .Some(second) = next_batch(mut stream)? else { fail parquet.Error.InvalidPage }
+    assert next_batch(mut stream)?.is_none()
+    assert first.num_rows == 2 && first.columns.len() == 3
+    assert first.columns[0].values == [13, 14] && first.columns[1].values == [3, 4]
+    assert first.columns[2].valid == [false, false]
+    assert second.num_rows == 1 && second.columns[0].values == [15] && second.columns[1].values == [5]
+    assert second.columns[2].valid == [false]
+}
+
+// Break the second group's first page without damaging the footer or bounds.
+// A later healthy group distinguishes terminal failure from skipping an error.
+priv fn broken_middle_page() -> std.bytes.Bytes fails { parquet.Error } {
+    let file = sample_grouped_parquet("k", [9, 1, 2, 7, 10], "v", [17, 0, 1, 15, 16], [1, 2, 2], true)
+    let meta = parquet.read_metadata_slice(file)?
+    let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { fail .InvalidPage }
+    file.set(chunk.data_page_offset.to_u64(), 0)
+    file
+}
+
+test "decoding fails only on the requested group and errors are terminal" {
+    let file = broken_middle_page()?
+    let scan = Scan { projection: [0] }
+    let stream = projected_stream(file, parquet.read_metadata_slice(file)?, scan)?
+    let .Some(first) = next_batch(mut stream)? else { fail parquet.Error.InvalidPage }
+    assert first.columns[0].values == [9]
+    assert (try next_batch(mut stream)).is_err()
+    assert next_batch(mut stream)?.is_none()
+    assert next_batch(mut stream)?.is_none()
+}
+
+test "cancellation is idempotent and does not decode a damaged later batch" {
+    let file = broken_middle_page()?
+    let scan = Scan { projection: [0] }
+    let stream = projected_stream(file, parquet.read_metadata_slice(file)?, scan)?
+    assert next_batch(mut stream)?.is_some()
+    cancel_stream(mut stream)
+    cancel_stream(mut stream)
+    assert next_batch(mut stream)?.is_none()
+}
+
+test "pruned and unprojected pages stay unread" {
+    let file = broken_middle_page()?
+    let scan = Scan { projection: [0], predicates: [plan_predicate(.Gt, 8)] }
+    let stream = projected_stream(file, parquet.read_metadata_slice(file)?, scan)?
+    let .Some(first) = next_batch(mut stream)? else { fail parquet.Error.InvalidPage }
+    assert first.group_index == 0 && first.fully_matched
+    let .Some(last) = next_batch(mut stream)? else { fail parquet.Error.InvalidPage }
+    assert last.group_index == 2 && !last.fully_matched && last.columns[0].values == [7, 10]
+    assert next_batch(mut stream)?.is_none()
+
+    let other = Scan { projection: [1] }
+    let projected = projected_stream(file, parquet.read_metadata_slice(file)?, other)?
+    assert next_batch(mut projected)?.is_some()
+    let .Some(middle) = next_batch(mut projected)? else { fail parquet.Error.InvalidPage }
+    assert middle.columns[0].values == [0, 1]
+}
+
+priv fn take_first_batch() -> ProjectedBatch fails { parquet.Error } {
+    let file = broken_middle_page()?
+    let scan = Scan { projection: [0] }
+    let stream = projected_stream(file, parquet.read_metadata_slice(file)?, scan)?
+    let .Some(first) = next_batch(mut stream)? else { fail .InvalidPage }
+    first
+}
+
+test "an early return releases the stream and leaves the yielded batch usable" {
+    let batch = take_first_batch()?
+    assert batch.num_rows == 1 && batch.columns[0].values == [9]
+}
+
+// Neither bound alone excludes [0, 1]. Evaluating the two row predicates
+// must establish an empty selection before asking for the damaged k page.
+test "an empty row selection leaves unrelated payload pages unread" {
+    let file = broken_middle_page()?
+    let plan = parse_sql("SELECT k, COUNT(DISTINCT v), SUM(k) FROM t WHERE v <> 0 AND v <> 1 GROUP BY k ORDER BY k")?
+    let meta = parquet.read_metadata_slice(file)?
+    let scan = bind_scan(meta, plan)?
+    let access = access_plan(meta, scan.predicates)?
+    assert access.should_scan(1) && !access.is_fully_matched(1)
+    let groups = Groups.new(plan)
+    scan_parquet(file, 0, std.u64.MAX, plan, mut groups)?
+    assert finish(move groups.rows, plan) == "7\t1\t7\n9\t1\t9\n10\t1\t10"
+    let partial = parse_sql("SELECT k, COUNT(*) FROM t WHERE v <> 0 GROUP BY k")?
+    let other = Groups.new(partial)
+    assert (try scan_parquet(file, 0, std.u64.MAX, partial, mut other)).is_err()
+}

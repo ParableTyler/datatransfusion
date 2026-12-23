@@ -1,5 +1,13 @@
 namespace bloodfusion
 
+priv fn ParquetAccessPlan.row_group_indexes(plan: ParquetAccessPlan) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for i in 0..plan.groups.len() {
+        if plan.should_scan(i) { result.push(i) }
+    }
+    result
+}
+
 priv fn plan_fixture(phys: parquet.PhysicalType, sizes: Vec<i64>) -> parquet.FileMetaData {
     let meta = parquet.FileMetaData {
         version: 1, schema: [], num_rows: 0, row_groups: [], key_value_metadata: [], created_by: .None,

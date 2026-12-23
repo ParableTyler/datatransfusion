@@ -15,11 +15,12 @@ priv fn count_key(mut f: Frequencies, key: i64, n: u64) {
     let _ = f.counts.update_or_insert(key, { => n }, { mut value => value += n })
 }
 
-priv fn tally(mut f: Frequencies, columns: Vec<bloodarrow.Column>, scan: Scan, plan: Plan, full: bool) {
+priv fn tally(mut f: Frequencies, batch: ProjectedBatch, scan: Scan) {
+    let columns = batch.columns
     let keys = columns[scan.group].values.view_of()
     let valid = columns[scan.group].valid.view_of()
-    for i in 0..keys.len() {
-        if !full && !matches_filters(columns, i, plan, scan) { continue }
+    for i in batch.first_candidate..keys.len() {
+        if !batch.fully_matched && !matches_filters(columns, i, scan.filters) { continue }
         if valid.is_empty() || valid[i] { count_key(mut f, keys[i], 1) }
         else { f.nulls += 1 }
     }
