@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace datatransfusion
+
+priv fn samp_test_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        arrow.Field.new("id", .Int64, false),
+        arrow.Field.new("grp", .Int64, true),
+        arrow.Field.new("label", .Utf8, true),
+    ])
+}
+
+priv fn samp_test_batch(ids: [i64], grps: [Option<i64>], labels: [Option<str>])
+    -> arrow.RecordBatch fails { arrow.Error } {
+    let c0 = arrow.Array.from_i64s(ids)
+    let c1 = arrow.Array.from_i64_options(grps)
+    let c2 = arrow.Array.from_str_options(labels)?
+    arrow.RecordBatch.new(samp_test_schema(), [move c0, move c1, move c2])?
+}
+
+priv fn samp_collect_ids(batches: [arrow.RecordBatch]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0u64..batches.len() {
+        let col = batches[i].column(0u64)
+        match col {
+            .Primitive(p) => {
+                for r in 0u64..p.len() {
+                    out.push(p.i64_at(r))
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+test "RecordBatchPeek computes exact column bytes, NDV, null percentages, and FIFO replay" {
+    let peek = record_batch_peek_new(3u64)
+    record_batch_peek_reserve(mut peek, 2u64)
+    let b1 = samp_test_batch(
+        [1, 2, 3, 4],
+        [.Some(10), .None, .Some(10), .Some(20)],
+        [.Some("aa"), .Some("bb"), .None, .Some("aa")],
+    )?
+    let b2 = samp_test_batch(
+        [5, 6],
+        [.Some(20), .None],
+        [.Some("cc"), .Some("aa")],
+    )?
+    let b1_sz = record_batch_size(b1)
+    let b2_sz = record_batch_size(b2)
+    assert b1_sz > 0u64 && b2_sz > 0u64
+
+    record_batch_peek_push(mut peek, move b1)
+    record_batch_peek_push(mut peek, move b2)
+    assert record_batch_peek_rows_ready(peek) == 6u64
+    assert record_batch_peek_size_hint(peek) == (2u64, .Some(2u64))
+    assert peek.max_batches_peeked == 2u64
+    assert peek.max_mem_used == b1_sz + b2_sz
+
+    let col_bytes = record_batch_peek_per_col_bytes_ready(peek)
+    assert col_bytes.len() == 3u64
+    // Col 0 is 6 non-null Int64 values = 48 bytes.
+    assert col_bytes[0u64] == 48u64
+    assert col_bytes[0u64] + col_bytes[1u64] + col_bytes[2u64] == b1_sz + b2_sz
+
+    let ndv = record_batch_peek_per_col_ndv(peek, 7u64)
+    // Col 0: 6/6 distinct = 1.0; Col 1: {10, 20} -> 2/6; Col 2: {aa, bb, cc} -> 3/6 = 0.5.
+    assert std.f64.abs(ndv[0u64].to_f64() - 1.0) < 0.001
+    assert std.f64.abs(ndv[1u64].to_f64() - (2.0 / 6.0)) < 0.001
+    assert std.f64.abs(ndv[2u64].to_f64() - 0.5) < 0.001
+
+    let nulls = record_batch_peek_per_col_null_pct(peek)
+    // Col 0: 0/6; Col 1: 2/6; Col 2: 1/6.
+    assert nulls[0u64] == 0.0f32
+    assert std.f64.abs(nulls[1u64].to_f64() - (2.0 / 6.0)) < 0.001
+    assert std.f64.abs(nulls[2u64].to_f64() - (1.0 / 6.0)) < 0.001
+
+    // Exact FIFO replay shrinks live memory to 0 without dropping or duplicating any row.
+    let replayed: Vec<arrow.RecordBatch> = []
+    while record_batch_peek_poll_next(mut peek) is .Some(b) {
+        replayed.push(move b)
+    }
+    assert peek.current_mem_used == 0u64
+    assert record_batch_peek_size_hint(peek) == (0u64, .Some(0u64))
+    assert samp_collect_ids(replayed.view_of()) == [1, 2, 3, 4, 5, 6]
+}
+
+test "StageSampler respects sample budget, computes extrapolation/selectivity/skew, and preserves all rows" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let schema = samp_test_schema()
+    let cfg = SamplerConfig {
+        max_sample_rows: 10u64,
+        max_sample_bytes: 1_000_000u64,
+        max_sample_batches: 100u64,
+        target_bytes_per_task: 1000u64,
+        target_rows_per_task: 0u64,
+        partitions_per_task: 1u64,
+        worker_cap: 8u64,
+        fallback_completion_fraction: 0.25,
+        ndv_sample_seed: seed,
+    }
+    let sampler = stage_sampler_new(schema, 2u64, cfg)?
+
+    let expected_p0: Vec<i64> = []
+    let expected_p1: Vec<i64> = []
+    let next_id: i64 = 1
+
+    // Partition 0: 5 batches of 5 rows = 25 rows total (budget hits at 10 rows -> 2 batches sampled, 3 in tail).
+    for _ in 0u64..5u64 {
+        let ids: Vec<i64> = []
+        let grps: Vec<Option<i64>> = []
+        let labs: Vec<Option<str>> = []
+        for _ in 0u64..5u64 {
+            ids.push(next_id)
+            expected_p0.push(next_id)
+            grps.push(.Some(rng.range_i64(0, 4)))
+            labs.push(.Some("p0"))
+            next_id += 1
+        }
+        let b = samp_test_batch(ids.view_of(), grps.view_of(), labs.view_of())?
+        let _ = stage_sampler_ingest_batch(mut sampler, 0u64, move b)?
+    }
+    assert !stage_sampler_needs_sample(sampler, 0u64)?
+    stage_sampler_mark_eos(mut sampler, 0u64)?
+
+    // Partition 1: only 1 batch of 2 rows (skewed smaller than partition 0).
+    let b_p1 = samp_test_batch([next_id, next_id + 1], [.Some(1), .Some(2)], [.Some("p1"), .Some("p1")])?
+    expected_p1.push(next_id)
+    expected_p1.push(next_id + 1)
+    let _ = stage_sampler_ingest_batch(mut sampler, 1u64, move b_p1)?
+    stage_sampler_mark_eos(mut sampler, 1u64)?
+
+    // Leaf scanned 120 rows total out of an estimated 480 leaf rows -> 25% complete, 12/120 = 0.1 selectivity.
+    stage_sampler_record_leaf_progress(mut sampler, 0u64, 100u64, .Some(480u64))?
+    stage_sampler_record_leaf_progress(mut sampler, 1u64, 20u64, .Some(480u64))?
+
+    let stats = stage_sampler_compute_stats(mut sampler)
+    assert stats.sampled_partitions == 2u64
+    assert stats.sampled_rows == 12u64
+    assert !stats.reached_eos
+    assert std.f64.abs(stats.estimated_completion_fraction - 0.25) < 0.0001
+    assert stats.extrapolated_total_rows == 48u64
+    assert stats.extrapolated_total_bytes == stats.sampled_bytes * 4u64
+    assert std.f64.abs(stats.selectivity_ratio - 0.1) < 0.0001
+    // Partition 0 sampled 10 rows, partition 1 sampled 2 rows -> mean=6, max=10 -> skewness = 10/6 > 1.6.
+    assert std.f64.abs(stats.skewness_ratio - (10.0 / 6.0)) < 0.001
+
+    // Adaptive task count bounded by TaskCountAnnotation and worker_cap.
+    let tc_soft = stage_sampler_select_task_count(sampler, stats, TaskCountAnnotation.soft(0.0))?
+    assert tc_soft >= 1u64 && tc_soft <= 8u64
+    let tc_min = stage_sampler_select_task_count(sampler, stats, TaskCountAnnotation.min(5u64, 0.0)?)?
+    assert tc_min >= 5u64 && tc_min <= 8u64
+    let tc_max = stage_sampler_select_task_count(sampler, stats, TaskCountAnnotation.max(2u64, 0.0)?)?
+    assert tc_max <= 2u64
+    let tc_exact = stage_sampler_select_task_count(sampler, stats, TaskCountAnnotation.exact(3u64, 0.0)?)?
+    assert tc_exact == 3u64
+
+    // Replay every batch for BOTH partitions: ZERO dropped or duplicated rows!
+    let out0 = stage_sampler_drain_partition(mut sampler, 0u64)?
+    let out1 = stage_sampler_drain_partition(mut sampler, 1u64)?
+    assert samp_collect_ids(out0.view_of()) == expected_p0
+    assert samp_collect_ids(out1.view_of()) == expected_p1
+    // Draining again returns empty (no duplicate replay).
+    assert stage_sampler_next_batch(mut sampler, 0u64)?.is_none()
+    assert stage_sampler_next_batch(mut sampler, 1u64)?.is_none()
+}
+
+test "StageSampler EOS short-circuit sets completion fraction to 1.0 even for empty stages" {
+    let schema = samp_test_schema()
+    let sampler = stage_sampler_new(schema, 2u64, SamplerConfig { worker_cap: 4u64 })?
+    stage_sampler_mark_eos(mut sampler, 0u64)?
+    stage_sampler_mark_eos(mut sampler, 1u64)?
+    let stats = stage_sampler_compute_stats(mut sampler)
+    assert stats.reached_eos
+    assert stats.estimated_completion_fraction == 1.0
+    assert stats.sampled_rows == 0u64 && stats.extrapolated_total_rows == 0u64
+    assert stats.skewness_ratio == 1.0
+    assert stage_sampler_select_task_count(sampler, stats, TaskCountAnnotation.soft(0.0))? == 1u64
+}
+
+test "StageSampler triggers on byte budget, subsamples NDV above 1000 rows, and scales by row budget" {
+    let schema = samp_test_schema()
+    // Byte budget of 500 bytes forces sampling to stop after first large batch while keeping tail intact.
+    let cfg = SamplerConfig {
+        max_sample_rows: 100_000u64,
+        max_sample_bytes: 500u64,
+        max_sample_batches: 100u64,
+        target_bytes_per_task: 1_000_000u64,
+        target_rows_per_task: 1000u64,
+        partitions_per_task: 1u64,
+        worker_cap: 16u64,
+        fallback_completion_fraction: 0.25,
+        ndv_sample_seed: 13u64,
+    }
+    let sampler = stage_sampler_new(schema, 1u64, cfg)?
+
+    let ids1: Vec<i64> = []
+    let grps1: Vec<Option<i64>> = []
+    let labs1: Vec<Option<str>> = []
+    for i in 0u64..1500u64 {
+        ids1.push(i.to_i64())
+        grps1.push(.Some((i % 10u64).to_i64()))
+        labs1.push(.Some("row-payload"))
+    }
+    let b1 = samp_test_batch(ids1.view_of(), grps1.view_of(), labs1.view_of())?
+    let b2 = samp_test_batch([9999, 10000], [.Some(1), .Some(2)], [.Some("tail1"), .Some("tail2")])?
+    assert stage_sampler_ingest_batch(mut sampler, 0u64, move b1)?
+    assert !stage_sampler_needs_sample(sampler, 0u64)?
+    assert stage_sampler_ingest_batch(mut sampler, 0u64, move b2)?
+    stage_sampler_mark_eos(mut sampler, 0u64)?
+
+    let stats = stage_sampler_compute_stats(mut sampler)
+    assert stats.sampled_rows == 1500u64
+    // NDV subsampling over 1500 rows samples 1000 unique rows:
+    // col 0 has 1000/1000 = 1.0 distinct ratio; col 1 has 10/1000 = 0.01 distinct ratio.
+    assert std.f64.abs(stats.per_column_ndv_percentage[0u64].to_f64() - 1.0) < 0.001
+    assert stats.per_column_ndv_percentage[1u64].to_f64() <= 0.015
+    // Fallback completion 0.25 -> extrapolated 6000 rows -> 6 tasks via target_rows_per_task=1000.
+    assert stats.extrapolated_total_rows == 6000u64
+    assert stage_sampler_select_task_count(sampler, stats, TaskCountAnnotation.soft(0.0))? == 6u64
+
+    let drained = stage_sampler_drain_partition(mut sampler, 0u64)?
+    let all_ids = samp_collect_ids(drained.view_of())
+    assert all_ids.len() == 1502u64
+    assert all_ids[0u64] == 0 && all_ids[1499u64] == 1499 && all_ids[1500u64] == 9999 && all_ids[1501u64] == 10000
+}
+
+test "SamplerExec gate, kickoff, metadata, metrics, and replay match upstream contract" {
+    let props = PlanProperties { schema: samp_test_schema(), partition_count: 2u64 }
+    let filters: Vec<Filter> = [Filter { column: "id", op: .Gt, value: 0 }]
+    let exec = sampler_exec_new(props, "ParquetExec", filters, SamplerConfig { max_sample_rows: 2u64 })?
+    assert sampler_exec_name(exec) == "SamplerExec"
+    assert sampler_exec_fmt_as(exec) == "SamplerExec: partitions=2"
+    assert sampler_exec_properties(exec).partition_count == 2u64
+    assert sampler_exec_children(exec) == ["ParquetExec"]
+    assert partition_sampler_fmt(exec.sampler.partitions[0u64]) == "PartitionSampler"
+
+    let visited_filters: u64 = 0u64
+    let rec = sampler_exec_apply_expressions(exec) { _f =>
+        visited_filters += 1u64
+        .Continue
+    }
+    assert rec == .Continue && visited_filters == 1u64
+
+    // Executing before kick-off must fail (upstream: "was not kicked off").
+    assert (try sampler_exec_execute(mut exec, 0u64)).is_err()
+
+    let p0_b1 = samp_test_batch([10, 20], [.Some(1), .Some(2)], [.Some("x"), .Some("y")])?
+    let p0_b2 = samp_test_batch([30], [.Some(3)], [.Some("z")])?
+    let p1_b1 = samp_test_batch([40], [.None], [.None])?
+    let gate = sampler_exec_gate_for_first_sampler(
+        mut exec,
+        [[move p0_b1, move p0_b2], [move p1_b1]],
+        [true, true],
+        100u64,
+    )?
+    sampler_gate_kick_off(mut gate)
+    assert gate.kicked_off
+    let infos = sampler_gate_take_receivers(mut gate)
+    assert infos.len() == 2u64
+    // Taking receivers a second time returns empty Vec (one-shot transfer).
+    assert sampler_gate_take_receivers(mut gate).is_empty()
+    // Partition 0 hit max_sample_rows=2 on batch 1, so batch 2 spilled to tail -> reached_eos=false.
+    assert infos[0u64].rows_ready == 2u64 && !infos[0u64].reached_eos
+    assert infos[0u64].rows_pulled_from_leaf == 50u64
+    // Partition 1 fit entirely inside budget -> reached_eos=true.
+    assert infos[1u64].rows_ready == 1u64 && infos[1u64].reached_eos
+    assert sampler_exec_metrics(exec).bytes_ready > 0u64
+
+    // Execute replays ALL rows (including spilled tail batch 2 in partition 0) verbatim!
+    let r0 = sampler_exec_execute(mut exec, 0u64)?
+    let r1 = sampler_exec_execute(mut exec, 1u64)?
+    assert samp_collect_ids(r0.view_of()) == [10, 20, 30]
+    assert samp_collect_ids(r1.view_of()) == [40]
+    assert (try sampler_exec_execute(mut exec, 2u64)).is_err()
+
+    let rebuilt = sampler_exec_with_new_children(exec, "FilterExec", PlanProperties {
+        schema: samp_test_schema(),
+        partition_count: 1u64,
+    })?
+    assert sampler_exec_fmt_as(rebuilt) == "SamplerExec: partitions=1"
+    assert sampler_exec_children(rebuilt) == ["FilterExec"]
+
+    // Validate invalid inputs fail cleanly.
+    assert (try stage_sampler_new(samp_test_schema(), 0u64, SamplerConfig {})).is_err()
+    let s_bad = stage_sampler_new(samp_test_schema(), 1u64, SamplerConfig {})?
+    let wrong_schema = arrow.Schema.new([arrow.Field.new("only_one", .Int64, false)])
+    let wrong_batch = arrow.RecordBatch.new(wrong_schema, [arrow.Array.from_i64s([1])])?
+    assert (try stage_sampler_ingest_batch(mut s_bad, 0u64, move wrong_batch)).is_err()
+}

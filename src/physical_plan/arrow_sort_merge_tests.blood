@@ -1,0 +1,124 @@
+namespace datatransfusion
+
+priv fn asm_test_i64_batch(a_vals: [Option<i64>], b_vals: [Option<i64>]) -> arrow.RecordBatch fails { arrow.Error } {
+    let ba = arrow.Int64Builder.with_capacity(a_vals.len())
+    for v in a_vals {
+        match v { .Some(x) => ba.append(x), .None => ba.append_null() }
+    }
+    let bb = arrow.Int64Builder.with_capacity(b_vals.len())
+    for v in b_vals {
+        match v { .Some(x) => bb.append(x), .None => bb.append_null() }
+    }
+    let schema = arrow.Schema.new([arrow.Field.new("a", .Int64, true), arrow.Field.new("b", .Int64, true)])
+    arrow.RecordBatch.new(move schema, [arrow.Int64Builder.finish(move ba), arrow.Int64Builder.finish(move bb)])?
+}
+
+test "Arrow sort_record_batch and merge_sorted_batches enforce SQL NULLS ordering and pagination" {
+    let r1 = asm_test_i64_batch([.Some(3), .None, .Some(1), .Some(2)], [.Some(10), .Some(99), .Some(30), .Some(20)])?
+    let r2 = asm_test_i64_batch([.Some(2), .Some(1), .None], [.Some(25), .Some(5), .Some(77)])?
+    let schema = r1.schema().to_owned()
+
+    // ASC -> NULLS LAST, tie-break by b DESC
+    let asc: Vec<SortKey> = [SortKey { index: 0, descending: false }, SortKey { index: 1, descending: true }]
+    let s1 = sort_record_batch(r1, asc.view_of(), .None)?
+    let s2 = sort_record_batch(r2, asc.view_of(), .None)?
+    let merged = merge_sorted_batches(schema, [move s1, move s2], asc.view_of(), 1, .Some(5))?
+    assert merged.num_rows() == 5
+    let .Primitive(ca) = merged.column(0) else { assert false; return }
+    let .Primitive(cb) = merged.column(1) else { assert false; return }
+    // Full ASC order: (1,30), (1,5), (2,25), (2,20), (3,10), (NULL,99), (NULL,77)
+    // Skip 1, fetch 5: (1,5), (2,25), (2,20), (3,10), (NULL,99)
+    assert ca.is_valid(0) && ca.i64_at(0) == 1 && cb.i64_at(0) == 5
+    assert ca.is_valid(1) && ca.i64_at(1) == 2 && cb.i64_at(1) == 25
+    assert ca.is_valid(2) && ca.i64_at(2) == 2 && cb.i64_at(2) == 20
+    assert ca.is_valid(3) && ca.i64_at(3) == 3 && cb.i64_at(3) == 10
+    assert !ca.is_valid(4) && cb.i64_at(4) == 99
+
+    // DESC -> NULLS FIRST
+    let desc: Vec<SortKey> = [SortKey { index: 0, descending: true }]
+    let b1 = asm_test_i64_batch([.Some(1), .None, .Some(5)], [.Some(1), .Some(2), .Some(3)])?
+    let b2 = asm_test_i64_batch([.Some(4), .None], [.Some(4), .Some(5)])?
+    let d1 = sort_record_batch(b1, desc.view_of(), .Some(3))?
+    let d2 = sort_record_batch(b2, desc.view_of(), .Some(3))?
+    let top3 = merge_sorted_batches(schema, [move d1, move d2], desc.view_of(), 0, .Some(3))?
+    assert top3.num_rows() == 3
+    let .Primitive(da) = top3.column(0) else { assert false; return }
+    assert !da.is_valid(0) && !da.is_valid(1) && da.is_valid(2) && da.i64_at(2) == 5
+}
+
+test "Arrow sort_partition_batches works on Utf8 + Int64 batches and matches single-batch sort" {
+    let sb1 = arrow.StringBuilder.new()
+    sb1.append("west")?; sb1.append("east")?; sb1.append("north")?
+    let b1 = arrow.RecordBatch.new(
+        arrow.Schema.new([arrow.Field.new("region", .Utf8, true), arrow.Field.new("v", .Int64, true)]),
+        [arrow.StringBuilder.finish(move sb1), arrow.Array.from_i64s([50i64, 10i64, 30i64])]
+    )?
+    let sb2 = arrow.StringBuilder.new()
+    sb2.append("east")?; sb2.append("south")?
+    let b2 = arrow.RecordBatch.new(
+        arrow.Schema.new([arrow.Field.new("region", .Utf8, true), arrow.Field.new("v", .Int64, true)]),
+        [arrow.StringBuilder.finish(move sb2), arrow.Array.from_i64s([90i64, 5i64])]
+    )?
+    let schema = b1.schema().to_owned()
+    let order: Vec<SortKey> = [SortKey { index: 0, descending: false }, SortKey { index: 1, descending: true }]
+    let top3 = sort_partition_batches(schema, [move b1, move b2], order.view_of(), .Some(3))?
+    assert top3.num_rows() == 3
+    let .Binary(reg) = top3.column(0) else { assert false; return }
+    let .Primitive(val) = top3.column(1) else { assert false; return }
+    assert reg.get_str(0)? == .Some("east") && val.i64_at(0) == 90
+    assert reg.get_str(1)? == .Some("east") && val.i64_at(1) == 10
+    assert reg.get_str(2)? == .Some("north") && val.i64_at(2) == 30
+}
+
+test "projected ORDER BY LIMIT OFFSET agrees between local threads and TCP workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "examples/events"
+        let sql = "SELECT category, amount FROM events WHERE amount >= 5 ORDER BY amount DESC, category ASC LIMIT 6 OFFSET 1"
+        let local_one = query(dir, [], 1, sql, 1)?
+        let local_four = query(dir, [], 4, sql, 1)?
+        assert local_one.tsv == local_four.tsv
+        let lines = local_one.tsv.lines()
+        assert lines.len() == 6
+
+        // Verify DESC ordering on amount (col 1) and ASC tie-break on category (col 0)
+        let prev_amount = std.i64.MAX
+        let prev_cat = std.i64.MIN
+        for i in 0..lines.len() {
+            let cols = lines[i].split("\t")
+            assert cols.len() == 2
+            let cat = std.num.parse_i64(cols[0])?
+            let amt = std.num.parse_i64(cols[1])?
+            if i > 0 {
+                assert amt < prev_amount || (amt == prev_amount && cat >= prev_cat)
+            }
+            prev_amount = amt
+            prev_cat = cat
+        }
+
+        // Verify LIMIT 0 returns empty cleanly
+        let zero = query(dir, [], 4, "SELECT category, amount FROM events ORDER BY amount DESC LIMIT 0", 1)?
+        assert zero.tsv.is_empty()
+
+        // Verify UNION ALL projection with ORDER BY + LIMIT + OFFSET
+        let usql = "SELECT category, amount FROM events WHERE category <= 2 UNION ALL SELECT category, amount FROM events WHERE category >= 3 ORDER BY category ASC, amount DESC LIMIT 8 OFFSET 2"
+        let u1 = query(dir, [], 1, usql, 1)?
+        let u4 = query(dir, [], 4, usql, 1)?
+        assert u1.tsv == u4.tsv
+        assert u1.tsv.lines().len() == 8
+
+        // Verify real TCP workers when test binary is provided
+        if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
+            let children = Vec.new_linear<std.sys.PipeChild>()
+            defer cleanup(move children)
+            let workers = projection_workers(bin, dir, 4, mut children)?
+            let tcp = query(dir, workers, 4, sql, 1)?
+            assert tcp.tsv == local_one.tsv
+            let utcp = query(dir, workers, 4, usql, 1)?
+            assert utcp.tsv == u1.tsv
+        }
+
+        // Verify explain mentions SortPreservingMergeExec and SortExec
+        let exp = explain(dir, sql, 4, 1)?
+        assert exp.contains("SortPreservingMergeExec") && exp.contains("SortExec")
+    }
+}

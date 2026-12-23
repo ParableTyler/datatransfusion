@@ -14,8 +14,8 @@ Lock {
       name: "bloodyarrow"
       url: "https://github.com/ParableTyler/bloodyarrow.git"
       version: "0.1.0"
-      commit: "47b599b15de47552f24bba354f56c111124f28ea"
-      hash: "blake3:801441a12c680b062c36827034dfd9cc6f1b775a13319c648efce3d63409c1b5"
+      commit: "53d8fdb63e9bec30f7297ef9aea32320994f81c0"
+      hash: "blake3:078c0e308ea5bc7fc27c68a07067d7a4ba2920df0c8e95bb88e6cb33e1d6656c"
       deps: ["arrow", "parquet", "snappy"]
     }
     LockedDep {

@@ -53,7 +53,8 @@ test "projection grammar rejects unsupported SQL, mixed inputs and differing UNI
         "SELECT a, sum(c) FROM t", "SELECT a count(*) FROM t GROUP BY a",
         "SELECT a, b, count(*) FROM t GROUP BY a", "SELECT a FROM t GROUP BY a",
         "$q JOIN u ON a = b", "$q, u", "$q WHERE a = 1 OR b = 2", "$q WHERE a > 9223372036854775808",
-        "$q WHERE a = b", "$q ORDER BY a", "$q UNION ALL $q ORDER BY a",
+        "$q WHERE a = b", "$q ORDER BY c", "$q ORDER BY a UNION ALL $q",
+        "$q UNION ALL $q ORDER BY c",
         "$q UNION $q", "$q UNION DISTINCT $q", "$q UNION ALL", "$q UNION ALL SELECT a FROM t",
         "$q UNION ALL SELECT b, a FROM t", "$q UNION ALL SELECT a, c FROM t",
         "$q UNION ALL SELECT a, SUM(b) FROM t GROUP BY a", "SELECT COUNT(*) FROM t UNION ALL $q",
@@ -63,4 +64,18 @@ test "projection grammar rejects unsupported SQL, mixed inputs and differing UNI
         let .Err(error) = try parse_query(sql) else { assert false; return }
         assert !error.message.is_empty()
     }
+}
+
+test "projection SELECT and UNION ALL parse ORDER BY directions with LIMIT and OFFSET" {
+    let sql = "SELECT a, b FROM t WHERE c = 1 ORDER BY b DESC, a ASC LIMIT 10 OFFSET 3"
+    let .Projection(plan) = parse_query(sql)? else { assert false; return }
+    assert plan.order.len() == 2
+    assert plan.order[0] == SortKey { index: 1, descending: true }
+    assert plan.order[1] == SortKey { index: 0, descending: false }
+    assert plan.limit == .Some(10) && plan.offset == 3
+
+    let usql = "SELECT a, b FROM t UNION ALL SELECT a, b FROM t ORDER BY a DESC"
+    let .Projection(uplan) = parse_query(usql)? else { assert false; return }
+    assert uplan.inputs.len() == 2 && uplan.order.len() == 1
+    assert uplan.order[0] == SortKey { index: 0, descending: true }
 }

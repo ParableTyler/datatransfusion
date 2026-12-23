@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unit and seeded tests for src/distributed/common/recursion.blood
+// (ported from datafusion-distributed 6.0.0, src/common/recursion.rs, mod tests).
+namespace datatransfusion
+
+priv fn rec_test_props(partitions: u64 = 1) -> PlanProperties {
+    PlanProperties {
+        schema: arrow.Schema.new([arrow.Field.new("a", .Int64, false)]),
+        partition_count: partitions
+    }
+}
+
+priv fn rec_test_leaf(name: str) -> ExecNode {
+    ExecNode.ParquetScan {
+        name: name.clone(),
+        properties: rec_test_props(1),
+        desired_tasks: TaskCountAnnotation.soft(1.0)
+    }
+}
+
+priv fn rec_test_single(move child: ExecNode, desc: str) -> ExecNode {
+    ExecNode.Filter { input: Box.new(move child), predicate_desc: desc.clone() }
+}
+
+priv fn rec_test_label(node: ExecNode) -> str {
+    match node {
+        .ParquetScan { name, .. } => "Leaf($name)"
+        .Filter { predicate_desc, .. } => "Filter($predicate_desc)"
+        .Union { task_idx_map, .. } => if task_idx_map.is_empty() { "Union" } else { "CIU" }
+        .HashJoin { .. } => "HashJoin"
+        .NetworkCoalesce(_) => "NetworkCoalesce"
+        .NetworkShuffle(_) => "NetworkShuffle"
+        .NetworkBroadcast(_) => "NetworkBroadcast"
+        .CoalescePartitions { .. } => "Coalesce"
+        .Repartition { .. } => "Repartition"
+        _ => node.name()
+    }
+}
+
+priv fn rec_test_ciu(move inputs: Vec<ExecNode>, counts: [u64], budget: u64) -> ExecNode fails { QueryError } {
+    let anns = Vec.with_capacity<TaskCountAnnotation>(counts.len())
+    for c in counts { anns.push(TaskCountAnnotation.exact(c, c.to_f64())?) }
+    let map = split_children(anns, budget)?
+    ExecNode.Union { inputs: move inputs, properties: rec_test_props(1), task_idx_map: move map }
+}
+
+test "visit_exec_tree supports PreOrder, PostOrder, cross_boundaries, Jump, and Stop" {
+    let inner_scan = rec_test_leaf("s1")
+    let inner_stage = ExecutionStage {
+        query_id: 1,
+        num: 1,
+        plan: Box.new(rec_test_single(move inner_scan, "inner")),
+        task_count: 2,
+        workers: [],
+        input_stages: []
+    }
+    let nc = NetworkCoalesceExec.try_from_stage(move inner_stage, 1)?
+    let tree = ExecNode.Union {
+        inputs: [
+            ExecNode.NetworkCoalesce(move nc),
+            rec_test_single(rec_test_leaf("s2"), "right")
+        ],
+        properties: rec_test_props(2)
+    }
+
+    // PreOrder without crossing boundaries stops at NetworkCoalesce.
+    let pre_local: Vec<str> = []
+    let r1 = visit_exec_tree(tree, .PreOrder, false) { n =>
+        pre_local.push(rec_test_label(n))
+        .Continue
+    }
+    assert r1 == .Continue
+    assert pre_local == ["Union", "NetworkCoalesce", "Filter(right)", "Leaf(s2)"]
+
+    // PreOrder crossing boundaries descends into Stage 1.
+    let pre_cross: Vec<str> = []
+    let r2 = visit_exec_tree(tree, .PreOrder, true) { n =>
+        pre_cross.push(rec_test_label(n))
+        .Continue
+    }
+    assert r2 == .Continue
+    assert pre_cross == ["Union", "NetworkCoalesce", "Filter(inner)", "Leaf(s1)", "Filter(right)", "Leaf(s2)"]
+
+    // PostOrder crossing boundaries visits leaves before parents.
+    let post_cross: Vec<str> = []
+    let r3 = visit_exec_tree(tree, .PostOrder, true) { n =>
+        post_cross.push(rec_test_label(n))
+        .Continue
+    }
+    assert r3 == .Continue
+    assert post_cross == ["Leaf(s1)", "Filter(inner)", "NetworkCoalesce", "Leaf(s2)", "Filter(right)", "Union"]
+
+    // PreOrder Jump skips subtree but still visits sibling branch.
+    let pre_jump: Vec<str> = []
+    let r4 = visit_exec_tree(tree, .PreOrder, true) { n =>
+        let lbl = rec_test_label(n)
+        pre_jump.push(lbl.clone())
+        if lbl == "NetworkCoalesce" { .Jump } else { .Continue }
+    }
+    assert r4 == .Continue
+    assert pre_jump == ["Union", "NetworkCoalesce", "Filter(right)", "Leaf(s2)"]
+
+    // PreOrder Stop aborts siblings immediately.
+    let pre_stop: Vec<str> = []
+    let r5 = visit_exec_tree(tree, .PreOrder, true) { n =>
+        let lbl = rec_test_label(n)
+        pre_stop.push(lbl.clone())
+        if lbl == "Filter(inner)" { .Stop } else { .Continue }
+    }
+    assert r5 == .Stop
+    assert pre_stop == ["Union", "NetworkCoalesce", "Filter(inner)"]
+}
+
+test "transform_exec_tree_up and transform_exec_tree_down honor Continue, Jump, Stop, and errors" {
+    // Port of common/recursion.rs::transform_up_async_jump:
+    // Jump on left leaf skips left immediate parent Filter(a), while right branch Continue still allows Union.
+    let tree = ExecNode.Union {
+        inputs: [
+            rec_test_single(rec_test_leaf("jumper"), "a"),
+            rec_test_single(rec_test_leaf("ok"), "b")
+        ],
+        properties: rec_test_props(1)
+    }
+    let trace: Vec<str> = []
+    let up_jump = transform_exec_tree_up(tree.clone(), false) { move n =>
+        let lbl = rec_test_label(n)
+        trace.push(lbl.clone())
+        if lbl == "Leaf(jumper)" {
+            TransformedNode.new(rec_test_single(move n, "wrapped"), true, .Jump)
+        } else {
+            TransformedNode.yes(move n)
+        }
+    }
+    assert up_jump.transformed && up_jump.visit == .Continue
+    assert trace == ["Leaf(jumper)", "Leaf(ok)", "Filter(b)", "Union"]
+
+    // Stop propagates through ancestors and aborts remaining siblings.
+    let stop_trace: Vec<str> = []
+    let up_stop = transform_exec_tree_up(tree.clone(), false) { move n =>
+        let lbl = rec_test_label(n)
+        stop_trace.push(lbl.clone())
+        if lbl == "Leaf(jumper)" {
+            TransformedNode.new(move n, true, .Stop)
+        } else {
+            TransformedNode.no(move n)
+        }
+    }
+    assert up_stop.visit == .Stop
+    assert stop_trace == ["Leaf(jumper)"]
+
+    // Top-down Jump skips children of jumped node while rewriting sibling.
+    let down_trace: Vec<str> = []
+    let down_jump = transform_exec_tree_down(move tree, false) { move n =>
+        let lbl = rec_test_label(n)
+        down_trace.push(lbl.clone())
+        if lbl == "Filter(a)" {
+            TransformedNode.new(move n, false, .Jump)
+        } else if lbl == "Leaf(ok)" {
+            TransformedNode.yes(rec_test_leaf("rewritten"))
+        } else {
+            TransformedNode.no(move n)
+        }
+    }
+    assert down_jump.transformed && down_jump.visit == .Continue
+    assert down_trace == ["Union", "Filter(a)", "Filter(b)", "Leaf(ok)"]
+
+    // Error propagation from callback.
+    let failed = try transform_exec_tree_up(rec_test_single(rec_test_leaf("boom"), "x"), false) { move n =>
+        if n is .ParquetScan { .. } { fail QueryError { message: "boom" } }
+        TransformedNode.no(move n)
+    }
+    assert failed.is_err()
+}
+
+test "apply_with_dt_ctx and transform_down_with_dt_ctx route nested CIUs and stop at boundaries" {
+    let inner0 = rec_test_ciu([rec_test_leaf("a"), rec_test_leaf("b")], [1, 1], 2)?
+    let inner1 = rec_test_ciu([rec_test_leaf("c"), rec_test_leaf("d")], [1, 1], 2)?
+    let nested = rec_test_ciu([move inner0, move inner1], [2, 2], 4)?
+
+    // Task 0 -> a, Task 1 -> b, Task 2 -> c, Task 3 -> d, each with remapped ctx 0/1.
+    let expected_leaves: Vec<str> = ["Leaf(a)@0/1", "Leaf(b)@0/1", "Leaf(c)@0/1", "Leaf(d)@0/1"]
+    for t in 0..4u64 {
+        let log: Vec<str> = []
+        let _ = apply_with_dt_ctx(nested, DistributedTaskContext { task_index: t, task_count: 4 }) { n, c =>
+            log.push("${rec_test_label(n)}@${c.task_index}/${c.task_count}")
+            .Continue
+        }
+        assert log.len() == 3
+        assert log[0] == "CIU@$t/4"
+        assert log[2] == expected_leaves[t]
+    }
+
+    // transform_down_with_dt_ctx for task 2 modifies ONLY leaf "c", leaving a/b/d untouched.
+    let transformed = transform_down_with_dt_ctx(
+        move nested,
+        DistributedTaskContext { task_index: 2, task_count: 4 }
+    ) { move n, _ =>
+        match move n {
+            .ParquetScan { name, properties, desired_tasks } => {
+                TransformedNode.yes(ExecNode.ParquetScan {
+                    name: "${name}_visited",
+                    properties: move properties,
+                    desired_tasks
+                })
+            }
+            other => TransformedNode.no(move other)
+        }
+    }
+    assert transformed.transformed
+    let leaves: Vec<str> = []
+    let _ = visit_exec_tree(transformed.node, .PreOrder, false) { n =>
+        if n is .ParquetScan { name, .. } { leaves.push(name.clone()) }
+        .Continue
+    }
+    assert leaves == ["a", "b", "c_visited", "d"]
+
+    // Network boundaries stop apply_with_dt_ctx and transform_down_with_dt_ctx.
+    let nb_plan = ExecNode.NetworkCoalesce(NetworkCoalesceExec.try_new(rec_test_leaf("remote"), 2, 1)?)
+    let nb_log: Vec<str> = []
+    let _ = apply_with_dt_ctx(nb_plan, DistributedTaskContext { task_index: 0, task_count: 1 }) { n, _ =>
+        nb_log.push(rec_test_label(n))
+        .Continue
+    }
+    assert nb_log == ["NetworkCoalesce"]
+}
+
+test "apply_driver_path follows probe (right) side of HashJoin and skips build (left) side" {
+    let join = ExecNode.HashJoin {
+        left: Box.new(rec_test_single(rec_test_leaf("build"), "skip_me")),
+        right: Box.new(ExecNode.Union {
+            inputs: [rec_test_leaf("probe_0"), rec_test_leaf("probe_1")],
+            properties: rec_test_props(1)
+        }),
+        mode: .Partitioned,
+        properties: rec_test_props(1)
+    }
+    let visited: Vec<str> = []
+    let _ = apply_driver_path(join) { n =>
+        visited.push(rec_test_label(n))
+        .Continue
+    }
+    assert visited == ["HashJoin", "Union", "Leaf(probe_0)", "Leaf(probe_1)"]
+}
+
+test "transform_up_with_task_count and transform_down_with_task_count propagate CIU and boundary task counts" {
+    // CIU with child widths [1, 2] over 3 outer tasks.
+    let ciu_node = rec_test_ciu([rec_test_leaf("c0"), rec_test_leaf("c1")], [1, 2], 3)?
+    let nc = NetworkCoalesceExec.try_new(move ciu_node, 3, 1)?
+    let plan = ExecNode.CoalescePartitions { input: Box.new(ExecNode.NetworkCoalesce(move nc)), fetch: .None }
+
+    let up_log: Vec<str> = []
+    let r_up = transform_up_with_task_count(plan.clone(), 1) { move n, tc =>
+        up_log.push("${rec_test_label(n)}:$tc")
+        TransformedNode.no(move n)
+    }?
+    assert !r_up.transformed
+    assert up_log == ["Leaf(c0):1", "Leaf(c1):2", "CIU:3", "NetworkCoalesce:1", "Coalesce:1"]
+
+    let down_log: Vec<str> = []
+    let _ = transform_down_with_task_count(move plan, 1) { move n, tc =>
+        down_log.push("${rec_test_label(n)}:$tc")
+        TransformedNode.no(move n)
+    }?
+    assert down_log == ["Coalesce:1", "NetworkCoalesce:1", "CIU:3", "Leaf(c0):1", "Leaf(c1):2"]
+
+    // Remote network boundary (workers non-empty) does not descend into input stage.
+    let remote_stage = ExecutionStage {
+        query_id: 1,
+        num: 1,
+        plan: Box.new(rec_test_leaf("hidden")),
+        task_count: 4,
+        workers: ["http://w0:9000", "http://w1:9000", "http://w2:9000", "http://w3:9000"],
+        input_stages: []
+    }
+    let remote_nc = ExecNode.NetworkCoalesce(NetworkCoalesceExec.try_from_stage(move remote_stage, 1)?)
+    let remote_log: Vec<str> = []
+    let _ = transform_up_with_task_count(move remote_nc, 1) { move n, tc =>
+        remote_log.push("${rec_test_label(n)}:$tc")
+        TransformedNode.no(move n)
+    }?
+    assert remote_log == ["NetworkCoalesce:1"]
+}
+
+test "map_plan_and_stages maps DAGs in topological order and rejects cycles and invalid stage indices" {
+    // Diamond DAG: Stage 1 -> Stage 2, Stage 1 -> Stage 3, Stage 2 & Stage 3 -> Stage 4 (root).
+    let s1 = ExecutionStage {
+        query_id: 42,
+        num: 1,
+        plan: Box.new(rec_test_leaf("shared")),
+        task_count: 2,
+        workers: [],
+        input_stages: []
+    }
+    let s2 = ExecutionStage {
+        query_id: 42,
+        num: 2,
+        plan: Box.new(ExecNode.NetworkCoalesce(NetworkCoalesceExec.try_from_stage(s1.clone(), 1)?)),
+        task_count: 1,
+        workers: [],
+        input_stages: [1]
+    }
+    let s3 = ExecutionStage {
+        query_id: 42,
+        num: 3,
+        plan: Box.new(ExecNode.NetworkCoalesce(NetworkCoalesceExec.try_from_stage(s1.clone(), 1)?)),
+        task_count: 1,
+        workers: [],
+        input_stages: [1]
+    }
+    let s4 = ExecutionStage {
+        query_id: 42,
+        num: 4,
+        plan: Box.new(ExecNode.Union {
+            inputs: [
+                ExecNode.NetworkCoalesce(NetworkCoalesceExec.try_from_stage(s2.clone(), 1)?),
+                ExecNode.NetworkCoalesce(NetworkCoalesceExec.try_from_stage(s3.clone(), 1)?)
+            ],
+            properties: rec_test_props(2)
+        }),
+        task_count: 1,
+        workers: [],
+        input_stages: [2, 3]
+    }
+    let dag = StageGraph { query_id: 42, root_stage: 4, stages: [move s4, move s2, move s3, move s1] }
+    let mapped_order: Vec<u64> = []
+    let mapped = map_plan_and_stages(move dag) { move plan, stage_num, tc =>
+        mapped_order.push(stage_num)
+        rec_test_single(move plan, "s${stage_num}_t$tc")
+    }?
+    // Dependencies visited before consumers; shared Stage 1 mapped once!
+    assert mapped_order == [1, 2, 3, 4]
+    assert mapped.stages.len() == 4
+    let .Some(root_view) = mapped.get_stage(4) else { assert false; return }
+    assert root_view.input_stages == [2, 3]
+    assert root_view.plan.view() is .Filter { predicate_desc: "s4_t1", .. }
+
+    // Reject self-loop cycle: Stage 1 -> Stage 1.
+    let self_loop = StageGraph {
+        query_id: 1,
+        root_stage: 1,
+        stages: [ExecutionStage {
+            query_id: 1,
+            num: 1,
+            plan: Box.new(rec_test_leaf("loop")),
+            task_count: 1,
+            workers: [],
+            input_stages: [1]
+        }]
+    }
+    let .Err(loop_err) = try map_plan_and_stages(move self_loop) { move p, _, _ => p } else { assert false; return }
+    assert loop_err.message.contains("cycle")
+
+    // Reject 2-cycle: Stage 1 -> Stage 2 -> Stage 1.
+    let two_cycle = StageGraph {
+        query_id: 1,
+        root_stage: 2,
+        stages: [
+            ExecutionStage { query_id: 1, num: 1, plan: Box.new(rec_test_leaf("a")), task_count: 1, workers: [], input_stages: [2] },
+            ExecutionStage { query_id: 1, num: 2, plan: Box.new(rec_test_leaf("b")), task_count: 1, workers: [], input_stages: [1] }
+        ]
+    }
+    let .Err(cyc_err) = try map_plan_and_stages(move two_cycle) { move p, _, _ => p } else { assert false; return }
+    assert cyc_err.message.contains("cycle")
+
+    // Reject invalid stage index reference.
+    let bad_ref = StageGraph {
+        query_id: 1,
+        root_stage: 1,
+        stages: [ExecutionStage {
+            query_id: 1,
+            num: 1,
+            plan: Box.new(rec_test_leaf("x")),
+            task_count: 1,
+            workers: [],
+            input_stages: [99]
+        }]
+    }
+    let .Err(ref_err) = try map_plan_and_stages(move bad_ref) { move p, _, _ => p } else { assert false; return }
+    assert ref_err.message.contains("invalid input stage")
+
+    // Reject empty graph, missing root_stage, duplicate stage num, stage num 0, task_count 0.
+    assert (try map_plan_and_stages(StageGraph { query_id: 1, root_stage: 1, stages: [] }) { move p, _, _ => p }).is_err()
+    assert (try map_plan_and_stages(StageGraph {
+        query_id: 1,
+        root_stage: 9,
+        stages: [ExecutionStage { query_id: 1, num: 1, plan: Box.new(rec_test_leaf("x")), task_count: 1 }]
+    }) { move p, _, _ => p }).is_err()
+    assert (try map_plan_and_stages(StageGraph {
+        query_id: 1,
+        root_stage: 1,
+        stages: [
+            ExecutionStage { query_id: 1, num: 1, plan: Box.new(rec_test_leaf("a")), task_count: 1 },
+            ExecutionStage { query_id: 1, num: 1, plan: Box.new(rec_test_leaf("b")), task_count: 1 }
+        ]
+    }) { move p, _, _ => p }).is_err()
+    assert (try map_plan_and_stages(StageGraph {
+        query_id: 1,
+        root_stage: 1,
+        stages: [ExecutionStage { query_id: 1, num: 1, plan: Box.new(rec_test_leaf("a")), task_count: 0 }]
+    }) { move p, _, _ => p }).is_err()
+}
+
+test "map_plan_and_stages visits every random acyclic StageGraph in valid topological order" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..30 {
+        let n = rng.range_u64(1, 9)
+        let stages = Vec.with_capacity<ExecutionStage>(n)
+        for i in 1..=n {
+            let deps: Vec<u64> = []
+            for j in 1..i {
+                if rng.range_u64(0, 3) == 0 { deps.push(j) }
+            }
+            stages.push(ExecutionStage {
+                query_id: seed,
+                num: i,
+                plan: Box.new(rec_test_leaf("s$i")),
+                task_count: rng.range_u64(1, 5),
+                workers: [],
+                input_stages: move deps
+            })
+        }
+        let graph = StageGraph { query_id: seed, root_stage: n, stages: move stages }
+        let position = Map.new<u64, u64>()
+        let step: u64 = 0
+        let mapped = map_plan_and_stages(move graph) { move p, num, _ =>
+            position.insert(num, step)
+            step += 1
+            p
+        }?
+        assert step == n
+        for s in mapped.stages {
+            let .Some(pos_s) = position.get_view(s.num) else { assert false; return }
+            for dep in s.input_stages {
+                let .Some(pos_dep) = position.get_view(dep) else { assert false; return }
+                assert pos_dep.to_owned() < pos_s.to_owned()
+            }
+        }
+    }
+}

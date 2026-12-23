@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace datatransfusion
+
+priv fn cplx_stats(rows: u64, col_bytes: [u64]) -> StageNodeStatistics {
+    let total: u64 = 0u64
+    let cols = Vec.with_capacity<Option<u64>>(col_bytes.len())
+    for i in 0u64..col_bytes.len() {
+        total = total.saturating_add(col_bytes[i])
+        cols.push(.Some(col_bytes[i]))
+    }
+    StageNodeStatistics {
+        num_rows: .Some(rows),
+        total_byte_size: .Some(total),
+        column_byte_sizes: move cols,
+    }
+}
+
+test "complexity_cpu symbolic formulas match all upstream complexity_cpu.rs snapshots" {
+    // DataSourceExec: O(out_Cols)
+    assert cplx_format(complexity_cpu(.DataSource)) == "out_Cols"
+
+    // FilterExec: MinTemp@0 > 5 => O((out_Cols+Col0))
+    let filter_pred = ComplexityExpr.Op([.Column(0u64), .Literal])
+    assert cplx_format(complexity_cpu(.Filter { predicate: move filter_pred })) == "(out_Cols+Col0)"
+
+    // ProjectionExec with 2 bare columns => O(2); nested arithmetic (a + b) * c => depth-weighted bytes
+    let proj_passthrough = OperatorKind.Projection { exprs: [.Column(0u64), .Column(1u64)] }
+    assert cplx_format(complexity_cpu(proj_passthrough)) == "2"
+    let nested = ComplexityExpr.Op([
+        .Op([.Column(0u64), .Column(1u64)]),
+        .Column(2u64),
+    ])
+    // (a + b) costs Col0 + Col1; outer * adds one pass over leaves a, b, c -> ((2*Col0)+Col1+Col1+Col2) etc.
+    let nested_cost = expression_complexity(nested)
+    let nested_eval = cplx_cost(nested_cost, cplx_stats(10u64, [100u64, 200u64, 300u64]), [cplx_stats(10u64, [100u64, 200u64, 300u64])])
+    // Col0 appears at depth 2 (200), Col1 at depth 2 (400), Col2 at depth 1 (300) => 900 bytes.
+    assert nested_eval == .Some(900u64)
+
+    // AggregateExec with GROUP BY Col0 => O((Cols+Col0)); without GROUP BY => O(Cols)
+    assert cplx_format(complexity_cpu(.Aggregate { group_exprs: [.Column(0u64)], filter_exprs: [] })) == "(Cols+Col0)"
+    assert cplx_format(complexity_cpu(.Aggregate { group_exprs: [], filter_exprs: [] })) == "Cols"
+
+    // SortExec full sort vs TopK (fetch=Some(10))
+    assert cplx_format(complexity_cpu(.Sort { exprs: [.Column(5u64)], fetch: .None })) == "(Cols+Col5)*Log((Cols+Col5))"
+    assert cplx_format(complexity_cpu(.Sort { exprs: [.Column(5u64)], fetch: .Some(10u64) })) == "(Cols+Col5)*Log(out_Cols)"
+
+    // SortPreservingMergeExec, PartialSortExec, PartitionedTopKExec
+    assert cplx_format(complexity_cpu(.SortPreservingMerge { exprs: [.Column(5u64)] })) == "(Cols+Col5)"
+    assert cplx_format(complexity_cpu(.PartialSort { exprs: [.Column(1u64)] })) == "(Cols+Col1)"
+    assert cplx_format(complexity_cpu(.PartitionedTopK { exprs: [.Column(2u64)] })) == "(Cols+Col2)"
+
+    // RepartitionExec: Hash, Range, RoundRobin
+    assert cplx_format(complexity_cpu(.RepartitionHash { exprs: [.Column(0u64)] })) == "(Cols+Col0)"
+    assert cplx_format(complexity_cpu(.RepartitionRange { exprs: [.Column(0u64)] })) == "(Cols+Col0)"
+    assert cplx_format(complexity_cpu(.RepartitionRoundRobin)) == "Cols"
+
+    // HashJoinExec without and with residual JoinFilter
+    assert cplx_format(complexity_cpu(.HashJoin {
+        on_left: [.Column(1u64)],
+        on_right: [.Column(1u64)],
+        filter: .None,
+    })) == "((2*left_Cols)+left_Col1+right_Cols+right_Col1)"
+
+    let join_filter = JoinFilterSpec {
+        expression: .Op([.Column(0u64), .Column(1u64)]),
+        column_indices: [
+            JoinColumnIndex { index: 0u64, side: .Left },
+            JoinColumnIndex { index: 0u64, side: .Right },
+        ],
+    }
+    assert cplx_format(complexity_cpu(.HashJoin {
+        on_left: [.Column(1u64)],
+        on_right: [.Column(1u64)],
+        filter: .Some(join_filter.clone()),
+    })) == "((2*left_Cols)+left_Col1+right_Cols+right_Col1+(left_Col0+right_Col0))"
+
+    // CrossJoinExec and NestedLoopJoinExec with filter
+    assert cplx_format(complexity_cpu(.CrossJoin)) == "(left_Cols*right_Cols)"
+    assert cplx_format(complexity_cpu(.NestedLoopJoin { filter: .Some(move join_filter) }))
+        == "((left_Cols*right_Cols)+(left_Col0+right_Col0))"
+
+    // SortMergeJoinExec, SymmetricHashJoinExec, PiecewiseMergeJoinExec
+    assert cplx_format(complexity_cpu(.SortMergeJoin {
+        on_left: [.Column(1u64)],
+        on_right: [.Column(1u64)],
+        filter: .None,
+    })) == "(left_Col1+right_Col1)"
+    assert cplx_format(complexity_cpu(.SymmetricHashJoin {
+        on_left: [.Column(0u64)],
+        on_right: [.Column(0u64)],
+        filter: .None,
+    })) == "((2*left_Cols)+left_Col0+right_Cols+right_Cols+right_Col0)"
+    assert cplx_format(complexity_cpu(.PiecewiseMergeJoin)) == "(left_Cols+right_Cols)"
+
+    // WindowAggExec and BoundedWindowAggExec
+    assert cplx_format(complexity_cpu(.WindowAgg { partition_keys: [.Column(1u64)] })) == "(Cols+Col1)"
+    assert cplx_format(complexity_cpu(.BoundedWindowAgg { partition_keys: [.Column(1u64)] })) == "(Cols+Col1)"
+
+    // Zero-work / pass-through operators => O(1)
+    assert cplx_format(complexity_cpu(.GlobalLimit)) == "1"
+    assert cplx_format(complexity_cpu(.LocalLimit)) == "1"
+    assert cplx_format(complexity_cpu(.CoalescePartitions)) == "1"
+    assert cplx_format(complexity_cpu(.Broadcast)) == "1"
+    assert cplx_format(complexity_cpu(.Union)) == "1"
+    assert cplx_format(complexity_cpu(.ChildrenIsolatorUnion)) == "1"
+    assert cplx_format(complexity_cpu(.Interleave)) == "1"
+    assert cplx_format(complexity_cpu(.Empty)) == "1"
+    assert cplx_format(complexity_cpu(.Cooperative)) == "1"
+
+    // UnnestExec and Unknown fallback
+    assert cplx_format(complexity_cpu(.Unnest)) == "Cols"
+    assert cplx_format(complexity_cpu(.Unknown { name: "PlaceholderRowExec" })) == "out_Cols"
+}
+
+test "remap_filter_columns handles left, right, mark-join sentinel, and out-of-bounds indices" {
+    let expr = ComplexityExpr.Op([.Column(0u64), .Column(1u64), .Column(2u64)])
+    let spec = JoinFilterSpec {
+        expression: move expr,
+        column_indices: [
+            JoinColumnIndex { index: 3u64, side: .Left },
+            JoinColumnIndex { index: 7u64, side: .Right },
+            JoinColumnIndex { index: 0u64, side: .None },
+        ],
+    }
+    let remapped = join_filter_complexity(spec)
+    assert cplx_format(remapped) == "(left_Col3+right_Col7+1)"
+
+    // Out-of-range column index collapses to Constant(1) safely without trapping.
+    let oob = remap_filter_columns(.Linear(.Column(99u64)), [])
+    assert oob == .Constant(1.0f32)
+}
+
+test "Complexity cost evaluation handles zero-row log2 safely and detects missing stats" {
+    let sort_sym = complexity_cpu(.Sort { exprs: [.Column(0u64)], fetch: .None })
+    let zero_stat = cplx_stats(0u64, [0u64])
+    // ilog2(0) must NOT trap; sorting 0 bytes costs 0.
+    assert cplx_cost(sort_sym, zero_stat, [zero_stat.clone()]) == .Some(0u64)
+
+    // Non-zero sort: Cols=1024, Col0=1024 => n = 2048, ilog2(2048) = 11 => 2048 * 11 = 22528.
+    let s1 = cplx_stats(128u64, [1024u64])
+    assert cplx_cost(sort_sym, s1, [s1.clone()]) == .Some(22_528u64)
+
+    // Missing statistics return None cleanly.
+    let absent = StageNodeStatistics {}
+    assert cplx_cost(sort_sym, absent, [absent.clone()]).is_none()
+}
+
+test "estimate_stage_complexity accumulates multi-operator stage costs, selectivity, and tree display" {
+    let scan = ComplexityPlanNode {
+        operator: .DataSource,
+        stats: cplx_stats(10_000u64, [80_000u64, 120_000u64]),
+        selectivity: 1.0,
+        children: [],
+    }
+    // Filter selects 25% of rows (output 50_000 bytes) evaluating Col0 > 5 (reads 80_000 bytes).
+    let filt = ComplexityPlanNode {
+        operator: .Filter { predicate: .Op([.Column(0u64), .Literal]) },
+        stats: cplx_stats(2_500u64, [20_000u64, 30_000u64]),
+        selectivity: 0.25,
+        children: [move scan],
+    }
+    // Aggregate groups by Col1 (50_000 + 30_000 = 80_000 bytes) with 10% group reduction.
+    let agg = ComplexityPlanNode {
+        operator: .Aggregate { group_exprs: [.Column(1u64)], filter_exprs: [] },
+        stats: cplx_stats(250u64, [2_000u64, 3_000u64]),
+        selectivity: 0.1,
+        children: [move filt],
+    }
+
+    let tree_text = cplx_plan_costs_display(agg)
+    assert tree_text == "O((Cols+Col1)) | AggregateExec\n O((out_Cols+Col0)) | FilterExec\n  O(out_Cols) | DataSourceExec\n"
+
+    let est = estimate_stage_complexity(agg)
+    assert !est.has_missing_stats
+    assert est.operator_costs.len() == 3u64
+    // Scan: 200_000; Filter: 50_000 + 80_000 = 130_000; Agg: 50_000 + 30_000 = 80_000 => 410_000.
+    assert est.total_cpu_cost_bytes == 410_000u64
+    assert std.f64.abs(est.effective_selectivity - 0.025) < 0.0001
+}
+
+test "scale_tasks_by_complexity respects byte budget, partitions, worker cap, and TaskCountAnnotation bounds" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let cpu_bytes = rng.range_u64(0u64, 500_000_000u64)
+    let bpp = rng.range_u64(1_000_000u64, 32_000_000u64)
+    let parts = rng.range_u64(1u64, 4u64)
+    let cap = rng.range_u64(2u64, 16u64)
+
+    let est = ComplexityEstimate {
+        total_cpu_cost_bytes: cpu_bytes,
+        has_missing_stats: false,
+        effective_selectivity: 1.0,
+        operator_costs: [],
+    }
+
+    // Unconstrained soft scaling stays within [1, cap].
+    let scaled = scale_tasks_by_complexity(est, bpp, parts, cap, TaskCountAnnotation.soft(0.0))?
+    let tasks = scaled.as_usize()
+    assert tasks >= 1u64 && tasks <= cap
+
+    // Exact annotation always wins regardless of complexity cost.
+    let exact_ann = TaskCountAnnotation.exact(5u64, 0.0)?
+    let exact_scaled = scale_tasks_by_complexity(est, bpp, parts, cap, exact_ann)?
+    assert exact_scaled.as_usize() == 5u64
+
+    // Range annotation [2, 4] bounds the complexity result cleanly.
+    let range_ann = TaskCountAnnotation.try_range(2u64, 4u64, 0.0)?
+    let range_scaled = scale_tasks_by_complexity(est, bpp, parts, 16u64, range_ann)?
+    assert range_scaled.as_usize() >= 2u64 && range_scaled.as_usize() <= 4u64
+
+    // Zero CPU cost / zero budget edge cases never trap and produce >= 1 task.
+    let empty_est = ComplexityEstimate {
+        total_cpu_cost_bytes: 0u64,
+        has_missing_stats: true,
+        effective_selectivity: 0.0,
+        operator_costs: [],
+    }
+    let zero_scaled = scale_tasks_by_complexity(empty_est, 0u64, 0u64, 8u64, TaskCountAnnotation.soft(0.0))?
+    assert zero_scaled.as_usize() == 1u64
+
+    // Heavy CPU cost scales proportionally when uncapped (max_tasks = 0).
+    let heavy_est = ComplexityEstimate {
+        total_cpu_cost_bytes: 64_000_000u64,
+        has_missing_stats: false,
+        effective_selectivity: 1.0,
+        operator_costs: [],
+    }
+    // 64M / 8M / 2 partitions = 4.0 tasks.
+    let heavy_scaled = scale_tasks_by_complexity(heavy_est, 8_000_000u64, 2u64, 0u64, TaskCountAnnotation.soft(0.0))?
+    assert heavy_scaled.as_usize() == 4u64
+}
+
+test "Complexity constant bubbling, aggregate filter expressions, and HashJoin byte-cost evaluation" {
+    // (Col0 + 1) + 1 bubbles constants rightward and folds to (Col0 + 2).
+    let proj_mixed = OperatorKind.Projection {
+        exprs: [
+            .Op([.Column(0u64), .Literal]),
+            .Column(1u64),
+            .Column(2u64),
+        ],
+    }
+    assert cplx_format(complexity_cpu(proj_mixed)) == "(Col0+2)"
+
+    // Aggregate with per-aggregate FILTER (WHERE col1 > 0) adds predicate cost.
+    let agg_filtered = OperatorKind.Aggregate {
+        group_exprs: [.Column(0u64)],
+        filter_exprs: [.Op([.Column(1u64), .Literal])],
+    }
+    assert cplx_format(complexity_cpu(agg_filtered)) == "(Cols+Col0+Col1)"
+
+    // HashJoin numerical byte cost: left=[100, 400] (500 total), right=[200, 300] (500 total),
+    // on=[(Col1, Col1)] => 2*500 + 400 + 500 + 300 = 2200 bytes.
+    let left_node = ComplexityPlanNode {
+        operator: .DataSource,
+        stats: cplx_stats(10u64, [100u64, 400u64]),
+    }
+    let right_node = ComplexityPlanNode {
+        operator: .DataSource,
+        stats: cplx_stats(10u64, [200u64, 300u64]),
+    }
+    let join_node = ComplexityPlanNode {
+        operator: .HashJoin {
+            on_left: [.Column(1u64)],
+            on_right: [.Column(1u64)],
+            filter: .None,
+        },
+        stats: cplx_stats(10u64, [100u64, 200u64]),
+        selectivity: 0.5,
+        children: [move left_node, move right_node],
+    }
+    let est = estimate_stage_complexity(join_node)
+    assert !est.has_missing_stats
+    // left DataSource (500) + right DataSource (500) + HashJoin (2200) = 3200 bytes.
+    assert est.total_cpu_cost_bytes == 3_200u64
+    assert std.f64.abs(est.effective_selectivity - 0.5) < 0.0001
+}

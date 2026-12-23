@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0:
+//   src/metrics/bytes_metric.rs
+//   src/metrics/max_gauge_metric.rs
+//   src/metrics/latency_metric.rs
+namespace datatransfusion
+
+/// Label name attached to per-task distributed execution metrics.
+pub const DISTRIBUTED_DATAFUSION_TASK_ID_LABEL: str = "task_id"
+
+priv fn dmetric_quantile_sorted(sorted: [u64], q: f64) -> u64 {
+    let n = sorted.len()
+    if n == 0 { return 0 }
+    if std.f64.is_nan(q) { return 0 }
+    let frac = if q > 1.0 { std.num.clamp(q / 100.0, 0.0, 1.0) } else { std.num.clamp(q, 0.0, 1.0) }
+    if frac <= 0.0 { return sorted[0] }
+    if frac >= 1.0 { return sorted[n - 1] }
+    let rank = std.f64.ceil(frac * n.to_f64()).to_u64()
+    let clamped = std.num.clamp(rank, 1, n)
+    sorted[clamped - 1]
+}
+
+priv fn dmetric_quantile_to_bps(q: f64) -> u64 {
+    if std.f64.is_nan(q) { return 0 }
+    let frac = if q > 1.0 { std.num.clamp(q / 100.0, 0.0, 1.0) } else { std.num.clamp(q, 0.0, 1.0) }
+    std.f64.round(frac * 10_000.0).to_u64()
+}
+
+/// Key-value label attached to a distributed metric.
+@derive(Eq, Hash)
+pub struct MetricLabel {
+    pub name: str
+    pub value: str
+}
+
+impl std.Show for MetricLabel {
+    fn show(label: MetricLabel, mut out: str) {
+        out.push("${label.name}=${label.value}")
+    }
+}
+
+/// Cumulative byte counter formatted with DataFusion's binary human-readable size
+/// units (B, KB, MB, GB, TB) instead of decimal count notation.
+@derive(Copy, Eq)
+pub struct BytesCounterMetric {
+    priv bytes: u64 = 0
+}
+
+pub fn BytesCounterMetric.default() -> BytesCounterMetric {
+    BytesCounterMetric { bytes: 0 }
+}
+
+pub fn BytesCounterMetric.from_value(bytes: u64) -> BytesCounterMetric {
+    BytesCounterMetric { bytes }
+}
+
+pub fn BytesCounterMetric.value(m: BytesCounterMetric) -> u64 {
+    m.bytes
+}
+
+pub fn BytesCounterMetric.add_bytes(mut m: BytesCounterMetric, bytes: u64) -> u64 {
+    let prev = m.bytes
+    m.bytes = m.bytes.wrapping_add(bytes)
+    prev
+}
+
+pub fn BytesCounterMetric.new_empty(m: BytesCounterMetric) -> BytesCounterMetric {
+    let _ = m
+    BytesCounterMetric.default()
+}
+
+pub fn BytesCounterMetric.aggregate(mut m: BytesCounterMetric, other: BytesCounterMetric) {
+    m.bytes = m.bytes.wrapping_add(other.bytes)
+}
+
+pub fn BytesCounterMetric.display(m: BytesCounterMetric) -> str {
+    human_readable_size(m.bytes)
+}
+
+impl std.Show for BytesCounterMetric {
+    fn show(m: BytesCounterMetric, mut out: str) {
+        out.push(m.display())
+    }
+}
+
+/// Gauge metric whose aggregation takes the maximum across partitions/tasks.
+@derive(Copy, Eq)
+pub struct MaxGaugeMetric {
+    priv current: u64 = 0
+}
+
+pub fn MaxGaugeMetric.default() -> MaxGaugeMetric {
+    MaxGaugeMetric { current: 0 }
+}
+
+pub fn MaxGaugeMetric.from_value(value: u64) -> MaxGaugeMetric {
+    MaxGaugeMetric { current: value }
+}
+
+pub fn MaxGaugeMetric.value(m: MaxGaugeMetric) -> u64 {
+    m.current
+}
+
+pub fn MaxGaugeMetric.set_max(mut m: MaxGaugeMetric, n: u64) {
+    m.current = std.num.max(m.current, n)
+}
+
+pub fn MaxGaugeMetric.new_empty(m: MaxGaugeMetric) -> MaxGaugeMetric {
+    let _ = m
+    MaxGaugeMetric.default()
+}
+
+pub fn MaxGaugeMetric.aggregate(mut m: MaxGaugeMetric, other: MaxGaugeMetric) {
+    m.current = std.num.max(m.current, other.current)
+}
+
+pub fn MaxGaugeMetric.display(m: MaxGaugeMetric) -> str {
+    "${m.current}"
+}
+
+impl std.Show for MaxGaugeMetric {
+    fn show(m: MaxGaugeMetric, mut out: str) {
+        out.push(m.display())
+    }
+}
+
+/// Latency metric tracking the minimum recorded duration in nanoseconds.
+/// Uses `u64.MAX` as the unset sentinel and formats unset values as `"0ns"`.
+@derive(Copy, Eq)
+pub struct MinLatencyMetric {
+    priv nanos: u64 = std.u64.MAX
+}
+
+pub fn MinLatencyMetric.default() -> MinLatencyMetric {
+    MinLatencyMetric { nanos: std.u64.MAX }
+}
+
+pub fn MinLatencyMetric.from_nanos(nanos: u64) -> MinLatencyMetric {
+    MinLatencyMetric { nanos }
+}
+
+pub fn MinLatencyMetric.value(m: MinLatencyMetric) -> u64 {
+    m.nanos
+}
+
+pub fn MinLatencyMetric.add_duration_ns(mut m: MinLatencyMetric, nanos: u64) {
+    m.nanos = std.num.min(m.nanos, std.num.max(1, nanos))
+}
+
+pub fn MinLatencyMetric.add_nanos(mut m: MinLatencyMetric, nanos: u64) {
+    m.add_duration_ns(nanos)
+}
+
+pub fn MinLatencyMetric.new_empty(m: MinLatencyMetric) -> MinLatencyMetric {
+    let _ = m
+    MinLatencyMetric.default()
+}
+
+pub fn MinLatencyMetric.aggregate(mut m: MinLatencyMetric, other: MinLatencyMetric) {
+    m.nanos = std.num.min(m.nanos, other.nanos)
+}
+
+pub fn MinLatencyMetric.display(m: MinLatencyMetric) -> str {
+    if m.nanos == std.u64.MAX { "0ns" } else { human_readable_duration(m.nanos) }
+}
+
+impl std.Show for MinLatencyMetric {
+    fn show(m: MinLatencyMetric, mut out: str) {
+        out.push(m.display())
+    }
+}
+
+/// Latency metric tracking the maximum recorded duration in nanoseconds.
+@derive(Copy, Eq)
+pub struct MaxLatencyMetric {
+    priv nanos: u64 = 0
+}
+
+pub fn MaxLatencyMetric.default() -> MaxLatencyMetric {
+    MaxLatencyMetric { nanos: 0 }
+}
+
+pub fn MaxLatencyMetric.from_nanos(nanos: u64) -> MaxLatencyMetric {
+    MaxLatencyMetric { nanos }
+}
+
+pub fn MaxLatencyMetric.value(m: MaxLatencyMetric) -> u64 {
+    m.nanos
+}
+
+pub fn MaxLatencyMetric.add_duration_ns(mut m: MaxLatencyMetric, nanos: u64) {
+    m.nanos = std.num.max(m.nanos, std.num.max(1, nanos))
+}
+
+pub fn MaxLatencyMetric.add_nanos(mut m: MaxLatencyMetric, nanos: u64) {
+    m.add_duration_ns(nanos)
+}
+
+pub fn MaxLatencyMetric.new_empty(m: MaxLatencyMetric) -> MaxLatencyMetric {
+    let _ = m
+    MaxLatencyMetric.default()
+}
+
+pub fn MaxLatencyMetric.aggregate(mut m: MaxLatencyMetric, other: MaxLatencyMetric) {
+    m.nanos = std.num.max(m.nanos, other.nanos)
+}
+
+pub fn MaxLatencyMetric.display(m: MaxLatencyMetric) -> str {
+    human_readable_duration(m.nanos)
+}
+
+impl std.Show for MaxLatencyMetric {
+    fn show(m: MaxLatencyMetric, mut out: str) {
+        out.push(m.display())
+    }
+}
+
+/// Latency metric tracking the arithmetic average of recorded durations.
+@derive(Copy, Eq)
+pub struct AvgLatencyMetric {
+    priv total_nanos: u64 = 0
+    priv sample_count: u64 = 0
+}
+
+pub fn AvgLatencyMetric.default() -> AvgLatencyMetric {
+    AvgLatencyMetric { total_nanos: 0, sample_count: 0 }
+}
+
+pub fn AvgLatencyMetric.from_raw(nanos_sum: u64, count: u64) -> AvgLatencyMetric {
+    AvgLatencyMetric { total_nanos: nanos_sum, sample_count: count }
+}
+
+pub fn AvgLatencyMetric.value(m: AvgLatencyMetric) -> u64 {
+    m.total_nanos / std.num.max(1, m.sample_count)
+}
+
+pub fn AvgLatencyMetric.nanos_sum(m: AvgLatencyMetric) -> u64 {
+    m.total_nanos
+}
+
+pub fn AvgLatencyMetric.count(m: AvgLatencyMetric) -> u64 {
+    m.sample_count
+}
+
+pub fn AvgLatencyMetric.add_duration_ns(mut m: AvgLatencyMetric, nanos: u64) {
+    m.total_nanos = m.total_nanos.wrapping_add(std.num.max(1, nanos))
+    m.sample_count = m.sample_count.wrapping_add(1)
+}
+
+pub fn AvgLatencyMetric.add_nanos(mut m: AvgLatencyMetric, nanos: u64) {
+    m.add_duration_ns(nanos)
+}
+
+pub fn AvgLatencyMetric.new_empty(m: AvgLatencyMetric) -> AvgLatencyMetric {
+    let _ = m
+    AvgLatencyMetric.default()
+}
+
+pub fn AvgLatencyMetric.aggregate(mut m: AvgLatencyMetric, other: AvgLatencyMetric) {
+    m.total_nanos = m.total_nanos.wrapping_add(other.total_nanos)
+    m.sample_count = m.sample_count.wrapping_add(other.sample_count)
+}
+
+pub fn AvgLatencyMetric.display(m: AvgLatencyMetric) -> str {
+    human_readable_duration(m.value())
+}
+
+impl std.Show for AvgLatencyMetric {
+    fn show(m: AvgLatencyMetric, mut out: str) {
+        out.push(m.display())
+    }
+}
+
+/// Latency metric that captures the first recorded value on an instance
+/// (using 0 as the unset sentinel) and aggregates across instances by taking
+/// the minimum non-zero value.
+@derive(Copy, Eq)
+pub struct FirstLatencyMetric {
+    priv nanos: u64 = 0
+}
+
+pub fn FirstLatencyMetric.default() -> FirstLatencyMetric {
+    FirstLatencyMetric { nanos: 0 }
+}
+
+pub fn FirstLatencyMetric.from_nanos(nanos: u64) -> FirstLatencyMetric {
+    FirstLatencyMetric { nanos }
+}
+
+pub fn FirstLatencyMetric.value(m: FirstLatencyMetric) -> u64 {
+    m.nanos
+}
+
+pub fn FirstLatencyMetric.set_if_unset(mut m: FirstLatencyMetric, nanos: u64) {
+    if m.nanos == 0 {
+        m.nanos = std.num.max(1, nanos)
+    }
+}
+
+pub fn FirstLatencyMetric.add_duration_ns(mut m: FirstLatencyMetric, nanos: u64) {
+    m.set_if_unset(nanos)
+}
+
+pub fn FirstLatencyMetric.add_nanos(mut m: FirstLatencyMetric, nanos: u64) {
+    m.set_if_unset(nanos)
+}
+
+pub fn FirstLatencyMetric.new_empty(m: FirstLatencyMetric) -> FirstLatencyMetric {
+    let _ = m
+    FirstLatencyMetric.default()
+}
+
+pub fn FirstLatencyMetric.aggregate(mut m: FirstLatencyMetric, other: FirstLatencyMetric) {
+    if other.nanos == 0 { return }
+    if m.nanos == 0 {
+        m.nanos = other.nanos
+    } else {
+        m.nanos = std.num.min(m.nanos, other.nanos)
+    }
+}
+
+pub fn FirstLatencyMetric.display(m: FirstLatencyMetric) -> str {
+    human_readable_duration(m.nanos)
+}
+
+impl std.Show for FirstLatencyMetric {
+    fn show(m: FirstLatencyMetric, mut out: str) {
+        out.push(m.display())
+    }
+}
+
+/// Summary snapshot of latency percentiles in nanoseconds.
+@derive(Copy, Eq)
+pub struct LatencyPercentiles {
+    pub count: u64 = 0
+    pub p50_ns: u64 = 0
+    pub p75_ns: u64 = 0
+    pub p90_ns: u64 = 0
+    pub p95_ns: u64 = 0
+    pub p99_ns: u64 = 0
+}
+
+pub fn LatencyPercentiles.display(p: LatencyPercentiles) -> str {
+    "p50=${human_readable_duration(p.p50_ns)}, p90=${human_readable_duration(p.p90_ns)}, p95=${human_readable_duration(p.p95_ns)}, p99=${human_readable_duration(p.p99_ns)}"
+}
+
+impl std.Show for LatencyPercentiles {
+    fn show(p: LatencyPercentiles, mut out: str) {
+        out.push(p.display())
+    }
+}
+
+/// Mergeable percentile latency metric supporting arbitrary quantiles
+/// (p50, p75, p90, p95, p99) and exact nearest-rank computation.
+pub struct PercentileLatencyMetric {
+    priv samples: Vec<u64>
+    priv target_bps: Option<u64> = .None
+}
+
+pub fn PercentileLatencyMetric.new() -> PercentileLatencyMetric {
+    PercentileLatencyMetric { samples: [], target_bps: .None }
+}
+
+pub fn PercentileLatencyMetric.default() -> PercentileLatencyMetric {
+    PercentileLatencyMetric.new()
+}
+
+pub fn PercentileLatencyMetric.for_percentile(q: f64) -> PercentileLatencyMetric {
+    PercentileLatencyMetric { samples: [], target_bps: .Some(dmetric_quantile_to_bps(q)) }
+}
+
+pub fn PercentileLatencyMetric.p50() -> PercentileLatencyMetric {
+    PercentileLatencyMetric.for_percentile(0.50)
+}
+
+pub fn PercentileLatencyMetric.p75() -> PercentileLatencyMetric {
+    PercentileLatencyMetric.for_percentile(0.75)
+}
+
+pub fn PercentileLatencyMetric.p90() -> PercentileLatencyMetric {
+    PercentileLatencyMetric.for_percentile(0.90)
+}
+
+pub fn PercentileLatencyMetric.p95() -> PercentileLatencyMetric {
+    PercentileLatencyMetric.for_percentile(0.95)
+}
+
+pub fn PercentileLatencyMetric.p99() -> PercentileLatencyMetric {
+    PercentileLatencyMetric.for_percentile(0.99)
+}
+
+pub fn PercentileLatencyMetric.record_ns(mut m: PercentileLatencyMetric, nanos: u64) {
+    m.samples.push(std.num.max(1, nanos))
+}
+
+pub fn PercentileLatencyMetric.count(m: PercentileLatencyMetric) -> u64 {
+    m.samples.len()
+}
+
+pub fn PercentileLatencyMetric.percentile(m: PercentileLatencyMetric, q: f64) -> u64 {
+    if m.samples.is_empty() { return 0 }
+    let sorted = m.samples.clone()
+    sorted.sort()
+    dmetric_quantile_sorted(sorted.view_of(), q)
+}
+
+pub fn PercentileLatencyMetric.percentiles(m: PercentileLatencyMetric) -> LatencyPercentiles {
+    let count = m.samples.len()
+    if count == 0 { return LatencyPercentiles {} }
+    let sorted = m.samples.clone()
+    sorted.sort()
+    let view_sorted = sorted.view_of()
+    LatencyPercentiles {
+        count,
+        p50_ns: dmetric_quantile_sorted(view_sorted, 0.50),
+        p75_ns: dmetric_quantile_sorted(view_sorted, 0.75),
+        p90_ns: dmetric_quantile_sorted(view_sorted, 0.90),
+        p95_ns: dmetric_quantile_sorted(view_sorted, 0.95),
+        p99_ns: dmetric_quantile_sorted(view_sorted, 0.99),
+    }
+}
+
+pub fn PercentileLatencyMetric.value(m: PercentileLatencyMetric) -> u64 {
+    if m.target_bps is .Some(bps) {
+        m.percentile(bps.to_f64() / 10_000.0)
+    } else {
+        m.percentile(0.50)
+    }
+}
+
+pub fn PercentileLatencyMetric.new_empty(m: PercentileLatencyMetric) -> PercentileLatencyMetric {
+    PercentileLatencyMetric { samples: [], target_bps: m.target_bps }
+}
+
+pub fn PercentileLatencyMetric.aggregate(mut m: PercentileLatencyMetric, other: PercentileLatencyMetric) {
+    m.samples.reserve(other.samples.len())
+    for sample in other.samples {
+        m.samples.push(sample)
+    }
+}
+
+pub fn PercentileLatencyMetric.display(m: PercentileLatencyMetric) -> str {
+    if m.target_bps is .Some(bps) {
+        human_readable_duration(m.percentile(bps.to_f64() / 10_000.0))
+    } else {
+        m.percentiles().display()
+    }
+}
+
+impl std.Eq for PercentileLatencyMetric {
+    fn eq(a: PercentileLatencyMetric, b: PercentileLatencyMetric) -> bool {
+        if a.target_bps != b.target_bps || a.samples.len() != b.samples.len() { return false }
+        let left = a.samples.clone()
+        let right = b.samples.clone()
+        left.sort()
+        right.sort()
+        left == right
+    }
+}
+
+impl std.Show for PercentileLatencyMetric {
+    fn show(m: PercentileLatencyMetric, mut out: str) {
+        out.push(m.display())
+    }
+}
+
+/// Tagged metric value unifying standard counters/timers and custom distributed metrics.
+@derive(Eq)
+pub enum DistributedMetricValue {
+    Count(u64),
+    Time(u64),
+    Bytes(BytesCounterMetric),
+    MaxGauge(MaxGaugeMetric),
+    MinLatency(MinLatencyMetric),
+    MaxLatency(MaxLatencyMetric),
+    AvgLatency(AvgLatencyMetric),
+    FirstLatency(FirstLatencyMetric),
+    PercentileLatency(PercentileLatencyMetric),
+}
+
+pub fn DistributedMetricValue.new_empty(v: DistributedMetricValue) -> DistributedMetricValue {
+    match v {
+        .Count(_) => .Count(0),
+        .Time(_) => .Time(0),
+        .Bytes(m) => .Bytes(m.new_empty()),
+        .MaxGauge(m) => .MaxGauge(m.new_empty()),
+        .MinLatency(m) => .MinLatency(m.new_empty()),
+        .MaxLatency(m) => .MaxLatency(m.new_empty()),
+        .AvgLatency(m) => .AvgLatency(m.new_empty()),
+        .FirstLatency(m) => .FirstLatency(m.new_empty()),
+        .PercentileLatency(m) => .PercentileLatency(m.new_empty()),
+    }
+}
+
+pub fn DistributedMetricValue.aggregate(mut v: DistributedMetricValue, other: DistributedMetricValue) {
+    let current = std.mem.replace(mut v, .Count(0))
+    v = match (move current, other) {
+        (.Count(a), .Count(b)) => .Count(a.wrapping_add(b)),
+        (.Time(a), .Time(b)) => .Time(a.wrapping_add(b)),
+        (.Bytes(a), .Bytes(b)) => { a.aggregate(b); .Bytes(a) },
+        (.MaxGauge(a), .MaxGauge(b)) => { a.aggregate(b); .MaxGauge(a) },
+        (.MinLatency(a), .MinLatency(b)) => { a.aggregate(b); .MinLatency(a) },
+        (.MaxLatency(a), .MaxLatency(b)) => { a.aggregate(b); .MaxLatency(a) },
+        (.AvgLatency(a), .AvgLatency(b)) => { a.aggregate(b); .AvgLatency(a) },
+        (.FirstLatency(a), .FirstLatency(b)) => { a.aggregate(b); .FirstLatency(a) },
+        (.PercentileLatency(a), .PercentileLatency(b)) => { a.aggregate(b); .PercentileLatency(move a) },
+        (keep, _) => move keep,
+    }
+}
+
+pub fn DistributedMetricValue.as_u64(v: DistributedMetricValue) -> u64 {
+    match v {
+        .Count(n) => n,
+        .Time(ns) => ns,
+        .Bytes(m) => m.value(),
+        .MaxGauge(m) => m.value(),
+        .MinLatency(m) => m.value(),
+        .MaxLatency(m) => m.value(),
+        .AvgLatency(m) => m.value(),
+        .FirstLatency(m) => m.value(),
+        .PercentileLatency(m) => m.value(),
+    }
+}
+
+pub fn DistributedMetricValue.display(v: DistributedMetricValue) -> str {
+    match v {
+        .Count(n) => human_readable_count(n),
+        .Time(ns) => human_readable_duration(ns),
+        .Bytes(m) => m.display(),
+        .MaxGauge(m) => m.display(),
+        .MinLatency(m) => m.display(),
+        .MaxLatency(m) => m.display(),
+        .AvgLatency(m) => m.display(),
+        .FirstLatency(m) => m.display(),
+        .PercentileLatency(m) => m.display(),
+    }
+}
+
+impl std.Show for DistributedMetricValue {
+    fn show(v: DistributedMetricValue, mut out: str) {
+        out.push(v.display())
+    }
+}
+
+/// Named distributed metric with optional partition and labels.
+@derive(Eq)
+pub struct NamedDistributedMetric {
+    pub name: str
+    pub value: DistributedMetricValue
+    pub partition: Option<u64> = .None
+    pub labels: Vec<MetricLabel> = []
+}
+
+pub fn NamedDistributedMetric.new(
+    name: str,
+    move value: DistributedMetricValue,
+    partition: Option<u64> = .None,
+    move labels: Vec<MetricLabel> = [],
+) -> NamedDistributedMetric {
+    NamedDistributedMetric { name: name.clone(), value: move value, partition, labels: move labels }
+}
+
+pub fn NamedDistributedMetric.bytes(name: str, bytes: u64) -> NamedDistributedMetric {
+    NamedDistributedMetric { name: name.clone(), value: .Bytes(BytesCounterMetric.from_value(bytes)) }
+}
+
+pub fn NamedDistributedMetric.max_gauge(name: str, value: u64) -> NamedDistributedMetric {
+    NamedDistributedMetric { name: name.clone(), value: .MaxGauge(MaxGaugeMetric.from_value(value)) }
+}
+
+pub fn NamedDistributedMetric.max_latency(name: str, nanos: u64) -> NamedDistributedMetric {
+    NamedDistributedMetric { name: name.clone(), value: .MaxLatency(MaxLatencyMetric.from_nanos(nanos)) }
+}
+
+pub fn NamedDistributedMetric.with_label(move m: NamedDistributedMetric, name: str, value: str) -> NamedDistributedMetric {
+    m.labels.push(MetricLabel { name: name.clone(), value: value.clone() })
+    move m
+}
+
+pub fn NamedDistributedMetric.display(m: NamedDistributedMetric) -> str {
+    let out = m.name.clone()
+    if !m.labels.is_empty() {
+        out.push("{")
+        for i in 0..m.labels.len() {
+            if i > 0 { out.push(", ") }
+            out.push("${m.labels[i].name}=${m.labels[i].value}")
+        }
+        out.push("}")
+    }
+    out.push("=")
+    out.push(m.value.display())
+    out
+}
+
+impl std.Show for NamedDistributedMetric {
+    fn show(m: NamedDistributedMetric, mut out: str) {
+        out.push(m.display())
+    }
+}

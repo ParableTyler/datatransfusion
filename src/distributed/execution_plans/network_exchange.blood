@@ -1,0 +1,1840 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0:
+//   src/stage.rs
+//   src/execution_plans/network_coalesce.rs
+//   src/execution_plans/network_shuffle.rs
+//   src/execution_plans/network_broadcast.rs
+//   src/execution_plans/broadcast.rs
+//   src/codec/distributed_codec.rs & src/codec/physical_plan.rs (binary codec)
+namespace datatransfusion
+
+/// Default salt mixed into hash keys during TwoPhase shuffle routing.
+pub const PRODUCER_SALT_DEFAULT: u64 = 0x517cc1b727220a95u64
+
+priv const NETEX_NODE_MAGIC: str = "DTEN\x01"
+priv const NETEX_STAGE_MAGIC: str = "DTES\x01"
+priv const NETEX_GRAPH_MAGIC: str = "DTG\x01\x01"
+priv const NETEX_MAX_CODEC_DEPTH: u64 = 256u64
+
+priv const NETEX_LTCORNER: str = "┌"
+priv const NETEX_LDCORNER: str = "└"
+priv const NETEX_VERTICAL: str = "│"
+priv const NETEX_HORIZONTAL: str = "─"
+
+/// Execution mode for `ExecNode.Aggregate`, matching DataFusion's `AggregateMode`.
+@derive(Copy, Eq, Show)
+pub enum AggregateNodeMode {
+    Partial
+    Final
+    FinalPartitioned
+    Single
+    SinglePartitioned
+}
+
+/// Partitioning mode for `ExecNode.HashJoin`, matching DataFusion's `PartitionMode`.
+@derive(Copy, Eq, Show)
+pub enum JoinPartitionMode {
+    Partitioned
+    CollectLeft
+}
+
+/// Logical join semantics for `ExecNode.HashJoin`, matching DataFusion's `JoinType`.
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    Inner
+    Left
+    Right
+    Full
+    LeftSemi
+    RightSemi
+    LeftAnti
+    RightAnti
+    LeftMark
+    RightMark
+}
+
+/// Routing strategy between producer and consumer stages for `NetworkShuffleExec`.
+@derive(Copy, Eq, Show)
+pub enum ShuffleMode {
+    Direct
+    TwoPhase { salt: u64 }
+}
+
+/// Contiguous slice of producer tasks assigned to one consumer task in `NetworkCoalesceExec`.
+@derive(Copy, Eq, Show)
+pub struct CoalesceTaskGroup {
+    pub start_task: u64
+    pub len: u64
+    pub max_len: u64
+}
+
+/// Compute the contiguous group of upstream tasks read by consumer `task_index` of `task_count`.
+/// Port of `network_coalesce.rs::task_group`.
+pub fn coalesce_task_group(input_task_count: u64, task_index: u64, task_count: u64) -> CoalesceTaskGroup {
+    if task_count == 0 {
+        return CoalesceTaskGroup { start_task: 0, len: 0, max_len: 0 }
+    }
+    let base_tasks_per_group = input_task_count / task_count
+    let groups_with_extra_task = input_task_count % task_count
+    let extra: u64 = if task_index < groups_with_extra_task { 1 } else { 0 }
+    let len = base_tasks_per_group + extra
+    let start_task = task_index * base_tasks_per_group + std.num.min(task_index, groups_with_extra_task)
+    let max_len = base_tasks_per_group + (if groups_with_extra_task > 0 { 1 } else { 0 })
+    CoalesceTaskGroup { start_task, len, max_len }
+}
+
+/// Producer-side broadcast operator replicating `N` input partitions across `M` consumer tasks
+/// (`N * M` virtual output partitions). Port of `execution_plans/broadcast.rs`.
+pub struct BroadcastExec {
+    pub input: Box<ExecNode>
+    pub consumer_task_count: u64
+    pub properties: PlanProperties
+}
+
+/// Network boundary coalescing partitions from upstream stage tasks into consumer tasks.
+/// Port of `execution_plans/network_coalesce.rs`.
+pub struct NetworkCoalesceExec {
+    pub properties: PlanProperties
+    pub input_stage: Box<ExecutionStage>
+    pub consumer_tasks: u64 = 1
+}
+
+/// Network boundary hash-shuffling partitions from upstream stage tasks across consumer tasks.
+/// Port of `execution_plans/network_shuffle.rs`.
+pub struct NetworkShuffleExec {
+    pub properties: PlanProperties
+    pub producer_partition_count: u64
+    pub hash_keys: Vec<str>
+    pub input_stage: Box<ExecutionStage>
+    pub mode: ShuffleMode = .Direct
+}
+
+/// Network boundary broadcasting build-side streams from upstream `BroadcastExec` tasks to every
+/// consumer task. Port of `execution_plans/network_broadcast.rs`.
+pub struct NetworkBroadcastExec {
+    pub properties: PlanProperties
+    pub input_stage: Box<ExecutionStage>
+}
+
+/// A unit of isolation for a physical execution plan subtree executed across a network boundary.
+/// Port of `stage.rs` (`Stage` / `LocalStage` / `RemoteStage`).
+pub struct ExecutionStage {
+    pub query_id: u64 = 0
+    pub num: u64 = 0
+    pub plan: Box<ExecNode>
+    pub task_count: u64 = 1
+    pub workers: Vec<str> = []
+    pub input_stages: Vec<u64> = []
+}
+
+/// Indexed collection of stages forming a distributed execution DAG.
+pub struct StageGraph {
+    pub query_id: u64 = 0
+    pub root_stage: u64 = 0
+    pub stages: Vec<ExecutionStage> = []
+}
+
+/// General composable physical execution plan tree node.
+pub enum ExecNode {
+    ParquetScan {
+        name: str
+        properties: PlanProperties
+        desired_tasks: TaskCountAnnotation
+    }
+    Filter {
+        input: Box<ExecNode>
+        predicate_desc: str
+    }
+    Projection {
+        input: Box<ExecNode>
+        properties: PlanProperties
+    }
+    Aggregate {
+        mode: AggregateNodeMode
+        input: Box<ExecNode>
+        properties: PlanProperties
+    }
+    Sort {
+        input: Box<ExecNode>
+        fetch: Option<u64>
+        preserve_partitioning: bool
+        ordering: Vec<SortKey>
+    }
+    SortPreservingMerge {
+        input: Box<ExecNode>
+        fetch: Option<u64>
+        ordering: Vec<SortKey>
+    }
+    CoalescePartitions {
+        input: Box<ExecNode>
+        fetch: Option<u64>
+    }
+    Repartition {
+        input: Box<ExecNode>
+        partition_count: u64
+        hash_keys: Vec<str>
+    }
+    GlobalLimit {
+        input: Box<ExecNode>
+        skip: u64
+        fetch: Option<u64>
+    }
+    LocalLimit {
+        input: Box<ExecNode>
+        fetch: u64
+    }
+    HashJoin {
+        left: Box<ExecNode>
+        right: Box<ExecNode>
+        mode: JoinPartitionMode
+        properties: PlanProperties
+        join_type: JoinKind = .Inner
+        null_aware: bool = false
+    }
+    Union {
+        inputs: Vec<ExecNode>
+        properties: PlanProperties
+        task_idx_map: Vec<Vec<ChildTask>> = []
+    }
+    NetworkCoalesce(NetworkCoalesceExec)
+    NetworkShuffle(NetworkShuffleExec)
+    NetworkBroadcast(NetworkBroadcastExec)
+    Broadcast(BroadcastExec)
+    CustomExtension {
+        tag: str
+        payload: Vec<u8>
+        children: Vec<ExecNode>
+        properties: PlanProperties
+    }
+}
+
+priv fn netex_div_ceil(a: u64, b: u64) -> u64 {
+    if a == 0 { return 0 }
+    (a - 1) / b + 1
+}
+
+priv fn netex_checked_mul(a: u64, b: u64, context: str) -> u64 fails { QueryError } {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b {
+        fail QueryError { message: "$context partition count overflow ($a * $b)" }
+    }
+    a * b
+}
+
+priv fn netex_props_eq(a: PlanProperties, b: PlanProperties) -> bool {
+    a.schema == b.schema && a.partition_count == b.partition_count && a.output_ordering == b.output_ordering
+}
+
+priv fn netex_task_ann_eq(a: TaskCountAnnotation, b: TaskCountAnnotation) -> bool {
+    std.f64.to_bits(a.get_soft()) == std.f64.to_bits(b.get_soft()) &&
+        a.get_exact() == b.get_exact() &&
+        a.get_min() == b.get_min() &&
+        a.get_max() == b.get_max()
+}
+
+/// Structural equality comparison for `ExecutionStage` trees.
+pub fn execution_stage_eq(a: ExecutionStage, b: ExecutionStage) -> bool {
+    a.query_id == b.query_id &&
+        a.num == b.num &&
+        a.task_count == b.task_count &&
+        a.workers == b.workers &&
+        a.input_stages == b.input_stages &&
+        exec_node_eq(a.plan.view(), b.plan.view())
+}
+
+/// Structural equality comparison for `ExecNode` trees (including nested stages and custom extensions).
+pub fn exec_node_eq(a: ExecNode, b: ExecNode) -> bool {
+    match (a, b) {
+        (.ParquetScan { name: na, properties: pa, desired_tasks: da },
+         .ParquetScan { name: nb, properties: pb, desired_tasks: db }) => {
+            na == nb && netex_props_eq(pa, pb) && netex_task_ann_eq(da, db)
+        }
+        (.Filter { input: ia, predicate_desc: pa }, .Filter { input: ib, predicate_desc: pb }) => {
+            pa == pb && exec_node_eq(ia.view(), ib.view())
+        }
+        (.Projection { input: ia, properties: pa }, .Projection { input: ib, properties: pb }) => {
+            netex_props_eq(pa, pb) && exec_node_eq(ia.view(), ib.view())
+        }
+        (.Aggregate { mode: ma, input: ia, properties: pa },
+         .Aggregate { mode: mb, input: ib, properties: pb }) => {
+            ma == mb && netex_props_eq(pa, pb) && exec_node_eq(ia.view(), ib.view())
+        }
+        (.Sort { input: ia, fetch: fa, preserve_partitioning: ppa, ordering: oa },
+         .Sort { input: ib, fetch: fb, preserve_partitioning: ppb, ordering: ob }) => {
+            fa == fb && ppa == ppb && oa == ob && exec_node_eq(ia.view(), ib.view())
+        }
+        (.SortPreservingMerge { input: ia, fetch: fa, ordering: oa },
+         .SortPreservingMerge { input: ib, fetch: fb, ordering: ob }) => {
+            fa == fb && oa == ob && exec_node_eq(ia.view(), ib.view())
+        }
+        (.CoalescePartitions { input: ia, fetch: fa }, .CoalescePartitions { input: ib, fetch: fb }) => {
+            fa == fb && exec_node_eq(ia.view(), ib.view())
+        }
+        (.Repartition { input: ia, partition_count: pa, hash_keys: ka },
+         .Repartition { input: ib, partition_count: pb, hash_keys: kb }) => {
+            pa == pb && ka == kb && exec_node_eq(ia.view(), ib.view())
+        }
+        (.GlobalLimit { input: ia, skip: sa, fetch: fa },
+         .GlobalLimit { input: ib, skip: sb, fetch: fb }) => {
+            sa == sb && fa == fb && exec_node_eq(ia.view(), ib.view())
+        }
+        (.LocalLimit { input: ia, fetch: fa }, .LocalLimit { input: ib, fetch: fb }) => {
+            fa == fb && exec_node_eq(ia.view(), ib.view())
+        }
+        (.HashJoin { left: la, right: ra, mode: ma, properties: pa, join_type: ja, null_aware: na },
+         .HashJoin { left: lb, right: rb, mode: mb, properties: pb, join_type: jb, null_aware: nb }) => {
+            ma == mb && ja == jb && na == nb && netex_props_eq(pa, pb) &&
+                exec_node_eq(la.view(), lb.view()) && exec_node_eq(ra.view(), rb.view())
+        }
+        (.Union { inputs: ia, properties: pa, task_idx_map: ma },
+         .Union { inputs: ib, properties: pb, task_idx_map: mb }) => {
+            if !netex_props_eq(pa, pb) || ma != mb || ia.len() != ib.len() { return false }
+            for i in 0..ia.len() {
+                if !exec_node_eq(ia[i], ib[i]) { return false }
+            }
+            true
+        }
+        (.NetworkCoalesce(na), .NetworkCoalesce(nb)) => {
+            na.consumer_tasks == nb.consumer_tasks &&
+                netex_props_eq(na.properties, nb.properties) &&
+                execution_stage_eq(na.input_stage.view(), nb.input_stage.view())
+        }
+        (.NetworkShuffle(na), .NetworkShuffle(nb)) => {
+            na.producer_partition_count == nb.producer_partition_count &&
+                na.hash_keys == nb.hash_keys &&
+                na.mode == nb.mode &&
+                netex_props_eq(na.properties, nb.properties) &&
+                execution_stage_eq(na.input_stage.view(), nb.input_stage.view())
+        }
+        (.NetworkBroadcast(na), .NetworkBroadcast(nb)) => {
+            netex_props_eq(na.properties, nb.properties) &&
+                execution_stage_eq(na.input_stage.view(), nb.input_stage.view())
+        }
+        (.Broadcast(ba), .Broadcast(bb)) => {
+            ba.consumer_task_count == bb.consumer_task_count &&
+                netex_props_eq(ba.properties, bb.properties) &&
+                exec_node_eq(ba.input.view(), bb.input.view())
+        }
+        (.CustomExtension { tag: ta, payload: pa, children: ca, properties: pra },
+         .CustomExtension { tag: tb, payload: pb, children: cb, properties: prb }) => {
+            if ta != tb || pa != pb || !netex_props_eq(pra, prb) || ca.len() != cb.len() { return false }
+            for i in 0..ca.len() {
+                if !exec_node_eq(ca[i], cb[i]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Compute `PlanProperties` for any `ExecNode`.
+pub fn ExecNode.properties(node: ExecNode) -> PlanProperties {
+    match node {
+        .ParquetScan { properties, .. } => properties.clone()
+        .Filter { input, .. } => input.view().properties()
+        .Projection { properties, .. } => properties.clone()
+        .Aggregate { properties, .. } => properties.clone()
+        .Sort { input, preserve_partitioning, ordering, .. } => {
+            let p = input.view().properties()
+            PlanProperties {
+                schema: move p.schema,
+                partition_count: if preserve_partitioning { p.partition_count } else { 1 },
+                output_ordering: ordering.clone()
+            }
+        }
+        .SortPreservingMerge { input, ordering, .. } => {
+            let p = input.view().properties()
+            PlanProperties { schema: move p.schema, partition_count: 1, output_ordering: ordering.clone() }
+        }
+        .CoalescePartitions { input, .. } => {
+            let p = input.view().properties()
+            let ordering = if p.partition_count <= 1 { move p.output_ordering } else { [] }
+            PlanProperties { schema: move p.schema, partition_count: 1, output_ordering: move ordering }
+        }
+        .Repartition { input, partition_count, .. } => {
+            let p = input.view().properties()
+            PlanProperties { schema: move p.schema, partition_count, output_ordering: move p.output_ordering }
+        }
+        .GlobalLimit { input, .. } => input.view().properties()
+        .LocalLimit { input, .. } => input.view().properties()
+        .HashJoin { properties, .. } => properties.clone()
+        .Union { properties, .. } => properties.clone()
+        .NetworkCoalesce(nc) => nc.properties.clone()
+        .NetworkShuffle(ns) => ns.properties.clone()
+        .NetworkBroadcast(nb) => nb.properties.clone()
+        .Broadcast(b) => b.properties.clone()
+        .CustomExtension { properties, .. } => properties.clone()
+    }
+}
+
+/// Return true if `node` is a network stage boundary (`NetworkCoalesce`, `NetworkShuffle`, or
+/// `NetworkBroadcast`). Port of `NetworkBoundaryExt::is_network_boundary`.
+pub fn ExecNode.is_network_boundary(node: ExecNode) -> bool {
+    match node {
+        .NetworkCoalesce(_) | .NetworkShuffle(_) | .NetworkBroadcast(_) => true
+        _ => false
+    }
+}
+
+/// Operator name matching DataFusion's `ExecutionPlan::name`.
+pub fn ExecNode.name(node: ExecNode) -> str {
+    match node {
+        .ParquetScan { .. } => "ParquetScanExec"
+        .Filter { .. } => "FilterExec"
+        .Projection { .. } => "ProjectionExec"
+        .Aggregate { .. } => "AggregateExec"
+        .Sort { .. } => "SortExec"
+        .SortPreservingMerge { .. } => "SortPreservingMergeExec"
+        .CoalescePartitions { .. } => "CoalescePartitionsExec"
+        .Repartition { .. } => "RepartitionExec"
+        .GlobalLimit { .. } => "GlobalLimitExec"
+        .LocalLimit { .. } => "LocalLimitExec"
+        .HashJoin { .. } => "HashJoinExec"
+        .Union { task_idx_map, .. } => {
+            if task_idx_map.is_empty() { "UnionExec" } else { "DistributedUnionExec" }
+        }
+        .NetworkCoalesce(_) => "NetworkCoalesceExec"
+        .NetworkShuffle(_) => "NetworkShuffleExec"
+        .NetworkBroadcast(_) => "NetworkBroadcastExec"
+        .Broadcast(_) => "BroadcastExec"
+        .CustomExtension { .. } => "CustomExtensionExec"
+    }
+}
+
+/// Return the fetch limit carried directly by `node`, if any.
+pub fn ExecNode.fetch(node: ExecNode) -> Option<u64> {
+    match node {
+        .Sort { fetch, .. } => fetch
+        .SortPreservingMerge { fetch, .. } => fetch
+        .CoalescePartitions { fetch, .. } => fetch
+        .GlobalLimit { fetch, .. } => fetch
+        .LocalLimit { fetch, .. } => .Some(fetch)
+        _ => .None
+    }
+}
+
+/// Whether `node`'s output partitioning is hash-partitioned across consumer tasks (matching
+/// `stage.rs::stage_partition_count`).
+pub fn ExecNode.is_hash_partitioned(node: ExecNode) -> bool {
+    match node {
+        .Repartition { hash_keys, .. } => !hash_keys.is_empty()
+        .NetworkShuffle(ns) => ns.mode == .Direct
+        .Filter { input, .. } => input.view().is_hash_partitioned()
+        .Projection { input, .. } => input.view().is_hash_partitioned()
+        .LocalLimit { input, .. } => input.view().is_hash_partitioned()
+        .Sort { input, preserve_partitioning, .. } => {
+            if preserve_partitioning { input.view().is_hash_partitioned() } else { false }
+        }
+        .Aggregate { mode, input, .. } => {
+            match mode {
+                .FinalPartitioned | .SinglePartitioned => input.view().is_hash_partitioned()
+                _ => false
+            }
+        }
+        .HashJoin { left, right, mode, .. } => {
+            mode == .Partitioned && (left.view().is_hash_partitioned() || right.view().is_hash_partitioned())
+        }
+        _ => false
+    }
+}
+
+// ── BroadcastExec ────────────────────────────────────────────────────────────
+
+/// Create a producer-side `BroadcastExec` exposing `input_partitions * consumer_task_count`
+/// virtual output partitions. Port of `BroadcastExec::new`.
+pub fn BroadcastExec.try_new(move input: ExecNode, consumer_task_count: u64)
+    -> BroadcastExec fails { QueryError } {
+    if consumer_task_count == 0 {
+        fail QueryError { message: "BroadcastExec consumer_task_count must be nonzero" }
+    }
+    let input_props = input.properties()
+    if input_props.partition_count == 0 {
+        fail QueryError { message: "BroadcastExec input must have at least 1 partition" }
+    }
+    let output_partitions = netex_checked_mul(input_props.partition_count, consumer_task_count, "BroadcastExec")?
+    let properties = PlanProperties {
+        schema: move input_props.schema,
+        partition_count: output_partitions,
+        output_ordering: move input_props.output_ordering
+    }
+    BroadcastExec { input: Box.new(move input), consumer_task_count, properties }
+}
+
+pub fn BroadcastExec.input(exec: BroadcastExec) -> view ExecNode from { exec } {
+    exec.input.view()
+}
+
+pub fn BroadcastExec.input_partition_count(exec: BroadcastExec) -> u64 {
+    exec.input.view().properties().partition_count
+}
+
+pub fn BroadcastExec.consumer_task_count(exec: BroadcastExec) -> u64 {
+    exec.consumer_task_count
+}
+
+pub fn BroadcastExec.properties(exec: BroadcastExec) -> view PlanProperties from { exec } {
+    exec.properties
+}
+
+/// Update `consumer_task_count` and recompute virtual output partitions.
+pub fn BroadcastExec.with_consumer_task_count(move exec: BroadcastExec, consumer_task_count: u64)
+    -> BroadcastExec fails { QueryError } {
+    let inner = exec.input.take()
+    BroadcastExec.try_new(move inner, consumer_task_count)?
+}
+
+/// Map a virtual broadcast partition index to `(consumer_task, real_partition)`.
+/// Port of `BroadcastExec::execute` modulo mapping (`broadcast.rs` lines 186-187).
+pub fn BroadcastExec.map_partition(exec: BroadcastExec, virtual_partition: u64)
+    -> (u64, u64) fails { QueryError } {
+    let total = exec.properties.partition_count
+    if virtual_partition >= total {
+        fail QueryError { message: "BroadcastExec virtual partition $virtual_partition out of range (total=$total)" }
+    }
+    let input_partitions = exec.input_partition_count()
+    let consumer_task = virtual_partition / input_partitions
+    let real_partition = virtual_partition % input_partitions
+    (consumer_task, real_partition)
+}
+
+// ── NetworkCoalesceExec ──────────────────────────────────────────────────────
+
+priv fn netex_apply_fetch_to_node(move node: ExecNode, fetch: u64) -> ExecNode {
+    if node.fetch() is .Some(existing) && existing <= fetch {
+        return node
+    }
+    match move node {
+        .Sort { input, preserve_partitioning, ordering, .. } => {
+            ExecNode.Sort { input: move input, fetch: .Some(fetch), preserve_partitioning, ordering: move ordering }
+        }
+        .SortPreservingMerge { input, ordering, .. } => {
+            ExecNode.SortPreservingMerge { input: move input, fetch: .Some(fetch), ordering: move ordering }
+        }
+        .CoalescePartitions { input, .. } => {
+            ExecNode.CoalescePartitions { input: move input, fetch: .Some(fetch) }
+        }
+        .LocalLimit { input, fetch: old } => {
+            ExecNode.LocalLimit { input: move input, fetch: std.num.min(old, fetch) }
+        }
+        other => ExecNode.LocalLimit { input: Box.new(move other), fetch }
+    }
+}
+
+/// Apply `fetch` to `plan`, looking through a row-count-preserving `Projection`.
+/// Port of `network_coalesce.rs::apply_fetch_through_projection`.
+priv fn netex_apply_fetch_through_projection(move plan: ExecNode, fetch: u64) -> ExecNode {
+    match move plan {
+        .Projection { input, properties } => {
+            let child = input.take()
+            if child.fetch() is .Some(existing) && existing <= fetch {
+                return ExecNode.Projection { input: Box.new(move child), properties: move properties }
+            }
+            let limited = netex_apply_fetch_to_node(move child, fetch)
+            ExecNode.Projection { input: Box.new(move limited), properties: move properties }
+        }
+        other => netex_apply_fetch_to_node(move other, fetch)
+    }
+}
+
+/// Construct a `NetworkCoalesceExec` from an already-formed `ExecutionStage`.
+/// Port of `NetworkCoalesceExec::try_from_stage`.
+pub fn NetworkCoalesceExec.try_from_stage(move input_stage: ExecutionStage, consumer_tasks: u64)
+    -> NetworkCoalesceExec fails { QueryError } {
+    if consumer_tasks == 0 {
+        fail QueryError { message: "The `consumer_tasks` input of a NetworkCoalesceExec must not be 0" }
+    }
+    if input_stage.task_count == 0 {
+        fail QueryError { message: "The `producer_tasks` input of a NetworkCoalesceExec must not be 0" }
+    }
+    let input_props = input_stage.plan.view().properties()
+    if input_props.partition_count == 0 {
+        fail QueryError { message: "NetworkCoalesceExec input stage must have at least 1 partition" }
+    }
+    let max_group = std.num.max(1u64, netex_div_ceil(input_stage.task_count, consumer_tasks))
+    let out_partitions = netex_checked_mul(input_props.partition_count, max_group, "NetworkCoalesceExec")?
+    let properties = PlanProperties {
+        schema: move input_props.schema,
+        partition_count: out_partitions,
+        output_ordering: move input_props.output_ordering
+    }
+    NetworkCoalesceExec {
+        properties: move properties,
+        input_stage: Box.new(move input_stage),
+        consumer_tasks
+    }
+}
+
+/// Construct a `NetworkCoalesceExec` fed by `input` running across `producer_tasks`,
+/// consumed by `consumer_tasks` tasks. Output partitions equal `ceil(producer_tasks / consumer_tasks) * input_partitions`
+/// (i.e. `producer_tasks * input_partitions` when `consumer_tasks == 1`).
+/// Port of `NetworkCoalesceExec::try_new`.
+pub fn NetworkCoalesceExec.try_new(move input: ExecNode, producer_tasks: u64, consumer_tasks: u64 = 1)
+    -> NetworkCoalesceExec fails { QueryError } {
+    let input_stages = netex_find_input_stage_nums(input)
+    let stage = ExecutionStage {
+        query_id: 0,
+        num: 0,
+        plan: Box.new(move input),
+        task_count: producer_tasks,
+        workers: [],
+        input_stages: move input_stages
+    }
+    NetworkCoalesceExec.try_from_stage(move stage, consumer_tasks)?
+}
+
+pub fn NetworkCoalesceExec.input_stage(exec: NetworkCoalesceExec) -> view ExecutionStage from { exec } {
+    exec.input_stage.view()
+}
+
+pub fn NetworkCoalesceExec.input_tasks(exec: NetworkCoalesceExec) -> u64 {
+    exec.input_stage.view().task_count
+}
+
+pub fn NetworkCoalesceExec.properties(exec: NetworkCoalesceExec) -> view PlanProperties from { exec } {
+    exec.properties
+}
+
+/// Replace `input_stage` and rescale output partition count accordingly.
+/// Port of `<NetworkCoalesceExec as NetworkBoundary>::with_input_stage`.
+pub fn NetworkCoalesceExec.with_input_stage(move exec: NetworkCoalesceExec, move input_stage: ExecutionStage)
+    -> NetworkCoalesceExec fails { QueryError } {
+    NetworkCoalesceExec.try_from_stage(move input_stage, exec.consumer_tasks)?
+}
+
+/// Push a `fetch` bound down into the input stage of this `NetworkCoalesceExec`, looking through a
+/// row-count-preserving `Projection` and avoiding redundant `LocalLimit` wrappers.
+/// Port of `NetworkCoalesceExec::with_fetch_on_input_stage`.
+pub fn NetworkCoalesceExec.with_fetch(move exec: NetworkCoalesceExec, fetch: u64)
+    -> NetworkCoalesceExec fails { QueryError } {
+    let stage = exec.input_stage.take()
+    if !stage.workers.is_empty() {
+        return NetworkCoalesceExec {
+            properties: move exec.properties,
+            input_stage: Box.new(move stage),
+            consumer_tasks: exec.consumer_tasks
+        }
+    }
+    let inner_plan = stage.plan.take()
+    let limited_plan = netex_apply_fetch_through_projection(move inner_plan, fetch)
+    let new_stage = ExecutionStage {
+        query_id: stage.query_id,
+        num: stage.num,
+        plan: Box.new(move limited_plan),
+        task_count: stage.task_count,
+        workers: move stage.workers,
+        input_stages: move stage.input_stages
+    }
+    NetworkCoalesceExec.try_from_stage(move new_stage, exec.consumer_tasks)?
+}
+
+// ── NetworkShuffleExec ───────────────────────────────────────────────────────
+
+/// Construct a `NetworkShuffleExec` from an already-formed `ExecutionStage` whose root is a hash
+/// `Repartition`. Port of `NetworkShuffleExec::from_stage`.
+pub fn NetworkShuffleExec.from_stage(move input_stage: ExecutionStage)
+    -> NetworkShuffleExec fails { QueryError } {
+    if input_stage.task_count == 0 {
+        fail QueryError { message: "The `producer_tasks` input of a NetworkShuffleExec must not be 0" }
+    }
+    let output_partitions: u64 = 0
+    let hash_keys: Vec<str> = []
+    match input_stage.plan.view() {
+        .Repartition { partition_count, hash_keys: keys, .. } => {
+            if keys.is_empty() {
+                fail QueryError { message: "The input of a NetworkShuffleExec must be hash partitioned" }
+            }
+            if partition_count == 0 {
+                fail QueryError { message: "NetworkShuffleExec output_partitions must be nonzero" }
+            }
+            output_partitions = partition_count
+            hash_keys = keys.clone()
+        }
+        _ => fail QueryError { message: "The input of a NetworkShuffleExec can only be a RepartitionExec" }
+    }
+    let input_props = input_stage.plan.view().properties()
+    let properties = PlanProperties {
+        schema: move input_props.schema,
+        partition_count: output_partitions,
+        output_ordering: move input_props.output_ordering
+    }
+    NetworkShuffleExec {
+        properties: move properties,
+        producer_partition_count: output_partitions,
+        hash_keys: move hash_keys,
+        input_stage: Box.new(move input_stage),
+        mode: .Direct
+    }
+}
+
+/// Construct a `NetworkShuffleExec` fed by a hash `Repartition` node running in `producer_tasks`
+/// tasks, preserving `output_partitions` shared across consumer tasks.
+/// Port of `NetworkShuffleExec::try_new`.
+pub fn NetworkShuffleExec.try_new(move input: ExecNode, producer_tasks: u64)
+    -> NetworkShuffleExec fails { QueryError } {
+    let input_stages = netex_find_input_stage_nums(input)
+    let stage = ExecutionStage {
+        query_id: 0,
+        num: 0,
+        plan: Box.new(move input),
+        task_count: producer_tasks,
+        workers: [],
+        input_stages: move input_stages
+    }
+    NetworkShuffleExec.from_stage(move stage)?
+}
+
+pub fn NetworkShuffleExec.input_stage(exec: NetworkShuffleExec) -> view ExecutionStage from { exec } {
+    exec.input_stage.view()
+}
+
+pub fn NetworkShuffleExec.input_tasks(exec: NetworkShuffleExec) -> u64 {
+    exec.input_stage.view().task_count
+}
+
+pub fn NetworkShuffleExec.output_partitions(exec: NetworkShuffleExec) -> u64 {
+    exec.producer_partition_count
+}
+
+pub fn NetworkShuffleExec.properties(exec: NetworkShuffleExec) -> view PlanProperties from { exec } {
+    exec.properties
+}
+
+/// Switch this shuffle to `ShuffleMode.TwoPhase` with `salt`. Advertised `properties.partition_count`
+/// becomes `input_tasks`, while `producer_partition_count` retains the consumer's target partition count.
+/// Port of `NetworkShuffleExec::to_two_phase_salted`.
+pub fn NetworkShuffleExec.to_two_phase_salted(move exec: NetworkShuffleExec, salt: u64 = PRODUCER_SALT_DEFAULT)
+    -> NetworkShuffleExec {
+    let input_tasks = exec.input_stage.view().task_count
+    let properties = PlanProperties {
+        schema: move exec.properties.schema,
+        partition_count: input_tasks,
+        output_ordering: move exec.properties.output_ordering
+    }
+    NetworkShuffleExec {
+        properties: move properties,
+        producer_partition_count: exec.producer_partition_count,
+        hash_keys: move exec.hash_keys,
+        input_stage: move exec.input_stage,
+        mode: .TwoPhase { salt }
+    }
+}
+
+/// Scale the upstream stage's task count to `new_input_tasks` while preserving `output_partitions`
+/// in `Direct` mode (or updating the per-producer stream count in `TwoPhase` mode).
+pub fn NetworkShuffleExec.scale_up_input_tasks(move exec: NetworkShuffleExec, new_input_tasks: u64)
+    -> NetworkShuffleExec fails { QueryError } {
+    if new_input_tasks == 0 {
+        fail QueryError { message: "NetworkShuffleExec input_tasks must be nonzero" }
+    }
+    let stage = exec.input_stage.take()
+    let updated_stage = ExecutionStage {
+        query_id: stage.query_id,
+        num: stage.num,
+        plan: move stage.plan,
+        task_count: new_input_tasks,
+        workers: move stage.workers,
+        input_stages: move stage.input_stages
+    }
+    let out_parts = match exec.mode {
+        .Direct => exec.producer_partition_count
+        .TwoPhase { .. } => new_input_tasks
+    }
+    let properties = PlanProperties {
+        schema: move exec.properties.schema,
+        partition_count: out_parts,
+        output_ordering: move exec.properties.output_ordering
+    }
+    NetworkShuffleExec {
+        properties: move properties,
+        producer_partition_count: exec.producer_partition_count,
+        hash_keys: move exec.hash_keys,
+        input_stage: Box.new(move updated_stage),
+        mode: exec.mode
+    }
+}
+
+/// Scale the producer stage's head `Repartition` partition count for `consumer_tasks` consumers:
+/// `output_partitions * consumer_tasks` in `Direct` mode, or `consumer_tasks` in `TwoPhase` mode.
+/// Port of `NetworkShuffleExec::producer_head` + `ProducerHead::insert`.
+pub fn NetworkShuffleExec.scale_producer_partitions(move exec: NetworkShuffleExec, consumer_tasks: u64)
+    -> NetworkShuffleExec fails { QueryError } {
+    if consumer_tasks == 0 {
+        fail QueryError { message: "NetworkShuffleExec consumer_tasks must be nonzero" }
+    }
+    let stage = exec.input_stage.take()
+    let target_partitions = match exec.mode {
+        .Direct => netex_checked_mul(exec.producer_partition_count, consumer_tasks, "NetworkShuffleExec")?
+        .TwoPhase { .. } => consumer_tasks
+    }
+    let old_plan = stage.plan.take()
+    let new_plan = match move old_plan {
+        .Repartition { input, hash_keys, .. } => {
+            ExecNode.Repartition {
+                input: move input,
+                partition_count: target_partitions,
+                hash_keys: move hash_keys
+            }
+        }
+        other => {
+            ExecNode.Repartition {
+                input: Box.new(move other),
+                partition_count: target_partitions,
+                hash_keys: exec.hash_keys.clone()
+            }
+        }
+    }
+    let new_stage = ExecutionStage {
+        query_id: stage.query_id,
+        num: stage.num,
+        plan: Box.new(move new_plan),
+        task_count: stage.task_count,
+        workers: move stage.workers,
+        input_stages: move stage.input_stages
+    }
+    NetworkShuffleExec {
+        properties: move exec.properties,
+        producer_partition_count: exec.producer_partition_count,
+        hash_keys: move exec.hash_keys,
+        input_stage: Box.new(move new_stage),
+        mode: exec.mode
+    }
+}
+
+/// Replace `input_stage` on this `NetworkShuffleExec`.
+/// Port of `<NetworkShuffleExec as NetworkBoundary>::with_input_stage`.
+pub fn NetworkShuffleExec.with_input_stage(move exec: NetworkShuffleExec, move input_stage: ExecutionStage)
+    -> NetworkShuffleExec fails { QueryError } {
+    if input_stage.task_count == 0 {
+        fail QueryError { message: "NetworkShuffleExec input_stage task_count must be nonzero" }
+    }
+    let out_parts = match exec.mode {
+        .Direct => exec.producer_partition_count
+        .TwoPhase { .. } => input_stage.task_count
+    }
+    let properties = PlanProperties {
+        schema: move exec.properties.schema,
+        partition_count: out_parts,
+        output_ordering: move exec.properties.output_ordering
+    }
+    NetworkShuffleExec {
+        properties: move properties,
+        producer_partition_count: exec.producer_partition_count,
+        hash_keys: move exec.hash_keys,
+        input_stage: Box.new(move input_stage),
+        mode: exec.mode
+    }
+}
+
+// ── NetworkBroadcastExec ─────────────────────────────────────────────────────
+
+/// Construct a `NetworkBroadcastExec` from an `ExecutionStage` headed by `BroadcastExec`.
+/// Preserves the per-consumer broadcast stream count (`BroadcastExec.input_partition_count`).
+/// Port of `NetworkBroadcastExec::from_stage`.
+pub fn NetworkBroadcastExec.from_stage(move input_stage: ExecutionStage)
+    -> NetworkBroadcastExec fails { QueryError } {
+    if input_stage.task_count == 0 {
+        fail QueryError { message: "The `producer_tasks` input of a NetworkBroadcastExec must not be 0" }
+    }
+    let per_consumer_partitions: u64 = 0
+    let schema = arrow.Schema.new([])
+    let ordering: Vec<SortKey> = []
+    match input_stage.plan.view() {
+        .Broadcast(b) => {
+            per_consumer_partitions = b.input_partition_count()
+            schema = b.properties.schema.clone()
+            ordering = b.properties.output_ordering.clone()
+        }
+        _ => fail QueryError { message: "The input of a NetworkBroadcastExec can only be a BroadcastExec" }
+    }
+    if per_consumer_partitions == 0 {
+        fail QueryError { message: "NetworkBroadcastExec per-consumer partition count must be nonzero" }
+    }
+    let properties = PlanProperties {
+        schema: move schema,
+        partition_count: per_consumer_partitions,
+        output_ordering: move ordering
+    }
+    NetworkBroadcastExec { properties: move properties, input_stage: Box.new(move input_stage) }
+}
+
+/// Construct a `NetworkBroadcastExec` fed by a `BroadcastExec` running in `producer_tasks` tasks.
+/// Port of `NetworkBroadcastExec::try_new`.
+pub fn NetworkBroadcastExec.try_new(move input: ExecNode, producer_tasks: u64)
+    -> NetworkBroadcastExec fails { QueryError } {
+    let input_stages = netex_find_input_stage_nums(input)
+    let stage = ExecutionStage {
+        query_id: 0,
+        num: 0,
+        plan: Box.new(move input),
+        task_count: producer_tasks,
+        workers: [],
+        input_stages: move input_stages
+    }
+    NetworkBroadcastExec.from_stage(move stage)?
+}
+
+pub fn NetworkBroadcastExec.input_stage(exec: NetworkBroadcastExec) -> view ExecutionStage from { exec } {
+    exec.input_stage.view()
+}
+
+pub fn NetworkBroadcastExec.input_tasks(exec: NetworkBroadcastExec) -> u64 {
+    exec.input_stage.view().task_count
+}
+
+pub fn NetworkBroadcastExec.properties(exec: NetworkBroadcastExec) -> view PlanProperties from { exec } {
+    exec.properties
+}
+
+/// Scale the producer stage's `BroadcastExec` to feed `consumer_tasks` consumer tasks.
+/// Port of `NetworkBroadcastExec::producer_head` + `ProducerHead::insert`.
+pub fn NetworkBroadcastExec.scale_producer_broadcast(move exec: NetworkBroadcastExec, consumer_tasks: u64)
+    -> NetworkBroadcastExec fails { QueryError } {
+    if consumer_tasks == 0 {
+        fail QueryError { message: "NetworkBroadcastExec consumer_tasks must be nonzero" }
+    }
+    let stage = exec.input_stage.take()
+    let old_plan = stage.plan.take()
+    let new_plan = match move old_plan {
+        .Broadcast(b) => ExecNode.Broadcast(b.with_consumer_task_count(consumer_tasks)?)
+        other => ExecNode.Broadcast(BroadcastExec.try_new(move other, consumer_tasks)?)
+    }
+    let new_stage = ExecutionStage {
+        query_id: stage.query_id,
+        num: stage.num,
+        plan: Box.new(move new_plan),
+        task_count: stage.task_count,
+        workers: move stage.workers,
+        input_stages: move stage.input_stages
+    }
+    NetworkBroadcastExec.from_stage(move new_stage)?
+}
+
+/// Replace `input_stage` on this `NetworkBroadcastExec`.
+/// Port of `<NetworkBroadcastExec as NetworkBoundary>::with_input_stage`.
+pub fn NetworkBroadcastExec.with_input_stage(move exec: NetworkBroadcastExec, move input_stage: ExecutionStage)
+    -> NetworkBroadcastExec fails { QueryError } {
+    if input_stage.task_count == 0 {
+        fail QueryError { message: "NetworkBroadcastExec input_stage task_count must be nonzero" }
+    }
+    NetworkBroadcastExec { properties: move exec.properties, input_stage: Box.new(move input_stage) }
+}
+
+// ── ExecutionStage & StageGraph helpers + ASCII Display ──────────────────────
+
+/// Collect stage numbers of direct network boundaries within `node` (not crossing past boundaries).
+/// Port of `stage.rs::find_input_stages`.
+priv fn netex_collect_input_stage_nums(node: ExecNode, mut out: Vec<u64>) {
+    match node {
+        .NetworkCoalesce(nc) => out.push(nc.input_stage.view().num)
+        .NetworkShuffle(ns) => out.push(ns.input_stage.view().num)
+        .NetworkBroadcast(nb) => out.push(nb.input_stage.view().num)
+        .ParquetScan { .. } => ()
+        .Filter { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .Projection { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .Aggregate { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .Sort { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .SortPreservingMerge { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .CoalescePartitions { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .Repartition { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .GlobalLimit { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .LocalLimit { input, .. } => netex_collect_input_stage_nums(input.view(), mut out)
+        .Broadcast(b) => netex_collect_input_stage_nums(b.input.view(), mut out)
+        .HashJoin { left, right, .. } => {
+            netex_collect_input_stage_nums(left.view(), mut out)
+            netex_collect_input_stage_nums(right.view(), mut out)
+        }
+        .Union { inputs, .. } => {
+            for child in inputs { netex_collect_input_stage_nums(child, mut out) }
+        }
+        .CustomExtension { children, .. } => {
+            for child in children { netex_collect_input_stage_nums(child, mut out) }
+        }
+    }
+}
+
+priv fn netex_find_input_stage_nums(node: ExecNode) -> Vec<u64> {
+    let out: Vec<u64> = []
+    netex_collect_input_stage_nums(node, mut out)
+    out
+}
+
+/// Collect direct child `ExecutionStage`s referenced by network boundaries in `node`.
+priv fn netex_collect_child_stages(node: ExecNode, mut out: Vec<ExecutionStage>) {
+    match node {
+        .NetworkCoalesce(nc) => out.push(nc.input_stage.get())
+        .NetworkShuffle(ns) => out.push(ns.input_stage.get())
+        .NetworkBroadcast(nb) => out.push(nb.input_stage.get())
+        .ParquetScan { .. } => ()
+        .Filter { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .Projection { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .Aggregate { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .Sort { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .SortPreservingMerge { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .CoalescePartitions { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .Repartition { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .GlobalLimit { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .LocalLimit { input, .. } => netex_collect_child_stages(input.view(), mut out)
+        .Broadcast(b) => netex_collect_child_stages(b.input.view(), mut out)
+        .HashJoin { left, right, .. } => {
+            netex_collect_child_stages(left.view(), mut out)
+            netex_collect_child_stages(right.view(), mut out)
+        }
+        .Union { inputs, .. } => {
+            for child in inputs { netex_collect_child_stages(child, mut out) }
+        }
+        .CustomExtension { children, .. } => {
+            for child in children { netex_collect_child_stages(child, mut out) }
+        }
+    }
+}
+
+priv fn netex_collect_all_stages(move stage: ExecutionStage, mut seen: Set<u64>, mut out: Vec<ExecutionStage>)
+    fails { QueryError } {
+    if stage.num == 0 {
+        fail QueryError { message: "ExecutionStage num must be nonzero in StageGraph" }
+    }
+    let children: Vec<ExecutionStage> = []
+    netex_collect_child_stages(stage.plan.view(), mut children)
+    for child in move children {
+        netex_collect_all_stages(move child, mut seen, mut out)?
+    }
+    if !seen.insert(stage.num) {
+        fail QueryError { message: "duplicate stage num ${stage.num} in StageGraph" }
+    }
+    out.push(move stage)
+}
+
+/// Flatten a rooted `ExecutionStage` tree into an indexed `StageGraph` in post-order (leaf stages
+/// first, root stage last).
+pub fn StageGraph.from_root(move root: ExecutionStage) -> StageGraph fails { QueryError } {
+    let query_id = root.query_id
+    let root_stage = root.num
+    let seen = Set.new<u64>()
+    let stages: Vec<ExecutionStage> = []
+    netex_collect_all_stages(move root, mut seen, mut stages)?
+    StageGraph { query_id, root_stage, stages: move stages }
+}
+
+/// Look up a stage by its stage number.
+pub fn StageGraph.get_stage(graph: StageGraph, stage_num: u64) -> Option<view ExecutionStage> from { graph } {
+    for i in 0..graph.stages.len() {
+        if graph.stages[i].num == stage_num {
+            return .Some(graph.stages[i])
+        }
+    }
+    .None
+}
+
+priv fn netex_format_ordering(ordering: [SortKey]) -> str {
+    let parts: Vec<str> = []
+    for key in ordering {
+        let dir = if key.descending { "DESC" } else { "ASC" }
+        parts.push("@${key.index} $dir")
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn netex_format_union_map(task_idx_map: [Vec<ChildTask>]) -> str {
+    let out = ""
+    for t in 0..task_idx_map.len() {
+        out.push(" t$t:[")
+        let tasks = task_idx_map[t]
+        for i in 0..tasks.len() {
+            if i > 0 { out.push(", ") }
+            let item = tasks[i]
+            out.push("c${item.child_index}")
+            if item.context.task_count > 1 {
+                out.push("(${item.context.task_index}/${item.context.task_count})")
+            }
+        }
+        out.push("]")
+    }
+    out
+}
+
+priv fn netex_format_one_line(node: ExecNode) -> str {
+    match node {
+        .ParquetScan { name, properties, .. } => {
+            "ParquetScanExec: name=$name, partitions=${properties.partition_count}"
+        }
+        .Filter { predicate_desc, .. } => "FilterExec: $predicate_desc"
+        .Projection { properties, .. } => {
+            "ProjectionExec: columns=${properties.schema.fields.len()}, partitions=${properties.partition_count}"
+        }
+        .Aggregate { mode, properties, .. } => {
+            "AggregateExec: mode=$mode, partitions=${properties.partition_count}"
+        }
+        .Sort { fetch, preserve_partitioning, ordering, .. } => {
+            let line = "SortExec: expr=${netex_format_ordering(ordering.view_of())}, preserve_partitioning=[$preserve_partitioning]"
+            if fetch is .Some(n) { line.push(", fetch=$n") }
+            line
+        }
+        .SortPreservingMerge { fetch, ordering, .. } => {
+            let line = "SortPreservingMergeExec: ${netex_format_ordering(ordering.view_of())}"
+            if fetch is .Some(n) { line.push(", fetch=$n") }
+            line
+        }
+        .CoalescePartitions { fetch, .. } => {
+            if fetch is .Some(n) { "CoalescePartitionsExec: fetch=$n" } else { "CoalescePartitionsExec" }
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            let in_parts = input.view().properties().partition_count
+            if hash_keys.is_empty() {
+                "RepartitionExec: partitioning=RoundRobinBatch($partition_count), input_partitions=$in_parts"
+            } else {
+                let keys = std.text.join(hash_keys, ", ")
+                "RepartitionExec: partitioning=Hash([$keys], $partition_count), input_partitions=$in_parts"
+            }
+        }
+        .GlobalLimit { skip, fetch, .. } => {
+            match fetch {
+                .Some(n) => "GlobalLimitExec: skip=$skip, fetch=$n"
+                .None => "GlobalLimitExec: skip=$skip, fetch=None"
+            }
+        }
+        .LocalLimit { fetch, .. } => "LocalLimitExec: fetch=$fetch"
+        .HashJoin { mode, join_type, .. } => "HashJoinExec: mode=$mode, join_type=$join_type"
+        .Union { task_idx_map, .. } => {
+            if task_idx_map.is_empty() { "UnionExec" }
+            else { "DistributedUnionExec:${netex_format_union_map(task_idx_map.view_of())}" }
+        }
+        .NetworkCoalesce(nc) => {
+            let stage_num = nc.input_stage.view().num
+            let partitions = nc.properties.partition_count
+            let input_tasks = nc.input_stage.view().task_count
+            "[Stage $stage_num] => NetworkCoalesceExec: output_partitions=$partitions, input_tasks=$input_tasks"
+        }
+        .NetworkShuffle(ns) => {
+            let stage_num = ns.input_stage.view().num
+            let partitions = ns.properties.partition_count
+            let input_tasks = ns.input_stage.view().task_count
+            let line = "[Stage $stage_num] => NetworkShuffleExec: output_partitions=$partitions, input_tasks=$input_tasks"
+            if ns.mode is .TwoPhase { .. } { line.push(", mode=TwoPhase") }
+            if !ns.properties.output_ordering.is_empty() && input_tasks > 1 {
+                line.push(", sort_exprs=${netex_format_ordering(ns.properties.output_ordering.view_of())}")
+            }
+            line
+        }
+        .NetworkBroadcast(nb) => {
+            let stage_num = nb.input_stage.view().num
+            let consumer_partitions = nb.properties.partition_count
+            let stage_partitions = nb.input_stage.view().plan.view().properties().partition_count
+            let input_tasks = nb.input_stage.view().task_count
+            "[Stage $stage_num] => NetworkBroadcastExec: partitions_per_consumer=$consumer_partitions, stage_partitions=$stage_partitions, input_tasks=$input_tasks"
+        }
+        .Broadcast(b) => {
+            let in_parts = b.input_partition_count()
+            let out_parts = b.properties.partition_count
+            "BroadcastExec: input_partitions=$in_parts, consumer_tasks=${b.consumer_task_count}, output_partitions=$out_parts"
+        }
+        .CustomExtension { tag, payload, .. } => {
+            "CustomExtensionExec: tag=$tag, payload_bytes=${payload.len()}"
+        }
+    }
+}
+
+priv fn netex_display_inner_ascii(node: ExecNode, indent: u64, mut out: str) {
+    let spaces = std.text.repeat(" ", indent)
+    out.push("$spaces ${netex_format_one_line(node)}\n")
+    if node.is_network_boundary() { return }
+    match node {
+        .ParquetScan { .. } => ()
+        .Filter { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .Projection { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .Aggregate { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .Sort { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .SortPreservingMerge { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .CoalescePartitions { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .Repartition { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .GlobalLimit { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .LocalLimit { input, .. } => netex_display_inner_ascii(input.view(), indent + 2, mut out)
+        .Broadcast(b) => netex_display_inner_ascii(b.input.view(), indent + 2, mut out)
+        .HashJoin { left, right, .. } => {
+            netex_display_inner_ascii(left.view(), indent + 2, mut out)
+            netex_display_inner_ascii(right.view(), indent + 2, mut out)
+        }
+        .Union { inputs, .. } => {
+            for child in inputs { netex_display_inner_ascii(child, indent + 2, mut out) }
+        }
+        .CustomExtension { children, .. } => {
+            for child in children { netex_display_inner_ascii(child, indent + 2, mut out) }
+        }
+        .NetworkCoalesce(_) | .NetworkShuffle(_) | .NetworkBroadcast(_) => ()
+    }
+}
+
+priv fn netex_display_stage_ascii(stage: ExecutionStage, depth: u64, mut out: str) {
+    let pad = std.text.repeat("  ", depth)
+    let bar5 = std.text.repeat(NETEX_HORIZONTAL, 5)
+    let bar2 = std.text.repeat(NETEX_HORIZONTAL, 2)
+    let bar50 = std.text.repeat(NETEX_HORIZONTAL, 50)
+    let head_props = stage.plan.view().properties()
+    let hash_shuffle = stage.plan.view().is_hash_partitioned()
+    let shape = format_tasks_for_stage(stage.task_count, head_props.partition_count, hash_shuffle)
+    out.push("$pad$NETEX_LTCORNER$bar5 Stage ${stage.num} $bar2 $shape\n")
+
+    let inner = ""
+    netex_display_inner_ascii(stage.plan.view(), 0, mut inner)
+    for line in inner.lines() {
+        if line.is_empty() { continue }
+        out.push("$pad$NETEX_VERTICAL$line\n")
+    }
+    out.push("$pad$NETEX_LDCORNER$bar50\n")
+
+    let child_stages: Vec<ExecutionStage> = []
+    netex_collect_child_stages(stage.plan.view(), mut child_stages)
+    for child in child_stages {
+        netex_display_stage_ascii(child, depth + 1, mut out)
+    }
+}
+
+/// Render an ASCII box-drawing plan tree across all stages rooted at `stage`.
+/// Port of `stage.rs::display_plan_ascii` / `display_ascii` / `display_inner_ascii`.
+pub fn ExecutionStage.display_tree(stage: ExecutionStage) -> str {
+    let out = ""
+    netex_display_stage_ascii(stage, 0, mut out)
+    out
+}
+
+// ── Binary Codec (ExecNode, ExecutionStage, StageGraph) ──────────────────────
+
+priv fn netex_put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn netex_take_str(mut r: std.bytes.Reader) -> str fails { QueryError } {
+    let .Some(n) = r.u32_le() else { fail QueryError { message: "codec: missing string length" } }
+    let .Some(bytes) = r.take(n.to_u64()) else { fail QueryError { message: "codec: truncated string" } }
+    std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => fail QueryError { message: "codec: invalid UTF-8 string" }
+    }
+}
+
+priv fn netex_put_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn netex_take_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { QueryError } {
+    let .Some(n) = r.u32_le() else { fail QueryError { message: "codec: missing byte length" } }
+    let .Some(slice) = r.take(n.to_u64()) else { fail QueryError { message: "codec: truncated byte slice" } }
+    slice.to_vec()
+}
+
+priv fn netex_take_count(mut r: std.bytes.Reader, min_bytes: u64) -> u64 fails { QueryError } {
+    let .Some(n) = r.u32_le() else { fail QueryError { message: "codec: missing vector count" } }
+    let count = n.to_u64()
+    if min_bytes > 0 && count > r.remaining() / min_bytes {
+        fail QueryError { message: "codec: vector count $count exceeds remaining payload" }
+    }
+    count
+}
+
+priv fn netex_put_opt_u64(mut out: std.bytes.Bytes, value: Option<u64>) {
+    match value {
+        .Some(v) => { out.push_byte(1u8); out.push_u64_le(v) }
+        .None => out.push_byte(0u8)
+    }
+}
+
+priv fn netex_take_opt_u64(mut r: std.bytes.Reader) -> Option<u64> fails { QueryError } {
+    let .Some(present) = r.bool() else { fail QueryError { message: "codec: invalid option flag" } }
+    if !present { return .None }
+    let .Some(v) = r.u64_le() else { fail QueryError { message: "codec: missing option u64" } }
+    .Some(v)
+}
+
+priv fn netex_put_ordering(mut out: std.bytes.Bytes, ordering: [SortKey]) {
+    out.push_u32_le(ordering.len().to_u32())
+    for key in ordering {
+        out.push_u64_le(key.index)
+        out.push_byte(if key.descending { 1u8 } else { 0u8 })
+    }
+}
+
+priv fn netex_take_ordering(mut r: std.bytes.Reader) -> Vec<SortKey> fails { QueryError } {
+    let count = netex_take_count(mut r, 9)?
+    let out = Vec.with_capacity<SortKey>(count)
+    for _ in 0..count {
+        let .Some(index) = r.u64_le() else { fail QueryError { message: "codec: truncated sort key index" } }
+        let .Some(descending) = r.bool() else { fail QueryError { message: "codec: invalid sort direction" } }
+        out.push(SortKey { index, descending })
+    }
+    out
+}
+
+priv fn netex_put_props(mut out: std.bytes.Bytes, props: PlanProperties) fails { QueryError } {
+    let empty_batches: Vec<arrow.RecordBatch> = []
+    let ipc = arrow.write_stream(props.schema, empty_batches.view_of()) catch {
+        _ => fail QueryError { message: "codec: failed to encode Arrow schema" }
+    }
+    netex_put_bytes(mut out, ipc.view_of())
+    out.push_u64_le(props.partition_count)
+    netex_put_ordering(mut out, props.output_ordering.view_of())
+}
+
+priv fn netex_take_props(mut r: std.bytes.Reader) -> PlanProperties fails { QueryError } {
+    let .Some(n) = r.u32_le() else { fail QueryError { message: "codec: missing schema byte length" } }
+    let .Some(ipc) = r.take(n.to_u64()) else { fail QueryError { message: "codec: truncated schema bytes" } }
+    let (schema, _) = arrow.read_stream(ipc) catch {
+        _ => fail QueryError { message: "codec: failed to decode Arrow schema" }
+    }
+    let .Some(partition_count) = r.u64_le() else { fail QueryError { message: "codec: missing partition_count" } }
+    let output_ordering = netex_take_ordering(mut r)?
+    PlanProperties { schema: move schema, partition_count, output_ordering: move output_ordering }
+}
+
+priv fn netex_put_task_ann(mut out: std.bytes.Bytes, ann: TaskCountAnnotation) {
+    out.push_u64_le(std.f64.to_bits(ann.get_soft()))
+    if ann.get_exact() is .Some(n) {
+        out.push_byte(1u8)
+        out.push_u64_le(n)
+    } else {
+        match (ann.get_min(), ann.get_max()) {
+            (.None, .None) => out.push_byte(0u8)
+            (.Some(lo), .None) => { out.push_byte(2u8); out.push_u64_le(lo) }
+            (.None, .Some(hi)) => { out.push_byte(3u8); out.push_u64_le(hi) }
+            (.Some(lo), .Some(hi)) => { out.push_byte(4u8); out.push_u64_le(lo); out.push_u64_le(hi) }
+        }
+    }
+}
+
+priv fn netex_take_task_ann(mut r: std.bytes.Reader) -> TaskCountAnnotation fails { QueryError } {
+    let .Some(bits) = r.u64_le() else { fail QueryError { message: "codec: missing task estimate" } }
+    let soft = std.f64.from_bits(bits)
+    let .Some(tag) = r.u8() else { fail QueryError { message: "codec: missing restriction tag" } }
+    match tag {
+        0u8 => TaskCountAnnotation.soft(soft)
+        1u8 => {
+            let .Some(n) = r.u64_le() else { fail QueryError { message: "codec: missing exact task count" } }
+            TaskCountAnnotation.exact(n, soft)?
+        }
+        2u8 => {
+            let .Some(lo) = r.u64_le() else { fail QueryError { message: "codec: missing min task count" } }
+            TaskCountAnnotation.min(lo, soft)?
+        }
+        3u8 => {
+            let .Some(hi) = r.u64_le() else { fail QueryError { message: "codec: missing max task count" } }
+            TaskCountAnnotation.max(hi, soft)?
+        }
+        4u8 => {
+            let .Some(lo) = r.u64_le() else { fail QueryError { message: "codec: missing range min" } }
+            let .Some(hi) = r.u64_le() else { fail QueryError { message: "codec: missing range max" } }
+            TaskCountAnnotation.try_range(lo, hi, soft)?
+        }
+        _ => fail QueryError { message: "codec: invalid TaskCountRestriction tag $tag" }
+    }
+}
+
+priv fn netex_put_stage(
+    mut out: std.bytes.Bytes,
+    stage: ExecutionStage,
+    depth: u64,
+    on_custom: (str, [u8]) -> Vec<u8> fails E
+) fails { QueryError, E } {
+    if depth > NETEX_MAX_CODEC_DEPTH {
+        fail QueryError { message: "codec: maximum nesting depth exceeded" }
+    }
+    out.push_u64_le(stage.query_id)
+    out.push_u64_le(stage.num)
+    out.push_u64_le(stage.task_count)
+    out.push_u32_le(stage.workers.len().to_u32())
+    for w in stage.workers { netex_put_str(mut out, w) }
+    out.push_u32_le(stage.input_stages.len().to_u32())
+    for id in stage.input_stages { out.push_u64_le(id) }
+    netex_put_node(mut out, stage.plan.view(), depth + 1, on_custom)?
+}
+
+priv fn netex_take_stage(
+    mut r: std.bytes.Reader,
+    depth: u64,
+    on_custom: (str, [u8]) -> Vec<u8> fails E
+) -> ExecutionStage fails { QueryError, E } {
+    if depth > NETEX_MAX_CODEC_DEPTH {
+        fail QueryError { message: "codec: maximum nesting depth exceeded" }
+    }
+    let .Some(query_id) = r.u64_le() else { fail QueryError { message: "codec: missing stage query_id" } }
+    let .Some(num) = r.u64_le() else { fail QueryError { message: "codec: missing stage num" } }
+    let .Some(task_count) = r.u64_le() else { fail QueryError { message: "codec: missing stage task_count" } }
+    let worker_count = netex_take_count(mut r, 4)?
+    let workers = Vec.with_capacity<str>(worker_count)
+    for _ in 0..worker_count { workers.push(netex_take_str(mut r)?) }
+    let input_count = netex_take_count(mut r, 8)?
+    let input_stages = Vec.with_capacity<u64>(input_count)
+    for _ in 0..input_count {
+        let .Some(id) = r.u64_le() else { fail QueryError { message: "codec: truncated input_stage id" } }
+        input_stages.push(id)
+    }
+    let plan = netex_take_node(mut r, depth + 1, on_custom)?
+    ExecutionStage {
+        query_id,
+        num,
+        plan: Box.new(move plan),
+        task_count,
+        workers: move workers,
+        input_stages: move input_stages
+    }
+}
+
+priv fn netex_put_node(
+    mut out: std.bytes.Bytes,
+    node: ExecNode,
+    depth: u64,
+    on_custom: (str, [u8]) -> Vec<u8> fails E
+) fails { QueryError, E } {
+    if depth > NETEX_MAX_CODEC_DEPTH {
+        fail QueryError { message: "codec: maximum nesting depth exceeded" }
+    }
+    match node {
+        .ParquetScan { name, properties, desired_tasks } => {
+            out.push_byte(0u8)
+            netex_put_str(mut out, name)
+            netex_put_props(mut out, properties)?
+            netex_put_task_ann(mut out, desired_tasks)
+        }
+        .Filter { input, predicate_desc } => {
+            out.push_byte(1u8)
+            netex_put_str(mut out, predicate_desc)
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .Projection { input, properties } => {
+            out.push_byte(2u8)
+            netex_put_props(mut out, properties)?
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .Aggregate { mode, input, properties } => {
+            out.push_byte(3u8)
+            out.push_byte(match mode {
+                .Partial => 0u8
+                .Final => 1u8
+                .FinalPartitioned => 2u8
+                .Single => 3u8
+                .SinglePartitioned => 4u8
+            })
+            netex_put_props(mut out, properties)?
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .Sort { input, fetch, preserve_partitioning, ordering } => {
+            out.push_byte(4u8)
+            netex_put_opt_u64(mut out, fetch)
+            out.push_byte(if preserve_partitioning { 1u8 } else { 0u8 })
+            netex_put_ordering(mut out, ordering.view_of())
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .SortPreservingMerge { input, fetch, ordering } => {
+            out.push_byte(5u8)
+            netex_put_opt_u64(mut out, fetch)
+            netex_put_ordering(mut out, ordering.view_of())
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .CoalescePartitions { input, fetch } => {
+            out.push_byte(6u8)
+            netex_put_opt_u64(mut out, fetch)
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            out.push_byte(7u8)
+            out.push_u64_le(partition_count)
+            out.push_u32_le(hash_keys.len().to_u32())
+            for k in hash_keys { netex_put_str(mut out, k) }
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .GlobalLimit { input, skip, fetch } => {
+            out.push_byte(8u8)
+            out.push_u64_le(skip)
+            netex_put_opt_u64(mut out, fetch)
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .LocalLimit { input, fetch } => {
+            out.push_byte(9u8)
+            out.push_u64_le(fetch)
+            netex_put_node(mut out, input.view(), depth + 1, on_custom)?
+        }
+        .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+            out.push_byte(10u8)
+            out.push_byte(match mode { .Partitioned => 0u8, .CollectLeft => 1u8 })
+            out.push_byte(match join_type {
+                .Inner => 0u8, .Left => 1u8, .Right => 2u8, .Full => 3u8, .LeftSemi => 4u8
+                .RightSemi => 5u8, .LeftAnti => 6u8, .RightAnti => 7u8, .LeftMark => 8u8, .RightMark => 9u8
+            })
+            out.push_byte(if null_aware { 1u8 } else { 0u8 })
+            netex_put_props(mut out, properties)?
+            netex_put_node(mut out, left.view(), depth + 1, on_custom)?
+            netex_put_node(mut out, right.view(), depth + 1, on_custom)?
+        }
+        .Union { inputs, properties, task_idx_map } => {
+            out.push_byte(11u8)
+            netex_put_props(mut out, properties)?
+            out.push_u32_le(inputs.len().to_u32())
+            for child in inputs { netex_put_node(mut out, child, depth + 1, on_custom)? }
+            out.push_u32_le(task_idx_map.len().to_u32())
+            for slot in task_idx_map {
+                out.push_u32_le(slot.len().to_u32())
+                for item in slot {
+                    out.push_u64_le(item.child_index)
+                    out.push_u64_le(item.context.task_index)
+                    out.push_u64_le(item.context.task_count)
+                }
+            }
+        }
+        .NetworkCoalesce(nc) => {
+            out.push_byte(12u8)
+            netex_put_props(mut out, nc.properties)?
+            out.push_u64_le(nc.consumer_tasks)
+            netex_put_stage(mut out, nc.input_stage.view(), depth + 1, on_custom)?
+        }
+        .NetworkShuffle(ns) => {
+            out.push_byte(13u8)
+            netex_put_props(mut out, ns.properties)?
+            out.push_u64_le(ns.producer_partition_count)
+            out.push_u32_le(ns.hash_keys.len().to_u32())
+            for k in ns.hash_keys { netex_put_str(mut out, k) }
+            match ns.mode {
+                .Direct => out.push_byte(0u8)
+                .TwoPhase { salt } => { out.push_byte(1u8); out.push_u64_le(salt) }
+            }
+            netex_put_stage(mut out, ns.input_stage.view(), depth + 1, on_custom)?
+        }
+        .NetworkBroadcast(nb) => {
+            out.push_byte(14u8)
+            netex_put_props(mut out, nb.properties)?
+            netex_put_stage(mut out, nb.input_stage.view(), depth + 1, on_custom)?
+        }
+        .Broadcast(b) => {
+            out.push_byte(15u8)
+            out.push_u64_le(b.consumer_task_count)
+            netex_put_props(mut out, b.properties)?
+            netex_put_node(mut out, b.input.view(), depth + 1, on_custom)?
+        }
+        .CustomExtension { tag, payload, children, properties } => {
+            out.push_byte(16u8)
+            netex_put_str(mut out, tag)
+            let encoded_payload = on_custom(tag, payload.view_of())?
+            netex_put_bytes(mut out, encoded_payload.view_of())
+            netex_put_props(mut out, properties)?
+            out.push_u32_le(children.len().to_u32())
+            for child in children { netex_put_node(mut out, child, depth + 1, on_custom)? }
+        }
+    }
+}
+
+priv fn netex_take_node(
+    mut r: std.bytes.Reader,
+    depth: u64,
+    on_custom: (str, [u8]) -> Vec<u8> fails E
+) -> ExecNode fails { QueryError, E } {
+    if depth > NETEX_MAX_CODEC_DEPTH {
+        fail QueryError { message: "codec: maximum nesting depth exceeded" }
+    }
+    let .Some(tag) = r.u8() else { fail QueryError { message: "codec: missing ExecNode tag" } }
+    match tag {
+        0u8 => {
+            let name = netex_take_str(mut r)?
+            let properties = netex_take_props(mut r)?
+            let desired_tasks = netex_take_task_ann(mut r)?
+            ExecNode.ParquetScan { name: move name, properties: move properties, desired_tasks }
+        }
+        1u8 => {
+            let predicate_desc = netex_take_str(mut r)?
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.Filter { input: Box.new(move input), predicate_desc: move predicate_desc }
+        }
+        2u8 => {
+            let properties = netex_take_props(mut r)?
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.Projection { input: Box.new(move input), properties: move properties }
+        }
+        3u8 => {
+            let mode: AggregateNodeMode = match r.u8() {
+                .Some(0u8) => .Partial
+                .Some(1u8) => .Final
+                .Some(2u8) => .FinalPartitioned
+                .Some(3u8) => .Single
+                .Some(4u8) => .SinglePartitioned
+                _ => fail QueryError { message: "codec: invalid AggregateNodeMode" }
+            }
+            let properties = netex_take_props(mut r)?
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.Aggregate { mode, input: Box.new(move input), properties: move properties }
+        }
+        4u8 => {
+            let fetch = netex_take_opt_u64(mut r)?
+            let .Some(preserve_partitioning) = r.bool() else {
+                fail QueryError { message: "codec: invalid preserve_partitioning flag" }
+            }
+            let ordering = netex_take_ordering(mut r)?
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.Sort { input: Box.new(move input), fetch, preserve_partitioning, ordering: move ordering }
+        }
+        5u8 => {
+            let fetch = netex_take_opt_u64(mut r)?
+            let ordering = netex_take_ordering(mut r)?
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.SortPreservingMerge { input: Box.new(move input), fetch, ordering: move ordering }
+        }
+        6u8 => {
+            let fetch = netex_take_opt_u64(mut r)?
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.CoalescePartitions { input: Box.new(move input), fetch }
+        }
+        7u8 => {
+            let .Some(partition_count) = r.u64_le() else {
+                fail QueryError { message: "codec: missing Repartition partition_count" }
+            }
+            let key_count = netex_take_count(mut r, 4)?
+            let hash_keys = Vec.with_capacity<str>(key_count)
+            for _ in 0..key_count { hash_keys.push(netex_take_str(mut r)?) }
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.Repartition { input: Box.new(move input), partition_count, hash_keys: move hash_keys }
+        }
+        8u8 => {
+            let .Some(skip) = r.u64_le() else { fail QueryError { message: "codec: missing GlobalLimit skip" } }
+            let fetch = netex_take_opt_u64(mut r)?
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.GlobalLimit { input: Box.new(move input), skip, fetch }
+        }
+        9u8 => {
+            let .Some(fetch) = r.u64_le() else { fail QueryError { message: "codec: missing LocalLimit fetch" } }
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.LocalLimit { input: Box.new(move input), fetch }
+        }
+        10u8 => {
+            let mode: JoinPartitionMode = match r.u8() {
+                .Some(0u8) => .Partitioned
+                .Some(1u8) => .CollectLeft
+                _ => fail QueryError { message: "codec: invalid JoinPartitionMode" }
+            }
+            let join_type: JoinKind = match r.u8() {
+                .Some(0u8) => .Inner, .Some(1u8) => .Left, .Some(2u8) => .Right, .Some(3u8) => .Full
+                .Some(4u8) => .LeftSemi, .Some(5u8) => .RightSemi, .Some(6u8) => .LeftAnti
+                .Some(7u8) => .RightAnti, .Some(8u8) => .LeftMark, .Some(9u8) => .RightMark
+                _ => fail QueryError { message: "codec: invalid JoinKind" }
+            }
+            let .Some(null_aware) = r.bool() else { fail QueryError { message: "codec: invalid null_aware flag" } }
+            let properties = netex_take_props(mut r)?
+            let left = netex_take_node(mut r, depth + 1, on_custom)?
+            let right = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.HashJoin {
+                left: Box.new(move left),
+                right: Box.new(move right),
+                mode,
+                properties: move properties,
+                join_type,
+                null_aware
+            }
+        }
+        11u8 => {
+            let properties = netex_take_props(mut r)?
+            let input_count = netex_take_count(mut r, 1)?
+            let inputs = Vec.with_capacity<ExecNode>(input_count)
+            for _ in 0..input_count { inputs.push(netex_take_node(mut r, depth + 1, on_custom)?) }
+            let slot_count = netex_take_count(mut r, 4)?
+            let task_idx_map = Vec.with_capacity<Vec<ChildTask>>(slot_count)
+            for _ in 0..slot_count {
+                let item_count = netex_take_count(mut r, 24)?
+                let slot = Vec.with_capacity<ChildTask>(item_count)
+                for _ in 0..item_count {
+                    let .Some(child_index) = r.u64_le() else {
+                        fail QueryError { message: "codec: truncated union child_index" }
+                    }
+                    let .Some(task_index) = r.u64_le() else {
+                        fail QueryError { message: "codec: truncated union task_index" }
+                    }
+                    let .Some(task_count) = r.u64_le() else {
+                        fail QueryError { message: "codec: truncated union task_count" }
+                    }
+                    slot.push(ChildTask {
+                        child_index,
+                        context: DistributedTaskContext { task_index, task_count }
+                    })
+                }
+                task_idx_map.push(move slot)
+            }
+            ExecNode.Union { inputs: move inputs, properties: move properties, task_idx_map: move task_idx_map }
+        }
+        12u8 => {
+            let properties = netex_take_props(mut r)?
+            let .Some(consumer_tasks) = r.u64_le() else {
+                fail QueryError { message: "codec: missing NetworkCoalesce consumer_tasks" }
+            }
+            let stage = netex_take_stage(mut r, depth + 1, on_custom)?
+            ExecNode.NetworkCoalesce(NetworkCoalesceExec {
+                properties: move properties,
+                input_stage: Box.new(move stage),
+                consumer_tasks
+            })
+        }
+        13u8 => {
+            let properties = netex_take_props(mut r)?
+            let .Some(producer_partition_count) = r.u64_le() else {
+                fail QueryError { message: "codec: missing NetworkShuffle producer_partition_count" }
+            }
+            let key_count = netex_take_count(mut r, 4)?
+            let hash_keys = Vec.with_capacity<str>(key_count)
+            for _ in 0..key_count { hash_keys.push(netex_take_str(mut r)?) }
+            let mode: ShuffleMode = match r.u8() {
+                .Some(0u8) => .Direct
+                .Some(1u8) => {
+                    let .Some(salt) = r.u64_le() else {
+                        fail QueryError { message: "codec: missing TwoPhase shuffle salt" }
+                    }
+                    .TwoPhase { salt }
+                }
+                _ => fail QueryError { message: "codec: invalid ShuffleMode" }
+            }
+            let stage = netex_take_stage(mut r, depth + 1, on_custom)?
+            ExecNode.NetworkShuffle(NetworkShuffleExec {
+                properties: move properties,
+                producer_partition_count,
+                hash_keys: move hash_keys,
+                input_stage: Box.new(move stage),
+                mode
+            })
+        }
+        14u8 => {
+            let properties = netex_take_props(mut r)?
+            let stage = netex_take_stage(mut r, depth + 1, on_custom)?
+            ExecNode.NetworkBroadcast(NetworkBroadcastExec {
+                properties: move properties,
+                input_stage: Box.new(move stage)
+            })
+        }
+        15u8 => {
+            let .Some(consumer_task_count) = r.u64_le() else {
+                fail QueryError { message: "codec: missing Broadcast consumer_task_count" }
+            }
+            let properties = netex_take_props(mut r)?
+            let input = netex_take_node(mut r, depth + 1, on_custom)?
+            ExecNode.Broadcast(BroadcastExec {
+                input: Box.new(move input),
+                consumer_task_count,
+                properties: move properties
+            })
+        }
+        16u8 => {
+            let ext_tag = netex_take_str(mut r)?
+            let raw_payload = netex_take_bytes(mut r)?
+            let payload = on_custom(ext_tag, raw_payload.view_of())?
+            let properties = netex_take_props(mut r)?
+            let child_count = netex_take_count(mut r, 1)?
+            let children = Vec.with_capacity<ExecNode>(child_count)
+            for _ in 0..child_count { children.push(netex_take_node(mut r, depth + 1, on_custom)?) }
+            ExecNode.CustomExtension {
+                tag: move ext_tag,
+                payload: move payload,
+                children: move children,
+                properties: move properties
+            }
+        }
+        _ => fail QueryError { message: "codec: unknown ExecNode tag $tag" }
+    }
+}
+
+/// Encode an `ExecNode` tree to binary bytes using a custom extension hook invoked on every
+/// `CustomExtension` node's `(tag, payload)`.
+pub fn encode_exec_node_with_hook(
+    node: ExecNode,
+    on_custom: (str, [u8]) -> Vec<u8> fails E
+) -> std.bytes.Bytes fails { QueryError, E } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(NETEX_NODE_MAGIC)
+    netex_put_node(mut out, node, 0, on_custom)?
+    out
+}
+
+/// Decode an `ExecNode` tree from binary bytes using a custom extension hook invoked on every
+/// `CustomExtension` node's `(tag, payload)`.
+pub fn decode_exec_node_with_hook(
+    bytes: [u8],
+    on_custom: (str, [u8]) -> Vec<u8> fails E
+) -> ExecNode fails { QueryError, E } {
+    if !std.bytes.starts_with(bytes, NETEX_NODE_MAGIC) {
+        fail QueryError { message: "codec: unsupported ExecNode format header" }
+    }
+    let r = std.bytes.Reader.new(bytes[NETEX_NODE_MAGIC.len()..])
+    let node = netex_take_node(mut r, 0, on_custom)?
+    if !r.is_empty() {
+        fail QueryError { message: "codec: trailing bytes in ExecNode payload" }
+    }
+    node
+}
+
+/// Encode an arbitrary `ExecNode` tree losslessly, preserving all `CustomExtension` tags and payloads.
+pub fn encode_exec_node(node: ExecNode) -> std.bytes.Bytes fails { QueryError } {
+    encode_exec_node_with_hook(node) { _, payload => payload.to_vec() }?
+}
+
+/// Decode an `ExecNode` tree encoded with `encode_exec_node`.
+pub fn decode_exec_node(bytes: [u8]) -> ExecNode fails { QueryError } {
+    decode_exec_node_with_hook(bytes) { _, payload => payload.to_vec() }?
+}
+
+/// Encode an `ExecutionStage` tree (including nested stages and custom extensions) with a custom hook.
+pub fn encode_execution_stage_with_hook(
+    stage: ExecutionStage,
+    on_custom: (str, [u8]) -> Vec<u8> fails E
+) -> std.bytes.Bytes fails { QueryError, E } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(NETEX_STAGE_MAGIC)
+    netex_put_stage(mut out, stage, 0, on_custom)?
+    out
+}
+
+/// Decode an `ExecutionStage` tree with a custom hook.
+pub fn decode_execution_stage_with_hook(
+    bytes: [u8],
+    on_custom: (str, [u8]) -> Vec<u8> fails E
+) -> ExecutionStage fails { QueryError, E } {
+    if !std.bytes.starts_with(bytes, NETEX_STAGE_MAGIC) {
+        fail QueryError { message: "codec: unsupported ExecutionStage format header" }
+    }
+    let r = std.bytes.Reader.new(bytes[NETEX_STAGE_MAGIC.len()..])
+    let stage = netex_take_stage(mut r, 0, on_custom)?
+    if !r.is_empty() {
+        fail QueryError { message: "codec: trailing bytes in ExecutionStage payload" }
+    }
+    stage
+}
+
+/// Encode an `ExecutionStage` tree losslessly.
+pub fn encode_execution_stage(stage: ExecutionStage) -> std.bytes.Bytes fails { QueryError } {
+    encode_execution_stage_with_hook(stage) { _, payload => payload.to_vec() }?
+}
+
+/// Decode an `ExecutionStage` tree losslessly.
+pub fn decode_execution_stage(bytes: [u8]) -> ExecutionStage fails { QueryError } {
+    decode_execution_stage_with_hook(bytes) { _, payload => payload.to_vec() }?
+}
+
+/// Encode a `StageGraph` losslessly.
+pub fn encode_stage_graph(graph: StageGraph) -> std.bytes.Bytes fails { QueryError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(NETEX_GRAPH_MAGIC)
+    out.push_u64_le(graph.query_id)
+    out.push_u64_le(graph.root_stage)
+    out.push_u32_le(graph.stages.len().to_u32())
+    for stage in graph.stages {
+        netex_put_stage(mut out, stage, 0) { _, payload => payload.to_vec() }?
+    }
+    out
+}
+
+/// Decode a `StageGraph` losslessly.
+pub fn decode_stage_graph(bytes: [u8]) -> StageGraph fails { QueryError } {
+    if !std.bytes.starts_with(bytes, NETEX_GRAPH_MAGIC) {
+        fail QueryError { message: "codec: unsupported StageGraph format header" }
+    }
+    let r = std.bytes.Reader.new(bytes[NETEX_GRAPH_MAGIC.len()..])
+    let .Some(query_id) = r.u64_le() else { fail QueryError { message: "codec: missing graph query_id" } }
+    let .Some(root_stage) = r.u64_le() else { fail QueryError { message: "codec: missing graph root_stage" } }
+    let count = netex_take_count(mut r, 24)?
+    let stages = Vec.with_capacity<ExecutionStage>(count)
+    for _ in 0..count {
+        stages.push(netex_take_stage(mut r, 0) { _, payload => payload.to_vec() }?)
+    }
+    if !r.is_empty() {
+        fail QueryError { message: "codec: trailing bytes in StageGraph payload" }
+    }
+    StageGraph { query_id, root_stage, stages: move stages }
+}

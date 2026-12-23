@@ -1,0 +1,1386 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0:
+//   src/distributed_planner/inject_network_boundaries.rs
+//   src/distributed_planner/insert_broadcast.rs
+//   src/distributed_planner/prepare_network_boundaries.rs
+//   src/distributed_planner/push_fetch_into_network_coalesce.rs
+//   src/distributed_planner/distributed_query_planner.rs
+namespace datatransfusion
+
+/// Configuration controlling distributed stage planning over arbitrary `ExecNode` trees.
+@derive(Copy)
+pub struct DistributedPlanConfig {
+    pub max_tasks: u64
+    pub broadcast_joins: bool = true
+    pub push_fetch: bool = true
+    pub eliminate_redundant_boundaries: bool = true
+    pub cardinality_task_count_factor: f64 = 1.0
+    pub two_step_shuffle_fanout_threshold: u64 = 128
+    pub query_id: u64 = 1
+}
+
+/// Parallel annotation tree mirroring an `ExecNode` stage subtree during Phase 1/Phase 2
+/// task-count propagation (replacing Rust's pointer-keyed `AnnotationHashMap`).
+priv struct TreePlanAnnotation {
+    annotation: TaskCountAnnotation
+    children: Vec<TreePlanAnnotation>
+}
+
+priv struct TreePlanInjected {
+    node: ExecNode
+    ann: TreePlanAnnotation
+}
+
+/// Whether the build (`left`) side of a `CollectLeft` join can safely be broadcast to every
+/// consumer task without duplicating unmatched build-side rows.
+/// Port of `insert_broadcast.rs::is_left_broadcast_safe`.
+pub fn is_left_broadcast_safe(join_type: JoinKind) -> bool {
+    match join_type {
+        .Inner | .Right | .RightSemi | .RightAnti | .RightMark => true
+        _ => false
+    }
+}
+
+priv fn treeplan_can_broadcast_hash_join(mode: JoinPartitionMode, join_type: JoinKind, null_aware: bool) -> bool {
+    mode == .CollectLeft && !null_aware && is_left_broadcast_safe(join_type)
+}
+
+priv fn treeplan_coalesced_broadcast(move input: ExecNode) -> ExecNode fails { QueryError } {
+    let broadcast = ExecNode.Broadcast(BroadcastExec.try_new(move input, 1)?)
+    ExecNode.CoalescePartitions { input: Box.new(move broadcast), fetch: .None }
+}
+
+/// Top-down pass inserting `BroadcastExec` on the build side of broadcast-safe `CollectLeft`
+/// `HashJoin` nodes. Idempotent and preserves fetch-bearing `CoalescePartitions` below `Broadcast`.
+/// Port of `insert_broadcast.rs::insert_broadcast_execs`.
+pub fn insert_broadcast_execs_tree(move plan: ExecNode, broadcast_joins: bool) -> ExecNode fails { QueryError } {
+    if !broadcast_joins { return plan }
+    let res = transform_exec_tree_down(move plan, false) { move node =>
+        match move node {
+            .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+                if !treeplan_can_broadcast_hash_join(mode, join_type, null_aware) {
+                    return TransformedNode.no(ExecNode.HashJoin {
+                        left: move left,
+                        right: move right,
+                        mode,
+                        properties: move properties,
+                        join_type,
+                        null_aware
+                    })
+                }
+                let build_child = left.take()
+                let changed = true
+                let new_build = match move build_child {
+                    .CoalescePartitions { input, fetch } => {
+                        if fetch.is_none() {
+                            let inner = input.take()
+                            if inner is .Broadcast(_) {
+                                changed = false
+                                ExecNode.CoalescePartitions { input: Box.new(move inner), fetch: .None }
+                            } else {
+                                treeplan_coalesced_broadcast(move inner)?
+                            }
+                        } else {
+                            // Keep fetch-bearing coalesce below Broadcast so the limit stays global.
+                            let preserved = ExecNode.CoalescePartitions { input: move input, fetch }
+                            treeplan_coalesced_broadcast(move preserved)?
+                        }
+                    }
+                    .Broadcast(b) => {
+                        ExecNode.CoalescePartitions { input: Box.new(ExecNode.Broadcast(move b)), fetch: .None }
+                    }
+                    other => treeplan_coalesced_broadcast(move other)?
+                }
+                TransformedNode.new(
+                    ExecNode.HashJoin {
+                        left: Box.new(move new_build),
+                        right: move right,
+                        mode,
+                        properties: move properties,
+                        join_type,
+                        null_aware
+                    },
+                    changed,
+                    .Continue
+                )
+            }
+            other => TransformedNode.no(move other)
+        }
+    }?
+    move res.node
+}
+
+// ── Phase 1 / Phase 2 / Phase 3: Task-count reconciliation & boundary injection ─
+
+priv fn treeplan_cap_annotation(tc: TaskCountAnnotation, max_tasks: u64) -> TaskCountAnnotation fails { QueryError } {
+    if tc.get_min() is .Some(min_tasks) && max_tasks < min_tasks {
+        fail QueryError {
+            message: "Cannot assign a required task count of $min_tasks, the max task slots available are $max_tasks"
+        }
+    }
+    let soft = tc.get_soft()
+    if std.f64.is_nan(soft) || soft < 0.0 {
+        fail QueryError { message: "TaskCountAnnotation soft estimate must be non-negative and non-NaN" }
+    }
+    let capped_soft = std.f64.min(soft, max_tasks.to_f64())
+    if tc.get_exact() is .Some(n) {
+        return TaskCountAnnotation.exact(n, capped_soft)?
+    }
+    match (tc.get_min(), tc.get_max()) {
+        (.None, .None) => TaskCountAnnotation.soft(capped_soft)
+        (.Some(lo), .None) => TaskCountAnnotation.min(lo, capped_soft)?
+        (.None, .Some(hi)) => TaskCountAnnotation.max(hi, capped_soft)?
+        (.Some(lo), .Some(hi)) => TaskCountAnnotation.try_range(lo, hi, capped_soft)?
+    }
+}
+
+/// Compute cardinality scale factor across a single producer stage (stopping at inner boundaries).
+/// Port of `CardinalityBasedNetworkBoundaryBuilder::build::calculate_scale_factor`.
+priv fn treeplan_scale_factor(node: ExecNode, factor: f64) -> f64 {
+    if node.is_network_boundary() { return 1.0 }
+    let child_sf: f64 = match node {
+        .ParquetScan { .. } => 1.0
+        .Filter { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .Projection { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .Aggregate { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .Sort { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .SortPreservingMerge { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .CoalescePartitions { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .Repartition { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .GlobalLimit { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .LocalLimit { input, .. } => treeplan_scale_factor(input.view(), factor)
+        .Broadcast(b) => treeplan_scale_factor(b.input.view(), factor)
+        .HashJoin { left, right, .. } => {
+            std.f64.max(treeplan_scale_factor(left.view(), factor), treeplan_scale_factor(right.view(), factor))
+        }
+        .Union { inputs, .. } => {
+            if inputs.is_empty() { 1.0 } else {
+                let best = treeplan_scale_factor(inputs[0], factor)
+                for i in 1..inputs.len() {
+                    best = std.f64.max(best, treeplan_scale_factor(inputs[i], factor))
+                }
+                best
+            }
+        }
+        .CustomExtension { children, .. } => {
+            if children.is_empty() { 1.0 } else {
+                let best = treeplan_scale_factor(children[0], factor)
+                for i in 1..children.len() {
+                    best = std.f64.max(best, treeplan_scale_factor(children[i], factor))
+                }
+                best
+            }
+        }
+        .NetworkCoalesce(_) | .NetworkShuffle(_) | .NetworkBroadcast(_) => 1.0
+    }
+    match node {
+        .Filter { .. } | .Aggregate { .. } | .LocalLimit { .. } | .GlobalLimit { .. } => child_sf / factor
+        _ => child_sf
+    }
+}
+
+/// Recompute `Union` output properties from finalized children and `task_idx_map`
+/// (partition count = max sum of assigned child partitions per outer slot; ordering = common prefix).
+priv fn treeplan_union_properties(
+    children: [ExecNode],
+    task_idx_map: [Vec<ChildTask>],
+    move fallback_schema: arrow.Schema
+) -> PlanProperties fails { QueryError } {
+    if children.is_empty() {
+        return PlanProperties { schema: move fallback_schema, partition_count: 1, output_ordering: [] }
+    }
+    let first = children[0].properties()
+    let ordering = first.output_ordering.clone()
+    for i in 1..children.len() {
+        let p = children[i].properties()
+        let common: u64 = 0
+        while common < ordering.len() && common < p.output_ordering.len() &&
+              ordering[common] == p.output_ordering[common] {
+            common += 1
+        }
+        ordering.truncate(common)
+    }
+    let max_parts: u64 = 0
+    for slot in task_idx_map {
+        let slot_parts: u64 = 0
+        for item in slot {
+            let p_count = children[item.child_index].properties().partition_count
+            if p_count > std.u64.MAX - slot_parts {
+                fail QueryError { message: "distributed union partition count overflow" }
+            }
+            slot_parts += p_count
+        }
+        max_parts = std.num.max(max_parts, slot_parts)
+    }
+    PlanProperties {
+        schema: move first.schema,
+        partition_count: std.num.max(1u64, max_parts),
+        output_ordering: move ordering
+    }
+}
+
+/// Phase 2: walk `plan` top-down up to network boundaries, finalizing `Union` task maps
+/// (including arbitrarily nested unions) and switching eligible shuffles to TwoPhase mode.
+/// Port of `InjectNetworkBoundaryContext::propagate_task_count_until_network_boundaries`.
+priv fn treeplan_propagate_task_count(
+    move plan: ExecNode,
+    move ann_tree: TreePlanAnnotation,
+    task_count: TaskCountAnnotation,
+    config: DistributedPlanConfig
+) -> ExecNode fails { QueryError } {
+    let sealed = task_count.into_sealed()
+    let tasks = sealed.as_usize()
+    match move plan {
+        .ParquetScan { name, properties, .. } => {
+            ExecNode.ParquetScan { name: move name, properties: move properties, desired_tasks: sealed }
+        }
+        .NetworkShuffle(ns) => {
+            if ns.mode == .Direct && tasks > 1 {
+                let consumer_partitions = ns.output_partitions()
+                let fanout = netex_checked_mul(tasks, consumer_partitions, "TwoPhaseShuffle")?
+                if fanout >= config.two_step_shuffle_fanout_threshold {
+                    let hash_keys = ns.hash_keys.clone()
+                    let two_phase = ns.to_two_phase_salted(PRODUCER_SALT_DEFAULT)
+                    return ExecNode.Repartition {
+                        input: Box.new(ExecNode.NetworkShuffle(move two_phase)),
+                        partition_count: consumer_partitions,
+                        hash_keys: move hash_keys
+                    }
+                }
+            }
+            ExecNode.NetworkShuffle(move ns)
+        }
+        .NetworkCoalesce(nc) => ExecNode.NetworkCoalesce(move nc)
+        .NetworkBroadcast(nb) => ExecNode.NetworkBroadcast(move nb)
+        .Filter { input, predicate_desc } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            ExecNode.Filter { input: Box.new(move new_in), predicate_desc: move predicate_desc }
+        }
+        .Projection { input, properties } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            let in_props = new_in.properties()
+            let updated_props = PlanProperties {
+                schema: move properties.schema,
+                partition_count: in_props.partition_count,
+                output_ordering: move properties.output_ordering
+            }
+            ExecNode.Projection { input: Box.new(move new_in), properties: move updated_props }
+        }
+        .Aggregate { mode, input, properties } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            let in_props = new_in.properties()
+            let out_parts: u64 = match mode {
+                .Final | .Single => 1
+                .Partial | .FinalPartitioned | .SinglePartitioned => in_props.partition_count
+            }
+            let updated_props = PlanProperties {
+                schema: move properties.schema,
+                partition_count: out_parts,
+                output_ordering: move properties.output_ordering
+            }
+            ExecNode.Aggregate { mode, input: Box.new(move new_in), properties: move updated_props }
+        }
+        .Sort { input, fetch, preserve_partitioning, ordering } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            ExecNode.Sort {
+                input: Box.new(move new_in),
+                fetch,
+                preserve_partitioning,
+                ordering: move ordering
+            }
+        }
+        .SortPreservingMerge { input, fetch, ordering } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            ExecNode.SortPreservingMerge { input: Box.new(move new_in), fetch, ordering: move ordering }
+        }
+        .CoalescePartitions { input, fetch } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            ExecNode.CoalescePartitions { input: Box.new(move new_in), fetch }
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            ExecNode.Repartition { input: Box.new(move new_in), partition_count, hash_keys: move hash_keys }
+        }
+        .GlobalLimit { input, skip, fetch } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            ExecNode.GlobalLimit { input: Box.new(move new_in), skip, fetch }
+        }
+        .LocalLimit { input, fetch } => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(input.take(), move c_ann, sealed, config)?
+            ExecNode.LocalLimit { input: Box.new(move new_in), fetch }
+        }
+        .Broadcast(b) => {
+            let c_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_in = treeplan_propagate_task_count(b.input.take(), move c_ann, sealed, config)?
+            ExecNode.Broadcast(BroadcastExec.try_new(move new_in, b.consumer_task_count)?)
+        }
+        .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+            let r_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let l_ann = ann_tree.children.pop() ?? TreePlanAnnotation { annotation: sealed, children: [] }
+            let new_l = treeplan_propagate_task_count(left.take(), move l_ann, sealed, config)?
+            let new_r = treeplan_propagate_task_count(right.take(), move r_ann, sealed, config)?
+            let out_parts = new_r.properties().partition_count
+            let updated_props = PlanProperties {
+                schema: move properties.schema,
+                partition_count: out_parts,
+                output_ordering: move properties.output_ordering
+            }
+            ExecNode.HashJoin {
+                left: Box.new(move new_l),
+                right: Box.new(move new_r),
+                mode,
+                properties: move updated_props,
+                join_type,
+                null_aware
+            }
+        }
+        .Union { inputs, properties, .. } => {
+            if inputs.len() != ann_tree.children.len() {
+                fail QueryError { message: "internal union annotation arity mismatch" }
+            }
+            let child_anns = Vec.with_capacity<TaskCountAnnotation>(ann_tree.children.len())
+            for child_a in ann_tree.children { child_anns.push(child_a.annotation) }
+            let task_idx_map = split_children(child_anns, tasks)?
+            let widths = child_task_counts(task_idx_map, inputs.len())?
+            let new_children = Vec.with_capacity<ExecNode>(inputs.len())
+            let child_ann_list = move ann_tree.children
+            let i: u64 = 0
+            for child in move inputs {
+                let c_width = widths[i]
+                if c_width == 0 {
+                    fail QueryError { message: "Union child $i task allocation cannot be zero" }
+                }
+                let c_ann = std.mem.replace(
+                    mut child_ann_list[i],
+                    TreePlanAnnotation { annotation: sealed, children: [] }
+                )
+                let child_tc = TaskCountAnnotation.exact(c_width, sealed.get_soft())?
+                new_children.push(treeplan_propagate_task_count(move child, move c_ann, child_tc, config)?)
+                i += 1
+            }
+            let updated_props = treeplan_union_properties(
+                new_children.view_of(),
+                task_idx_map.view_of(),
+                move properties.schema
+            )?
+            ExecNode.Union {
+                inputs: move new_children,
+                properties: move updated_props,
+                task_idx_map: move task_idx_map
+            }
+        }
+        .CustomExtension { tag, payload, children, properties } => {
+            let new_children = Vec.with_capacity<ExecNode>(children.len())
+            let child_ann_list = move ann_tree.children
+            let i: u64 = 0
+            for child in move children {
+                let c_ann = if i < child_ann_list.len() {
+                    std.mem.replace(
+                        mut child_ann_list[i],
+                        TreePlanAnnotation { annotation: sealed, children: [] }
+                    )
+                } else {
+                    TreePlanAnnotation { annotation: sealed, children: [] }
+                }
+                new_children.push(treeplan_propagate_task_count(move child, move c_ann, sealed, config)?)
+                i += 1
+            }
+            ExecNode.CustomExtension {
+                tag: move tag,
+                payload: move payload,
+                children: move new_children,
+                properties: move properties
+            }
+        }
+    }
+}
+
+priv fn treeplan_build_stage(
+    move plan: ExecNode,
+    move ann_tree: TreePlanAnnotation,
+    tc: TaskCountAnnotation,
+    config: DistributedPlanConfig,
+    mut next_stage_id: u64
+) -> (ExecutionStage, f64) fails { QueryError } {
+    let tasks = tc.as_usize()
+    let finalized_plan = treeplan_propagate_task_count(move plan, move ann_tree, tc, config)?
+    let sf = treeplan_scale_factor(finalized_plan, config.cardinality_task_count_factor)
+    let input_stages = netex_find_input_stage_nums(finalized_plan)
+    let stage_num = next_stage_id
+    next_stage_id += 1
+    let stage = ExecutionStage {
+        query_id: config.query_id,
+        num: stage_num,
+        plan: Box.new(move finalized_plan),
+        task_count: tasks,
+        workers: [],
+        input_stages: move input_stages
+    }
+    (move stage, sf)
+}
+
+/// Phase 1 + Phase 3 bottom-up traversal delimiting stages and injecting `NetworkShuffle`,
+/// `NetworkBroadcast`, and `NetworkCoalesce` boundaries.
+/// Port of `inject_network_boundaries.rs::_inject_network_boundaries`.
+priv fn treeplan_inject_rec(
+    move plan: ExecNode,
+    parent_is_coalesce: bool,
+    is_root: bool,
+    config: DistributedPlanConfig,
+    mut next_stage_id: u64
+) -> TreePlanInjected fails { QueryError } {
+    let is_existing_coalesce = plan is .NetworkCoalesce(_)
+
+    // Step 1: Process children bottom-up and reconcile task count annotation.
+    let (rebuilt_plan, raw_tc, child_anns): (ExecNode, TaskCountAnnotation, Vec<TreePlanAnnotation>) = match move plan {
+        .ParquetScan { name, properties, desired_tasks } => {
+            let node = ExecNode.ParquetScan { name: move name, properties: move properties, desired_tasks }
+            (move node, desired_tasks, Vec.new<TreePlanAnnotation>())
+        }
+        .Filter { input, predicate_desc } => {
+            let c = treeplan_inject_rec(input.take(), false, false, config, mut next_stage_id)?
+            let tc = c.ann.annotation
+            let node = ExecNode.Filter { input: Box.new(move c.node), predicate_desc: move predicate_desc }
+            (move node, tc, [move c.ann])
+        }
+        .Projection { input, properties } => {
+            let c = treeplan_inject_rec(input.take(), false, false, config, mut next_stage_id)?
+            let tc = c.ann.annotation
+            let in_parts = c.node.properties().partition_count
+            let updated_props = PlanProperties {
+                schema: move properties.schema,
+                partition_count: in_parts,
+                output_ordering: move properties.output_ordering
+            }
+            let node = ExecNode.Projection { input: Box.new(move c.node), properties: move updated_props }
+            (move node, tc, [move c.ann])
+        }
+        .Aggregate { mode, input, properties } => {
+            let c = treeplan_inject_rec(input.take(), false, false, config, mut next_stage_id)?
+            let tc = c.ann.annotation
+            let in_parts = c.node.properties().partition_count
+            let out_parts: u64 = match mode {
+                .Final | .Single => 1
+                .Partial | .FinalPartitioned | .SinglePartitioned => in_parts
+            }
+            let updated_props = PlanProperties {
+                schema: move properties.schema,
+                partition_count: out_parts,
+                output_ordering: move properties.output_ordering
+            }
+            let node = ExecNode.Aggregate { mode, input: Box.new(move c.node), properties: move updated_props }
+            (move node, tc, [move c.ann])
+        }
+        .Sort { input, fetch, preserve_partitioning, ordering } => {
+            let c = treeplan_inject_rec(input.take(), false, false, config, mut next_stage_id)?
+            let tc = c.ann.annotation
+            let node = ExecNode.Sort {
+                input: Box.new(move c.node),
+                fetch,
+                preserve_partitioning,
+                ordering: move ordering
+            }
+            (move node, tc, [move c.ann])
+        }
+        .SortPreservingMerge { input, fetch, ordering } => {
+            let c = treeplan_inject_rec(input.take(), true, false, config, mut next_stage_id)?
+            let tc = if c.node is .NetworkShuffle(_) {
+                TaskCountAnnotation.exact(1, 0.0)?.merge(c.ann.annotation)?
+            } else {
+                c.ann.annotation
+            }
+            let node = ExecNode.SortPreservingMerge { input: Box.new(move c.node), fetch, ordering: move ordering }
+            (move node, tc, [move c.ann])
+        }
+        .CoalescePartitions { input, fetch } => {
+            let c = treeplan_inject_rec(input.take(), true, false, config, mut next_stage_id)?
+            let tc = if c.node is .NetworkShuffle(_) {
+                TaskCountAnnotation.exact(1, 0.0)?.merge(c.ann.annotation)?
+            } else {
+                c.ann.annotation
+            }
+            let node = ExecNode.CoalescePartitions { input: Box.new(move c.node), fetch }
+            (move node, tc, [move c.ann])
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            let c = treeplan_inject_rec(input.take(), false, false, config, mut next_stage_id)?
+            let tc = c.ann.annotation
+            let node = ExecNode.Repartition { input: Box.new(move c.node), partition_count, hash_keys: move hash_keys }
+            (move node, tc, [move c.ann])
+        }
+        .GlobalLimit { input, skip, fetch } => {
+            let c = treeplan_inject_rec(input.take(), false, false, config, mut next_stage_id)?
+            let tc = c.ann.annotation
+            let node = ExecNode.GlobalLimit { input: Box.new(move c.node), skip, fetch }
+            (move node, tc, [move c.ann])
+        }
+        .LocalLimit { input, fetch } => {
+            let c = treeplan_inject_rec(input.take(), false, false, config, mut next_stage_id)?
+            let tc = c.ann.annotation
+            let node = ExecNode.LocalLimit { input: Box.new(move c.node), fetch }
+            (move node, tc, [move c.ann])
+        }
+        .Broadcast(b) => {
+            let c = treeplan_inject_rec(b.input.take(), false, false, config, mut next_stage_id)?
+            let tc = c.ann.annotation
+            let node = ExecNode.Broadcast(BroadcastExec.try_new(move c.node, b.consumer_task_count)?)
+            (move node, tc, [move c.ann])
+        }
+        .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+            let l = treeplan_inject_rec(left.take(), false, false, config, mut next_stage_id)?
+            let r = treeplan_inject_rec(right.take(), false, false, config, mut next_stage_id)?
+            let base = if mode == .CollectLeft &&
+                (!config.broadcast_joins || null_aware || !is_left_broadcast_safe(join_type)) {
+                TaskCountAnnotation.exact(1, 0.0)?
+            } else {
+                TaskCountAnnotation.soft(0.0)
+            }
+            let tc = base.merge(l.ann.annotation)?.merge(r.ann.annotation)?
+            let out_parts = r.node.properties().partition_count
+            let updated_props = PlanProperties {
+                schema: move properties.schema,
+                partition_count: out_parts,
+                output_ordering: move properties.output_ordering
+            }
+            let node = ExecNode.HashJoin {
+                left: Box.new(move l.node),
+                right: Box.new(move r.node),
+                mode,
+                properties: move updated_props,
+                join_type,
+                null_aware
+            }
+            (move node, tc, [move l.ann, move r.ann])
+        }
+        .Union { inputs, properties, .. } => {
+            let processed = Vec.with_capacity<ExecNode>(inputs.len())
+            let anns = Vec.with_capacity<TreePlanAnnotation>(inputs.len())
+            let flat_anns = Vec.with_capacity<TaskCountAnnotation>(inputs.len())
+            for child in move inputs {
+                let c = treeplan_inject_rec(move child, false, false, config, mut next_stage_id)?
+                flat_anns.push(c.ann.annotation)
+                processed.push(move c.node)
+                anns.push(move c.ann)
+            }
+            let tc = union_task_count(flat_anns)?
+            let node = ExecNode.Union { inputs: move processed, properties: move properties, task_idx_map: [] }
+            (move node, tc, move anns)
+        }
+        .CustomExtension { tag, payload, children, properties } => {
+            if children.is_empty() {
+                let tc = TaskCountAnnotation.exact(1, 0.0)?
+                let node = ExecNode.CustomExtension {
+                    tag: move tag,
+                    payload: move payload,
+                    children: [],
+                    properties: move properties
+                }
+                (move node, tc, Vec.new<TreePlanAnnotation>())
+            } else {
+                let processed = Vec.with_capacity<ExecNode>(children.len())
+                let anns = Vec.with_capacity<TreePlanAnnotation>(children.len())
+                let tc = TaskCountAnnotation.soft(0.0)
+                for child in move children {
+                    let c = treeplan_inject_rec(move child, false, false, config, mut next_stage_id)?
+                    tc = tc.merge(c.ann.annotation)?
+                    processed.push(move c.node)
+                    anns.push(move c.ann)
+                }
+                let node = ExecNode.CustomExtension {
+                    tag: move tag,
+                    payload: move payload,
+                    children: move processed,
+                    properties: move properties
+                }
+                (move node, tc, move anns)
+            }
+        }
+        .NetworkCoalesce(nc) => {
+            let stage = nc.input_stage.take()
+            let inner = treeplan_inject_rec(stage.plan.take(), false, false, config, mut next_stage_id)?
+            let producer_tc = TaskCountAnnotation.exact(stage.task_count, stage.task_count.to_f64())?
+            let (new_stage, _) = treeplan_build_stage(move inner.node, move inner.ann, producer_tc, config, mut next_stage_id)?
+            let rebuilt = NetworkCoalesceExec.try_from_stage(move new_stage, nc.consumer_tasks)?
+            let consumer_tc = if nc.consumer_tasks == 1 {
+                TaskCountAnnotation.exact(1, stage.task_count.to_f64())?
+            } else {
+                TaskCountAnnotation.exact(nc.consumer_tasks, nc.consumer_tasks.to_f64())?
+            }
+            (ExecNode.NetworkCoalesce(move rebuilt), consumer_tc, Vec.new<TreePlanAnnotation>())
+        }
+        .NetworkShuffle(ns) => {
+            let stage = ns.input_stage.take()
+            let inner = treeplan_inject_rec(stage.plan.take(), false, false, config, mut next_stage_id)?
+            let producer_tc = TaskCountAnnotation.exact(stage.task_count, stage.task_count.to_f64())?
+            let (new_stage, sf) = treeplan_build_stage(move inner.node, move inner.ann, producer_tc, config, mut next_stage_id)?
+            let rebuilt = NetworkShuffleExec.from_stage(move new_stage)?
+            let consumer_tc = TaskCountAnnotation.soft(stage.task_count.to_f64() * sf)
+            (ExecNode.NetworkShuffle(move rebuilt), consumer_tc, Vec.new<TreePlanAnnotation>())
+        }
+        .NetworkBroadcast(nb) => {
+            let stage = nb.input_stage.take()
+            let inner = treeplan_inject_rec(stage.plan.take(), false, false, config, mut next_stage_id)?
+            let producer_tc = TaskCountAnnotation.exact(stage.task_count, stage.task_count.to_f64())?
+            let (new_stage, sf) = treeplan_build_stage(move inner.node, move inner.ann, producer_tc, config, mut next_stage_id)?
+            let rebuilt = NetworkBroadcastExec.from_stage(move new_stage)?
+            let consumer_tc = TaskCountAnnotation.soft(stage.task_count.to_f64() * sf)
+            (ExecNode.NetworkBroadcast(move rebuilt), consumer_tc, Vec.new<TreePlanAnnotation>())
+        }
+    }
+
+    // Step 2: Cap soft estimate by config.max_tasks (and reject required min > max_tasks).
+    let tc = treeplan_cap_annotation(raw_tc, config.max_tasks)?
+    let ann_tree = TreePlanAnnotation { annotation: tc, children: move child_anns }
+
+    // Step 3: Inject network boundaries in exact upstream priority order:
+    //   1) Hash Repartition  -> NetworkShuffle
+    //   2) BroadcastExec     -> NetworkBroadcast  (checked BEFORE parent_is_coalesce!)
+    //   3) Parent is CoalescePartitions / SortPreservingMerge -> NetworkCoalesce
+    //   4) Root              -> finalize head stage via Phase 2 propagation
+    let is_hash_repartition = match rebuilt_plan {
+        .Repartition { hash_keys, .. } => !hash_keys.is_empty()
+        _ => false
+    }
+    if is_hash_repartition {
+        let (stage, sf) = treeplan_build_stage(move rebuilt_plan, move ann_tree, tc, config, mut next_stage_id)?
+        let producer_tasks = stage.task_count
+        let shuffle = NetworkShuffleExec.from_stage(move stage)?
+        let producer_soft = std.f64.min(tc.get_soft(), producer_tasks.to_f64())
+        let consumer_tc = treeplan_cap_annotation(TaskCountAnnotation.soft(producer_soft * sf), config.max_tasks)?
+        let out_node = ExecNode.NetworkShuffle(move shuffle)
+        if is_root {
+            let final_root = treeplan_propagate_task_count(
+                move out_node,
+                TreePlanAnnotation { annotation: consumer_tc, children: [] },
+                consumer_tc,
+                config
+            )?
+            return TreePlanInjected {
+                node: move final_root,
+                ann: TreePlanAnnotation { annotation: consumer_tc.into_sealed(), children: [] }
+            }
+        }
+        return TreePlanInjected {
+            node: move out_node,
+            ann: TreePlanAnnotation { annotation: consumer_tc, children: [] }
+        }
+    }
+
+    if rebuilt_plan is .Broadcast(_) {
+        let (stage, sf) = treeplan_build_stage(move rebuilt_plan, move ann_tree, tc, config, mut next_stage_id)?
+        let producer_tasks = stage.task_count
+        let nb = NetworkBroadcastExec.from_stage(move stage)?
+        let producer_soft = std.f64.min(tc.get_soft(), producer_tasks.to_f64())
+        let consumer_tc = treeplan_cap_annotation(TaskCountAnnotation.soft(producer_soft * sf), config.max_tasks)?
+        let out_node = ExecNode.NetworkBroadcast(move nb)
+        if is_root {
+            let final_root = treeplan_propagate_task_count(
+                move out_node,
+                TreePlanAnnotation { annotation: consumer_tc, children: [] },
+                consumer_tc,
+                config
+            )?
+            return TreePlanInjected {
+                node: move final_root,
+                ann: TreePlanAnnotation { annotation: consumer_tc.into_sealed(), children: [] }
+            }
+        }
+        return TreePlanInjected {
+            node: move out_node,
+            ann: TreePlanAnnotation { annotation: consumer_tc, children: [] }
+        }
+    }
+
+    if parent_is_coalesce && !is_existing_coalesce {
+        let (stage, _) = treeplan_build_stage(move rebuilt_plan, move ann_tree, tc, config, mut next_stage_id)?
+        let nc = NetworkCoalesceExec.try_from_stage(move stage, 1)?
+        let consumer_tc = TaskCountAnnotation.exact(1, tc.get_soft())?
+        return TreePlanInjected {
+            node: ExecNode.NetworkCoalesce(move nc),
+            ann: TreePlanAnnotation { annotation: consumer_tc, children: [] }
+        }
+    }
+
+    if is_root {
+        let final_root = treeplan_propagate_task_count(move rebuilt_plan, move ann_tree, tc, config)?
+        return TreePlanInjected {
+            node: move final_root,
+            ann: TreePlanAnnotation { annotation: tc.into_sealed(), children: [] }
+        }
+    }
+
+    TreePlanInjected { node: move rebuilt_plan, ann: move ann_tree }
+}
+
+// ── Pass 3: Prepare boundaries & eliminate redundant boundaries ──────────────
+
+priv fn treeplan_prepare_node(
+    move node: ExecNode,
+    consumer_tasks: u64,
+    eliminate: bool
+) -> TransformedNode fails { QueryError } {
+    match move node {
+        .NetworkCoalesce(nc) => {
+            if !nc.input_stage.view().workers.is_empty() {
+                return TransformedNode.no(ExecNode.NetworkCoalesce(move nc))
+            }
+            if eliminate {
+                // 1) Elide 1-to-1 NetworkCoalesce boundary.
+                if consumer_tasks == 1 && nc.input_stage.view().task_count == 1 {
+                    let stage = nc.input_stage.take()
+                    return TransformedNode.yes(stage.plan.take())
+                }
+                // 2) Collapse adjacent NetworkCoalesce -> NetworkCoalesce directly.
+                if nc.input_stage.view().plan.view() is .NetworkCoalesce(_) {
+                    let outer_stage = nc.input_stage.take()
+                    let outer_plan = outer_stage.plan.take()
+                    match move outer_plan {
+                        .NetworkCoalesce(inner_nc) => {
+                            let inner_stage = inner_nc.input_stage.take()
+                            if consumer_tasks == 1 && inner_stage.task_count == 1 {
+                                return TransformedNode.yes(inner_stage.plan.take())
+                            }
+                            let merged = NetworkCoalesceExec.try_from_stage(move inner_stage, consumer_tasks)?
+                            return TransformedNode.yes(ExecNode.NetworkCoalesce(move merged))
+                        }
+                        other => {
+                            let restored = ExecutionStage {
+                                query_id: outer_stage.query_id,
+                                num: outer_stage.num,
+                                plan: Box.new(move other),
+                                task_count: outer_stage.task_count,
+                                workers: move outer_stage.workers,
+                                input_stages: move outer_stage.input_stages
+                            }
+                            let rebuilt = NetworkCoalesceExec.try_from_stage(move restored, consumer_tasks)?
+                            return TransformedNode.yes(ExecNode.NetworkCoalesce(move rebuilt))
+                        }
+                    }
+                }
+                // 3) Collapse pass-through NetworkCoalesce(consumer=1) directly over NetworkShuffle.
+                if consumer_tasks == 1 && nc.input_stage.view().plan.view() is .NetworkShuffle(_) {
+                    let outer_stage = nc.input_stage.take()
+                    let outer_plan = outer_stage.plan.take()
+                    match move outer_plan {
+                        .NetworkShuffle(inner_ns) => {
+                            if inner_ns.input_stage.view().task_count == 1 {
+                                let inner_s = inner_ns.input_stage.take()
+                                return TransformedNode.yes(inner_s.plan.take())
+                            }
+                            let scaled = inner_ns.scale_producer_partitions(1)?
+                            return TransformedNode.yes(ExecNode.NetworkShuffle(move scaled))
+                        }
+                        other => {
+                            let restored = ExecutionStage {
+                                query_id: outer_stage.query_id,
+                                num: outer_stage.num,
+                                plan: Box.new(move other),
+                                task_count: outer_stage.task_count,
+                                workers: move outer_stage.workers,
+                                input_stages: move outer_stage.input_stages
+                            }
+                            let rebuilt = NetworkCoalesceExec.try_from_stage(move restored, consumer_tasks)?
+                            return TransformedNode.yes(ExecNode.NetworkCoalesce(move rebuilt))
+                        }
+                    }
+                }
+            }
+            // Ensure NetworkCoalesce output partitions match consumer_tasks.
+            let stage = nc.input_stage.take()
+            let rebuilt = NetworkCoalesceExec.try_from_stage(move stage, consumer_tasks)?
+            TransformedNode.yes(ExecNode.NetworkCoalesce(move rebuilt))
+        }
+        .NetworkShuffle(ns) => {
+            if !ns.input_stage.view().workers.is_empty() {
+                return TransformedNode.no(ExecNode.NetworkShuffle(move ns))
+            }
+            if eliminate && consumer_tasks == 1 && ns.input_stage.view().task_count == 1 {
+                let stage = ns.input_stage.take()
+                return TransformedNode.yes(stage.plan.take())
+            }
+            let scaled = ns.scale_producer_partitions(consumer_tasks)?
+            TransformedNode.yes(ExecNode.NetworkShuffle(move scaled))
+        }
+        .NetworkBroadcast(nb) => {
+            if !nb.input_stage.view().workers.is_empty() {
+                return TransformedNode.no(ExecNode.NetworkBroadcast(move nb))
+            }
+            if eliminate && consumer_tasks == 1 && nb.input_stage.view().task_count == 1 {
+                let stage = nb.input_stage.take()
+                let inner_plan = stage.plan.take()
+                // Unwrap the producer-side BroadcastExec when the broadcast boundary is elided.
+                let unwrapped = match move inner_plan {
+                    .Broadcast(b) => b.input.take()
+                    other => move other
+                }
+                return TransformedNode.yes(move unwrapped)
+            }
+            let scaled = nb.scale_producer_broadcast(consumer_tasks)?
+            TransformedNode.yes(ExecNode.NetworkBroadcast(move scaled))
+        }
+        .CoalescePartitions { input, fetch } => {
+            if eliminate && fetch.is_none() {
+                let child = input.take()
+                if !child.is_network_boundary() && child.properties().partition_count <= 1 {
+                    return TransformedNode.yes(move child)
+                }
+                return TransformedNode.no(ExecNode.CoalescePartitions { input: Box.new(move child), fetch })
+            }
+            TransformedNode.no(ExecNode.CoalescePartitions { input: move input, fetch })
+        }
+        other => TransformedNode.no(move other)
+    }
+}
+
+/// Prepare surviving network boundaries for execution: elides redundant 1-to-1 and adjacent
+/// boundaries, scales producer heads (`Repartition` / `BroadcastExec`) for `consumer_tasks`, and
+/// assigns deterministic monotonically increasing stage numbers (`Stage 1`, ..., root `Stage N`).
+/// Port of `prepare_network_boundaries.rs::prepare_network_boundaries`.
+pub fn prepare_network_boundaries_tree(
+    move plan: ExecNode,
+    root_tasks: u64,
+    config: DistributedPlanConfig
+) -> ExecutionStage fails { QueryError } {
+    if root_tasks == 0 {
+        fail QueryError { message: "root stage task_count must be nonzero" }
+    }
+    let prepared = transform_up_with_task_count(move plan, root_tasks) { move node, tc =>
+        treeplan_prepare_node(move node, tc, config.eliminate_redundant_boundaries)?
+    }?
+    treeplan_assign_stage_numbers(move prepared.node, root_tasks, config.query_id)?
+}
+
+// ── Pass 4: Push GlobalLimit / fetch into NetworkCoalesce input stages ───────
+
+priv fn treeplan_required_fetch(node: ExecNode) -> Option<u64> {
+    match node {
+        .GlobalLimit { skip, fetch, .. } => {
+            let .Some(f) = fetch else { return .None }
+            if skip > std.u64.MAX - f { return .None }
+            .Some(fetch_required_from_child(skip, f))
+        }
+        _ => node.fetch()
+    }
+}
+
+priv fn treeplan_tighten_fetch(existing: Option<u64>, limit: u64) -> Option<u64> {
+    match existing {
+        .Some(cur) => .Some(std.num.min(cur, limit))
+        .None => .Some(limit)
+    }
+}
+
+/// Push `GlobalLimit` (`skip + fetch`), `CoalescePartitions(fetch)`, `SortPreservingMerge(fetch)`,
+/// and `LocalLimit(fetch)` bounds down through `NetworkCoalesceExec` stage boundaries.
+/// Port of `push_fetch_into_network_coalesce.rs::push_fetch_into_network_coalesce`.
+pub fn push_fetch_into_network_coalesce_tree(move plan: ExecNode) -> ExecNode fails { QueryError } {
+    let res = transform_exec_tree_down(move plan, true) { move node =>
+        let .Some(limit) = treeplan_required_fetch(node) else {
+            return TransformedNode.no(move node)
+        }
+        match move node {
+            .GlobalLimit { input, skip, fetch } => {
+                let child = input.take()
+                match move child {
+                    .NetworkCoalesce(nc) => {
+                        let limited = nc.with_fetch(limit)?
+                        TransformedNode.yes(ExecNode.GlobalLimit {
+                            input: Box.new(ExecNode.NetworkCoalesce(move limited)),
+                            skip,
+                            fetch
+                        })
+                    }
+                    .CoalescePartitions { input: c_in, fetch: c_fetch } => {
+                        let next_fetch = treeplan_tighten_fetch(c_fetch, limit)
+                        let changed = next_fetch != c_fetch
+                        TransformedNode.new(
+                            ExecNode.GlobalLimit {
+                                input: Box.new(ExecNode.CoalescePartitions {
+                                    input: move c_in,
+                                    fetch: next_fetch
+                                }),
+                                skip,
+                                fetch
+                            },
+                            changed,
+                            .Continue
+                        )
+                    }
+                    .SortPreservingMerge { input: s_in, fetch: s_fetch, ordering } => {
+                        let next_fetch = treeplan_tighten_fetch(s_fetch, limit)
+                        let changed = next_fetch != s_fetch
+                        TransformedNode.new(
+                            ExecNode.GlobalLimit {
+                                input: Box.new(ExecNode.SortPreservingMerge {
+                                    input: move s_in,
+                                    fetch: next_fetch,
+                                    ordering: move ordering
+                                }),
+                                skip,
+                                fetch
+                            },
+                            changed,
+                            .Continue
+                        )
+                    }
+                    other => TransformedNode.no(ExecNode.GlobalLimit {
+                        input: Box.new(move other),
+                        skip,
+                        fetch
+                    })
+                }
+            }
+            .CoalescePartitions { input, fetch } => {
+                let child = input.take()
+                match move child {
+                    .NetworkCoalesce(nc) => {
+                        let limited = nc.with_fetch(limit)?
+                        TransformedNode.yes(ExecNode.CoalescePartitions {
+                            input: Box.new(ExecNode.NetworkCoalesce(move limited)),
+                            fetch
+                        })
+                    }
+                    other => TransformedNode.no(ExecNode.CoalescePartitions { input: Box.new(move other), fetch })
+                }
+            }
+            .SortPreservingMerge { input, fetch, ordering } => {
+                let child = input.take()
+                match move child {
+                    .NetworkCoalesce(nc) => {
+                        let limited = nc.with_fetch(limit)?
+                        TransformedNode.yes(ExecNode.SortPreservingMerge {
+                            input: Box.new(ExecNode.NetworkCoalesce(move limited)),
+                            fetch,
+                            ordering: move ordering
+                        })
+                    }
+                    other => TransformedNode.no(ExecNode.SortPreservingMerge {
+                        input: Box.new(move other),
+                        fetch,
+                        ordering: move ordering
+                    })
+                }
+            }
+            .Sort { input, fetch, preserve_partitioning, ordering } => {
+                let child = input.take()
+                match move child {
+                    .NetworkCoalesce(nc) => {
+                        let limited = nc.with_fetch(limit)?
+                        TransformedNode.yes(ExecNode.Sort {
+                            input: Box.new(ExecNode.NetworkCoalesce(move limited)),
+                            fetch,
+                            preserve_partitioning,
+                            ordering: move ordering
+                        })
+                    }
+                    other => TransformedNode.no(ExecNode.Sort {
+                        input: Box.new(move other),
+                        fetch,
+                        preserve_partitioning,
+                        ordering: move ordering
+                    })
+                }
+            }
+            .LocalLimit { input, fetch } => {
+                let child = input.take()
+                match move child {
+                    .NetworkCoalesce(nc) => {
+                        let limited = nc.with_fetch(limit)?
+                        TransformedNode.yes(ExecNode.LocalLimit {
+                            input: Box.new(ExecNode.NetworkCoalesce(move limited)),
+                            fetch
+                        })
+                    }
+                    other => TransformedNode.no(ExecNode.LocalLimit { input: Box.new(move other), fetch })
+                }
+            }
+            other => TransformedNode.no(move other)
+        }
+    }?
+    move res.node
+}
+
+// ── Deterministic stage numbering & invariant validation ─────────────────────
+
+priv fn treeplan_assign_stage_numbers(
+    move root_plan: ExecNode,
+    root_tasks: u64,
+    query_id: u64
+) -> ExecutionStage fails { QueryError } {
+    let next_id: u64 = 1
+    let numbered = transform_exec_tree_up(move root_plan, true) { move node =>
+        match move node {
+            .NetworkCoalesce(nc) => {
+                let stage = nc.input_stage.take()
+                let stage_num = next_id
+                next_id += 1
+                let input_stages = netex_find_input_stage_nums(stage.plan.view())
+                let updated = ExecutionStage {
+                    query_id,
+                    num: stage_num,
+                    plan: move stage.plan,
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move input_stages
+                }
+                let rebuilt = NetworkCoalesceExec.try_from_stage(move updated, nc.consumer_tasks)?
+                TransformedNode.yes(ExecNode.NetworkCoalesce(move rebuilt))
+            }
+            .NetworkShuffle(ns) => {
+                let stage = ns.input_stage.take()
+                let stage_num = next_id
+                next_id += 1
+                let input_stages = netex_find_input_stage_nums(stage.plan.view())
+                let updated = ExecutionStage {
+                    query_id,
+                    num: stage_num,
+                    plan: move stage.plan,
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move input_stages
+                }
+                let rebuilt = NetworkShuffleExec {
+                    properties: move ns.properties,
+                    producer_partition_count: ns.producer_partition_count,
+                    hash_keys: move ns.hash_keys,
+                    input_stage: Box.new(move updated),
+                    mode: ns.mode
+                }
+                TransformedNode.yes(ExecNode.NetworkShuffle(move rebuilt))
+            }
+            .NetworkBroadcast(nb) => {
+                let stage = nb.input_stage.take()
+                let stage_num = next_id
+                next_id += 1
+                let input_stages = netex_find_input_stage_nums(stage.plan.view())
+                let updated = ExecutionStage {
+                    query_id,
+                    num: stage_num,
+                    plan: move stage.plan,
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move input_stages
+                }
+                let rebuilt = NetworkBroadcastExec {
+                    properties: move nb.properties,
+                    input_stage: Box.new(move updated)
+                }
+                TransformedNode.yes(ExecNode.NetworkBroadcast(move rebuilt))
+            }
+            other => TransformedNode.no(move other)
+        }
+    }?
+    let root_inputs = netex_find_input_stage_nums(numbered.node)
+    ExecutionStage {
+        query_id,
+        num: next_id,
+        plan: Box.new(move numbered.node),
+        task_count: root_tasks,
+        workers: [],
+        input_stages: move root_inputs
+    }
+}
+
+priv fn treeplan_validate_input(plan: ExecNode, config: DistributedPlanConfig) fails { QueryError } {
+    if config.max_tasks == 0 {
+        fail QueryError { message: "DistributedPlanConfig.max_tasks must be at least 1" }
+    }
+    if !std.f64.is_finite(config.cardinality_task_count_factor) || config.cardinality_task_count_factor <= 0.0 {
+        fail QueryError { message: "DistributedPlanConfig.cardinality_task_count_factor must be finite and positive" }
+    }
+    let _ = visit_exec_tree(plan, .PreOrder, true) { node =>
+        match node {
+            .ParquetScan { name, properties, .. } => {
+                if properties.partition_count == 0 {
+                    fail QueryError { message: "ParquetScan '$name' must have at least 1 partition" }
+                }
+            }
+            .Repartition { partition_count, .. } => {
+                if partition_count == 0 {
+                    fail QueryError { message: "Repartition must have at least 1 partition" }
+                }
+            }
+            .Union { inputs, .. } => {
+                if inputs.is_empty() {
+                    fail QueryError { message: "Union must have at least 1 input" }
+                }
+            }
+            .Broadcast(b) => {
+                if b.consumer_task_count == 0 || b.properties.partition_count == 0 {
+                    fail QueryError { message: "BroadcastExec must have positive consumer_task_count and partitions" }
+                }
+            }
+            .NetworkCoalesce(nc) => {
+                if nc.consumer_tasks == 0 || nc.input_stage.view().task_count == 0 {
+                    fail QueryError { message: "NetworkCoalesceExec must have positive task counts" }
+                }
+            }
+            .NetworkShuffle(ns) => {
+                if ns.input_stage.view().task_count == 0 || ns.producer_partition_count == 0 {
+                    fail QueryError { message: "NetworkShuffleExec must have positive task and partition counts" }
+                }
+            }
+            .NetworkBroadcast(nb) => {
+                if nb.input_stage.view().task_count == 0 || nb.properties.partition_count == 0 {
+                    fail QueryError { message: "NetworkBroadcastExec must have positive task and partition counts" }
+                }
+            }
+            _ => ()
+        }
+        .Continue
+    }?
+}
+
+priv fn treeplan_validate_stage_node(
+    node: ExecNode,
+    consumer_tasks: u64,
+    owner_stage_num: u64,
+    max_tasks: u64,
+    mut seen_stages: Set<u64>
+) fails { QueryError } {
+    let props = node.properties()
+    if props.partition_count == 0 {
+        fail QueryError { message: "Stage $owner_stage_num node ${node.name()} has 0 output partitions" }
+    }
+    match node {
+        .ParquetScan { .. } => ()
+        .Filter { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .Projection { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .Aggregate { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .Sort { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .SortPreservingMerge { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .CoalescePartitions { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .Repartition { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .GlobalLimit { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .LocalLimit { input, .. } => treeplan_validate_stage_node(input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        .Broadcast(b) => {
+            if b.consumer_task_count == 0 {
+                fail QueryError { message: "Stage $owner_stage_num BroadcastExec has 0 consumer_task_count" }
+            }
+            let expected = netex_checked_mul(b.input_partition_count(), b.consumer_task_count, "BroadcastExec")?
+            if b.properties.partition_count != expected {
+                fail QueryError {
+                    message: "Stage $owner_stage_num BroadcastExec partition invariant violated: ${b.properties.partition_count} != $expected"
+                }
+            }
+            treeplan_validate_stage_node(b.input.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        }
+        .HashJoin { left, right, .. } => {
+            treeplan_validate_stage_node(left.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+            treeplan_validate_stage_node(right.view(), consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+        }
+        .Union { inputs, task_idx_map, .. } => {
+            if !task_idx_map.is_empty() {
+                if task_idx_map.len() != consumer_tasks {
+                    fail QueryError {
+                        message: "Stage $owner_stage_num Union task_idx_map len ${task_idx_map.len()} != $consumer_tasks"
+                    }
+                }
+                let widths = child_task_counts(task_idx_map, inputs.len())?
+                for i in 0..inputs.len() {
+                    if widths[i] == 0 || widths[i] > consumer_tasks {
+                        fail QueryError {
+                            message: "Stage $owner_stage_num Union child $i width ${widths[i]} invalid for $consumer_tasks tasks"
+                        }
+                    }
+                    treeplan_validate_stage_node(inputs[i], widths[i], owner_stage_num, max_tasks, mut seen_stages)?
+                }
+            } else {
+                for child in inputs {
+                    treeplan_validate_stage_node(child, consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+                }
+            }
+        }
+        .CustomExtension { children, .. } => {
+            for child in children {
+                treeplan_validate_stage_node(child, consumer_tasks, owner_stage_num, max_tasks, mut seen_stages)?
+            }
+        }
+        .NetworkCoalesce(nc) => {
+            let child_stage = nc.input_stage.view()
+            if child_stage.num >= owner_stage_num {
+                fail QueryError {
+                    message: "Non-monotonic stage numbering: Stage ${child_stage.num} feeds Stage $owner_stage_num"
+                }
+            }
+            let max_group = std.num.max(1u64, netex_div_ceil(child_stage.task_count, consumer_tasks))
+            let expected = netex_checked_mul(child_stage.plan.view().properties().partition_count, max_group, "NetworkCoalesce")?
+            if nc.properties.partition_count != expected {
+                fail QueryError {
+                    message: "Stage $owner_stage_num NetworkCoalesce partition invariant violated: ${nc.properties.partition_count} != $expected"
+                }
+            }
+            treeplan_validate_stage_rec(child_stage, max_tasks, mut seen_stages)?
+        }
+        .NetworkShuffle(ns) => {
+            let child_stage = ns.input_stage.view()
+            if child_stage.num >= owner_stage_num {
+                fail QueryError {
+                    message: "Non-monotonic stage numbering: Stage ${child_stage.num} feeds Stage $owner_stage_num"
+                }
+            }
+            match child_stage.plan.view() {
+                .Repartition { partition_count, hash_keys, .. } => {
+                    if hash_keys.is_empty() {
+                        fail QueryError { message: "Stage ${child_stage.num} shuffle head must be hash partitioned" }
+                    }
+                    let expected_prod = match ns.mode {
+                        .Direct => netex_checked_mul(ns.output_partitions(), consumer_tasks, "NetworkShuffle")?
+                        .TwoPhase { .. } => consumer_tasks
+                    }
+                    if partition_count != expected_prod {
+                        fail QueryError {
+                            message: "Stage ${child_stage.num} shuffle producer partitions $partition_count != $expected_prod"
+                        }
+                    }
+                }
+                _ => fail QueryError { message: "Stage ${child_stage.num} shuffle producer head must be Repartition" }
+            }
+            treeplan_validate_stage_rec(child_stage, max_tasks, mut seen_stages)?
+        }
+        .NetworkBroadcast(nb) => {
+            let child_stage = nb.input_stage.view()
+            if child_stage.num >= owner_stage_num {
+                fail QueryError {
+                    message: "Non-monotonic stage numbering: Stage ${child_stage.num} feeds Stage $owner_stage_num"
+                }
+            }
+            match child_stage.plan.view() {
+                .Broadcast(b) => {
+                    if b.consumer_task_count != consumer_tasks {
+                        fail QueryError {
+                            message: "Stage ${child_stage.num} BroadcastExec consumer_task_count ${b.consumer_task_count} != $consumer_tasks"
+                        }
+                    }
+                    if nb.properties.partition_count != b.input_partition_count() {
+                        fail QueryError {
+                            message: "Stage $owner_stage_num NetworkBroadcast partitions ${nb.properties.partition_count} != ${b.input_partition_count()}"
+                        }
+                    }
+                }
+                _ => fail QueryError { message: "Stage ${child_stage.num} broadcast producer head must be BroadcastExec" }
+            }
+            treeplan_validate_stage_rec(child_stage, max_tasks, mut seen_stages)?
+        }
+    }
+}
+
+priv fn treeplan_validate_stage_rec(
+    stage: ExecutionStage,
+    max_tasks: u64,
+    mut seen_stages: Set<u64>
+) fails { QueryError } {
+    if stage.num == 0 {
+        fail QueryError { message: "Stage number must be >= 1" }
+    }
+    if stage.task_count == 0 || stage.task_count > max_tasks {
+        fail QueryError {
+            message: "Stage ${stage.num} task_count ${stage.task_count} outside valid bounds 1..=$max_tasks"
+        }
+    }
+    if !seen_stages.insert(stage.num) {
+        fail QueryError { message: "Duplicate stage number ${stage.num} in ExecutionStage tree" }
+    }
+    let expected_inputs = netex_find_input_stage_nums(stage.plan.view())
+    if stage.input_stages != expected_inputs {
+        fail QueryError { message: "Stage ${stage.num} input_stages metadata does not match embedded boundaries" }
+    }
+    treeplan_validate_stage_node(stage.plan.view(), stage.task_count, stage.num, max_tasks, mut seen_stages)?
+}
+
+/// Validate every stage's numbering, task bounds (`1..=max_tasks`), and partition invariants.
+pub fn validate_execution_stage_tree(root: ExecutionStage, max_tasks: u64) fails { QueryError } {
+    let seen = Set.new<u64>()
+    treeplan_validate_stage_rec(root, max_tasks, mut seen)?
+    // Verify contiguous stage numbering 1..=root.num.
+    if seen.len() != root.num {
+        fail QueryError {
+            message: "Non-contiguous stage numbering: expected ${root.num} stages, found ${seen.len()}"
+        }
+    }
+    for s in 1..=root.num {
+        if !seen.contains(s) {
+            fail QueryError { message: "Missing Stage $s in ExecutionStage tree" }
+        }
+    }
+}
+
+/// Transform an arbitrary `ExecNode` physical plan tree into a validated multi-stage
+/// `ExecutionStage` tree matching `datafusion-distributed` 6.0.0:
+///   1. Insert `BroadcastExec` on broadcast-safe `CollectLeft` `HashJoin` build sides
+///   2. Inject `NetworkShuffle`, `NetworkBroadcast`, and `NetworkCoalesce` boundaries and
+///      isolate `Union` (including nested union) child task counts via `union_task_count` + `split_children`
+///   3. Prepare network boundaries (scale producer heads, elide redundant 1-to-1 and adjacent boundaries)
+///   4. Push `GlobalLimit` (`skip + fetch`) and fetch bounds through `NetworkCoalesce`
+///   5. Assign deterministic monotonic stage numbers (`Stage 1`, ..., root `Stage N`) and validate invariants.
+pub fn inject_network_boundaries_tree(
+    move plan: ExecNode,
+    config: DistributedPlanConfig
+) -> ExecutionStage fails { QueryError } {
+    treeplan_validate_input(plan, config)?
+    let with_broadcasts = insert_broadcast_execs_tree(move plan, config.broadcast_joins)?
+    let next_stage_id: u64 = 1
+    let injected = treeplan_inject_rec(move with_broadcasts, false, true, config, mut next_stage_id)?
+    let root_tasks = injected.ann.annotation.as_usize()
+    let staged = prepare_network_boundaries_tree(move injected.node, root_tasks, config)?
+    let final_plan = if config.push_fetch {
+        push_fetch_into_network_coalesce_tree(staged.plan.take())?
+    } else {
+        staged.plan.take()
+    }
+    let final_stage = treeplan_assign_stage_numbers(move final_plan, staged.task_count, config.query_id)?
+    validate_execution_stage_tree(final_stage, config.max_tasks)?
+    final_stage
+}
+
+priv fn treeplan_has_network_boundary(node: ExecNode) -> bool {
+    let found = false
+    let _ = visit_exec_tree(node, .PreOrder, false) { n =>
+        if n.is_network_boundary() {
+            found = true
+            return .Stop
+        }
+        .Continue
+    }
+    found
+}
+
+/// Coordinator-level distributed planning entry point mirroring `distributed_query_planner.rs::create_distributed_plan`:
+/// wraps multi-partition root plans in `CoalescePartitions` so the root coordinator stage emits a
+/// single coalesced stream on 1 task, and falls back to the original single-stage plan if no
+/// network boundary survives.
+pub fn create_distributed_plan_tree(
+    move plan: ExecNode,
+    config: DistributedPlanConfig
+) -> ExecutionStage fails { QueryError } {
+    treeplan_validate_input(plan, config)?
+    let original = plan.clone()
+    let shaped = if !treeplan_has_network_boundary(plan) && plan.properties().partition_count > 1 {
+        ExecNode.CoalescePartitions { input: Box.new(move plan), fetch: .None }
+    } else {
+        move plan
+    }
+    let stage = inject_network_boundaries_tree(move shaped, config)?
+    if !treeplan_has_network_boundary(stage.plan.view()) {
+        let single = ExecutionStage {
+            query_id: config.query_id,
+            num: 1,
+            plan: Box.new(move original),
+            task_count: 1,
+            workers: [],
+            input_stages: []
+        }
+        validate_execution_stage_tree(single, config.max_tasks)?
+        return single
+    }
+    stage
+}

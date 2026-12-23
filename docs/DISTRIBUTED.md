@@ -50,16 +50,16 @@ doctests and workspace examples outside this crate are also excluded.
 
 Each mapped production entry names the Blood file and function to inspect.
 The status describes the individual function. It does not establish parity
-for its enclosing Rust type or module. The review mapped 61 of the
+for its enclosing Rust type or module. The review mapped 253 of the
 827 production entries. Other algorithms described in [PORT.md](../PORT.md)
 have yet to be traced to individual functions.
 
 | Status | Production entries | Meaning |
 | --- | ---: | --- |
-| `ported` | 41 | The Blood implementation carries over the function's algorithm. Type, ownership and error handling follow Blood conventions. |
-| `adapted` | 14 | The Blood version changes the contract or supporting interface. |
-| `partial` | 6 | Only a subset of the upstream function is implemented. |
-| `unmapped` | 766 | No reviewed function mapping yet. |
+| `ported` | 182 | The Blood implementation carries over the function's algorithm. Type, ownership and error handling follow Blood conventions. |
+| `adapted` | 68 | The Blood version changes the contract or supporting interface. |
+| `partial` | 3 | Only a subset of the upstream function is implemented. |
+| `unmapped` | 574 | No reviewed function mapping yet. |
 
 To find the next unmapped production functions, run
 

@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace datatransfusion
+
+priv fn wuf_decode_u64(bytes: [u8]) -> u64 fails { QueryError } {
+    if bytes.len() != 8u64 {
+        fail QueryError { message: "expected 8-byte u64 payload" }
+    }
+    std.bytes.load_u64_le(bytes, 0u64)
+}
+
+priv fn wuf_encode_u64(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "WorkUnitId round-trips through 16-byte big-endian encoding and rejects bad lengths" {
+    let id = work_unit_id_new(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
+    let raw = work_unit_id_to_bytes(id)
+    assert raw.len() == 16u64
+    assert work_unit_id_from_bytes(raw.view_of())? == id
+    assert (try work_unit_id_from_bytes([])).is_err()
+    assert (try work_unit_id_from_bytes([1u8, 2u8, 3u8])).is_err()
+    let a = work_unit_id_generate()
+    let b = work_unit_id_generate()
+    assert a != b
+}
+
+test "WorkUnitFeed local/remote proto round-trip and provider accessors match upstream" {
+    let init_items: Vec<u64> = [10u64, 20u64, 30u64, 40u64, 50u64]
+    let provider = local_work_unit_provider_from_items<u64>(3u64, move init_items, .RoundRobin)?
+    let feed = work_unit_feed_new(move provider)
+    assert work_unit_feed_inner(feed).is_some()
+    assert work_unit_feed_try_inner(feed)?.partitions.len() == 3u64
+    assert work_unit_feed_pull(feed, 0u64, { raw => try wuf_decode_u64(raw) })? == [10u64, 40u64]
+    assert work_unit_feed_pull(feed, 1u64, { raw => try wuf_decode_u64(raw) })? == [20u64, 50u64]
+    assert work_unit_feed_pull(feed, 2u64, { raw => try wuf_decode_u64(raw) })? == [30u64]
+    assert (try work_unit_feed_pull(feed, 3u64, { raw => try wuf_decode_u64(raw) })).is_err()
+
+    let added = work_unit_feed_inner_mut(mut feed) { mut p => local_work_unit_provider_push(mut p, 2u64, 60u64) ?? () }
+    assert added.is_some()
+    let count = work_unit_feed_try_inner_mut(mut feed) { mut p => p.partitions[2u64].len() }?
+    assert count == 2u64
+    assert work_unit_feed_metrics(feed).units_enqueued == 6u64
+
+    let proto = work_unit_feed_to_proto(feed)
+    assert proto.id.len() == 16u64
+    let remote = work_unit_feed_from_proto<u64>(proto)?
+    assert remote.id == feed.id
+    assert work_unit_feed_inner(remote).is_none()
+    assert (try work_unit_feed_try_inner(remote)).is_err()
+    assert work_unit_feed_inner_mut(mut remote) { mut _p => 1u64 }.is_none()
+    assert (try work_unit_feed_try_inner_mut(mut remote) { mut _p => 1u64 }).is_err()
+    assert (try work_unit_feed_pull(remote, 0u64, { raw => try wuf_decode_u64(raw) })).is_err()
+
+    work_unit_feed_register_remote_partition(mut remote, 0u64, [wuf_encode_u64(100u64), wuf_encode_u64(200u64)])?
+    assert work_unit_feed_pull(remote, 0u64, { raw => try wuf_decode_u64(raw) })? == [100u64, 200u64]
+    assert work_unit_feed_metrics(remote).bytes_transferred == 16u64
+    assert work_unit_feed_metrics(remote).units_enqueued == 2u64
+
+    let remote_copy = work_unit_feed_from_proto<u64>(work_unit_feed_to_proto(feed))?
+    assert work_unit_feed_into_inner(move remote_copy).is_none()
+    let remote_copy2 = work_unit_feed_from_proto<u64>(work_unit_feed_to_proto(feed))?
+    assert (try work_unit_feed_try_into_inner(move remote_copy2)).is_err()
+
+    let inner_local = work_unit_feed_try_into_inner(move feed)?
+    assert inner_local.partitions.len() == 3u64
+}
+
+test "WorkUnitQueue FIFO mode preserves exact arrival order, close-drain, and remaining counts" {
+    let q = work_unit_queue_new(2u64, .Fifo)?
+    defer work_unit_queue_release(move q)
+
+    assert work_unit_queue_partition_count(q) == 2u64
+    assert work_unit_queue_mode(q) == .Fifo
+    assert work_unit_queue_id(q) == q.id
+    assert work_unit_queue_remaining(q) == 0u64
+    assert work_unit_queue_try_claim(mut q, 0u64)? == .Empty
+    work_unit_queue_push(mut q, work_unit_from_id(1u64))?
+    work_unit_queue_push(mut q, work_unit_from_id(2u64))?
+    work_unit_queue_push_batch(mut q, [work_unit_from_id(3u64), work_unit_from_id(4u64), work_unit_from_id(5u64)])?
+    assert work_unit_queue_remaining(q) == 5u64
+    assert work_unit_queue_remaining_for_partition(q, 0u64)? == 5u64
+
+    work_unit_queue_close(mut q)
+    assert work_unit_queue_is_closed(q) && !work_unit_queue_is_cancelled(q) && !work_unit_queue_is_drained(q)
+    assert (try work_unit_queue_push(mut q, work_unit_from_id(6u64))).is_err()
+
+    let seen: Vec<u64> = []
+    loop {
+        match work_unit_queue_try_claim(mut q, 0u64)? {
+            .Unit(u) => { seen.push(u.id); work_unit_queue_mark_completed(mut q, 1u64) }
+            .Closed => break
+            _ => assert false
+        }
+    }
+    assert seen == [1u64, 2u64, 3u64, 4u64, 5u64]
+    assert work_unit_queue_remaining(q) == 0u64 && work_unit_queue_is_drained(q)
+    let m = work_unit_queue_metrics(q)
+    assert m.units_enqueued == 5u64 && m.units_claimed == 5u64 && m.units_completed == 5u64 && m.units_stolen == 0u64
+}
+
+test "WorkUnitQueue RoundRobin mode assigns partitions deterministically without stealing" {
+    let q = work_unit_queue_new(3u64, .RoundRobin)?
+    defer work_unit_queue_release(move q)
+
+    for i in 0u64..9u64 {
+        work_unit_queue_push(mut q, work_unit_from_id(i))?
+    }
+    assert work_unit_queue_remaining(q) == 9u64
+    assert work_unit_queue_remaining_for_partition(q, 0u64)? == 3u64
+    assert work_unit_queue_remaining_for_partition(q, 1u64)? == 3u64
+    assert work_unit_queue_remaining_for_partition(q, 2u64)? == 3u64
+
+    work_unit_queue_close(mut q)
+    let p0: Vec<u64> = []
+    while work_unit_queue_try_claim(mut q, 0u64)? is .Unit(u) { p0.push(u.id) }
+    assert p0 == [0u64, 3u64, 6u64]
+    assert work_unit_queue_try_claim(mut q, 0u64)? == .Closed
+    // Partition 0 did NOT steal from partition 1 or 2.
+    assert work_unit_queue_remaining_for_partition(q, 1u64)? == 3u64
+    assert work_unit_queue_remaining_for_partition(q, 2u64)? == 3u64
+
+    // Deterministic round-robin claiming across remaining partitions.
+    let rr: Vec<u64> = []
+    while work_unit_queue_try_claim_round_robin(mut q) is .Unit(u) { rr.push(u.id) }
+    assert rr == [1u64, 2u64, 4u64, 5u64, 7u64, 8u64]
+    assert work_unit_queue_try_claim_round_robin(mut q) == .Closed
+    assert work_unit_queue_is_drained(q)
+}
+
+test "WorkUnitQueue PartitionStealing steals from busiest sibling partition deterministically" {
+    let q = work_unit_queue_new(3u64, .PartitionStealing)?
+    defer work_unit_queue_release(move q)
+
+    // Load partition 2 heavily, leave partition 0 empty and partition 1 with one item.
+    work_unit_queue_push_for_partition(mut q, 1u64, work_unit_from_id(100u64))?
+    work_unit_queue_push_for_partition(mut q, 2u64, work_unit_from_id(200u64))?
+    work_unit_queue_push_for_partition(mut q, 2u64, work_unit_from_id(201u64))?
+    work_unit_queue_push_for_partition(mut q, 2u64, work_unit_from_id(202u64))?
+    work_unit_queue_close(mut q)
+
+    // Partition 0 is empty -> steals from busiest sibling (partition 2, tail = 202).
+    assert work_unit_queue_try_claim(mut q, 0u64)? == .Unit(work_unit_from_id(202u64))
+    assert work_unit_queue_metrics(q).units_stolen == 1u64
+    // Partition 1 takes its own local item first (FIFO = 100).
+    assert work_unit_queue_try_claim(mut q, 1u64)? == .Unit(work_unit_from_id(100u64))
+    assert work_unit_queue_metrics(q).units_stolen == 1u64
+    // Partition 2 takes its own oldest item (FIFO = 200).
+    assert work_unit_queue_try_claim(mut q, 2u64)? == .Unit(work_unit_from_id(200u64))
+    // Partition 0 steals remaining 201 from partition 2.
+    assert work_unit_queue_try_claim(mut q, 0u64)? == .Unit(work_unit_from_id(201u64))
+    assert work_unit_queue_metrics(q).units_stolen == 2u64
+    assert work_unit_queue_try_claim(mut q, 0u64)? == .Closed
+    assert work_unit_queue_is_drained(q)
+}
+
+priv fn wuf_test_record_hit(counts: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, idx: u64) {
+    std.sync.Shared.with_mutex(counts) { mut c => c[idx] += 1u64 }
+}
+
+priv fn wuf_test_cancel_after_delay(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(5)) ?? ()
+    wuf_shared_cancel(q)
+}
+
+priv fn wuf_test_blocking_claim(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>, partition: u64, timeout_ns: u64)
+    -> WorkUnitClaim fails { QueryError } {
+    wuf_shared_claim_blocking(q, partition, .Some(timeout_ns))?
+}
+
+priv fn wuf_test_produce_items(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>, n_items: u64, n_workers: u64,
+                               mode: WorkUnitDistributionMode, seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for i in 0u64..n_items {
+        let u = work_unit_new(i, "unit-$i", wuf_encode_u64(i))
+        if mode == .PartitionStealing {
+            let target = rng.below(n_workers)
+            wuf_shared_push_for_partition(q, target, u) ?? ()
+        } else {
+            wuf_shared_push(q, u) ?? ()
+        }
+    }
+    wuf_shared_close(q)
+}
+
+priv fn wuf_test_consume_worker(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>,
+                                counts: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+                                worker_id: u64) -> u64 fails { QueryError } {
+    let local_seen: u64 = 0u64
+    loop {
+        match wuf_shared_claim_blocking(q, worker_id, .Some(5_000_000_000u64))? {
+            .Unit(u) => {
+                wuf_test_record_hit(counts, u.id)
+                wuf_shared_mark_completed(q, 1u64)
+                local_seen += 1u64
+            }
+            .Closed | .Cancelled | .Empty => break
+        }
+    }
+    local_seen
+}
+
+test "WorkUnitQueue cancellation discards pending items and wakes blocked waiters" {
+    provide { std.tasks.PoolTasks } {
+        let q = work_unit_queue_new_shared(2u64, .PartitionStealing)?
+        defer work_unit_queue_release_shared(move q)
+        wuf_shared_push_batch(q, [work_unit_from_id(42u64), work_unit_from_id(43u64)])?
+        assert wuf_shared_remaining_for_partition(q, 0u64)? == 1u64
+        assert wuf_shared_try_claim_round_robin(q) == .Unit(work_unit_from_id(42u64))
+        wuf_shared_cancel(q)
+        assert wuf_shared_is_cancelled(q) && wuf_shared_is_closed(q) && wuf_shared_is_drained(q)
+        assert wuf_shared_remaining(q) == 0u64
+        assert wuf_shared_try_claim(q, 0u64)? == .Cancelled
+        assert (try wuf_shared_push(q, work_unit_from_id(99u64))).is_err()
+
+        let q2 = work_unit_queue_new_shared(2u64, .Fifo)?
+        defer work_unit_queue_release_shared(move q2)
+        let (got, _) = all {
+            wuf_test_blocking_claim(q2, 0u64, 2_000_000_000u64)?,
+            wuf_test_cancel_after_delay(q2)
+        }
+        assert got == .Cancelled
+    }
+}
+
+test "WorkUnitQueue multi-threaded claiming delivers every work unit exactly once" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let n_workers = 4u64
+        let n_items = 400u64
+        let mode = match seed % 3u64 {
+            0u64 => WorkUnitDistributionMode.Fifo
+            1u64 => WorkUnitDistributionMode.PartitionStealing
+            _ => WorkUnitDistributionMode.RoundRobin
+        }
+        let q = work_unit_queue_new_shared(n_workers, mode)?
+        defer work_unit_queue_release_shared(move q)
+
+        let counts = std.sync.Shared.new_mutex(Vec.filled(n_items, 0u64))
+        defer std.sync.Shared.release_mutex(move counts)
+
+        scope {
+            let producer = fork { wuf_test_produce_items(q, n_items, n_workers, mode, seed) }
+            let workers = Vec.new_linear<std.tasks.Task<u64, QueryError>>()
+            defer std.Vec.drain_with(move workers) { move t => std.tasks.Task.cancel(move t) }
+            for w in 0u64..n_workers {
+                workers.push_linear(fork { wuf_test_consume_worker(q, counts, w)? })
+            }
+
+            std.tasks.Task.join_ok(move producer)
+            let total_claimed: u64 = 0u64
+            while !workers.is_empty() {
+                let popped = try workers.pop_linear()
+                match move popped {
+                    .Ok(t) => { total_claimed += std.tasks.Task.join(move t)? }
+                    .Err(_) => ()
+                }
+            }
+            assert total_claimed == n_items
+        }
+
+        std.sync.Shared.with_mutex(counts) { mut c =>
+            for i in 0u64..n_items {
+                assert c[i] == 1u64
+            }
+        }
+        assert wuf_shared_remaining(q) == 0u64 && wuf_shared_is_drained(q)
+        let m = wuf_shared_metrics(q)
+        assert m.units_enqueued == n_items && m.units_claimed == n_items && m.units_completed == n_items
+    }
+}
+
+test "WorkUnitFeed.to_queue materializes local feed for exact-once work stealing" {
+    let provider = local_work_unit_provider_new<WorkUnit>(3u64, .PartitionStealing)?
+    for i in 0u64..12u64 {
+        local_work_unit_provider_push(mut provider, 0u64, work_unit_from_id(i))?
+    }
+    let feed = work_unit_feed_new(move provider)
+    let q = work_unit_feed_to_queue(feed)?
+    defer work_unit_queue_release_shared(move q)
+
+    assert wuf_shared_id(q) == feed.id
+    assert wuf_shared_remaining(q) == 12u64
+    let seen = Set.new<u64>()
+    let p: u64 = 0u64
+    loop {
+        match wuf_shared_try_claim(q, p)? {
+            .Unit(u) => { assert seen.insert(u.id) }
+            .Closed => break
+            _ => assert false
+        }
+        p = (p + 1u64) % 3u64
+    }
+    assert seen.len() == 12u64
+    assert wuf_shared_metrics(q).units_stolen > 0u64
+}
+
+priv fn wuf_test_push_after_delay(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>, id: u64)
+    needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(5)) ?? ()
+    wuf_shared_push(q, work_unit_from_id(id)) ?? ()
+}
+
+test "WorkUnitQueue claim_blocking times out on open empty queue and wakes on delayed push" {
+    provide { std.tasks.PoolTasks } {
+        let zero_res = try work_unit_queue_new(0u64, .Fifo)
+        match move zero_res {
+            .Ok(zq) => { work_unit_queue_release(move zq); assert false }
+            .Err(_) => ()
+        }
+        let q = work_unit_queue_new_shared(2u64, .PartitionStealing)?
+        defer work_unit_queue_release_shared(move q)
+
+        assert (try wuf_shared_try_claim(q, 2u64)).is_err()
+        assert (try wuf_shared_push_for_partition(q, 2u64, work_unit_from_id(1u64))).is_err()
+        // Timeout expires on open empty queue -> returns .Empty.
+        assert wuf_shared_claim_blocking(q, 0u64, .Some(2_000_000u64))? == .Empty
+
+        // Blocked consumer wakes immediately when producer pushes unit 777.
+        let (claimed, _) = all {
+            wuf_test_blocking_claim(q, 1u64, 2_000_000_000u64)?,
+            wuf_test_push_after_delay(q, 777u64)
+        }
+        assert claimed == .Unit(work_unit_from_id(777u64))
+    }
+}

@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0,
+// src/distributed_planner/statistics/{complexity,complexity_cpu,cost}.rs.
+// Models symbolic per-operator CPU complexity, expression & join-filter column
+// remapping, statistics-backed byte-cost evaluation, stage selectivity
+// estimation, and complexity-based task count sizing.
+namespace datatransfusion
+
+/// Linear complexity atom referencing input/output column byte sizes.
+@derive(Copy, Eq, Show)
+pub enum LinearComplexity {
+    /// Linear in the byte size of input column `i`.
+    Column(u64)
+    /// Linear in the byte size of all input columns.
+    AllColumns
+    /// Linear in the byte size of column `i` from the left child.
+    ColumnFromLeft(u64)
+    /// Linear in the byte size of all columns from the left child.
+    AllColumnsFromLeft
+    /// Linear in the byte size of column `i` from the right child.
+    ColumnFromRight(u64)
+    /// Linear in the byte size of all columns from the right child.
+    AllColumnsFromRight
+    /// Linear in the byte size of all output columns.
+    AllOutputColumns
+}
+
+/// Symbolic CPU complexity expression matching upstream `Complexity`.
+pub enum Complexity {
+    /// Constant complexity.
+    Constant(f32)
+    /// Linear in specific input or output column byte sizes.
+    Linear(LinearComplexity)
+    /// `N * log2(M)`.
+    Log(Box<Complexity>, Box<Complexity>)
+    /// `N + M`.
+    Plus(Box<Complexity>, Box<Complexity>)
+    /// `N * M`.
+    Multiply(Box<Complexity>, Box<Complexity>)
+}
+
+priv fn cplx_eq(a: Complexity, b: Complexity) -> bool {
+    match (a, b) {
+        (.Constant(x), .Constant(y)) => x == y
+        (.Linear(x), .Linear(y)) => x == y
+        (.Log(x1, x2), .Log(y1, y2)) => cplx_eq(x1.view(), y1.view()) && cplx_eq(x2.view(), y2.view())
+        (.Plus(x1, x2), .Plus(y1, y2)) => cplx_eq(x1.view(), y1.view()) && cplx_eq(x2.view(), y2.view())
+        (.Multiply(x1, x2), .Multiply(y1, y2)) => cplx_eq(x1.view(), y1.view()) && cplx_eq(x2.view(), y2.view())
+        _ => false
+    }
+}
+
+impl std.Eq for Complexity {
+    fn eq(a: Complexity, b: Complexity) -> bool {
+        cplx_eq(a, b)
+    }
+}
+
+priv fn cplx_log(move a: Complexity, move b: Complexity) -> Complexity {
+    match (a, b) {
+        (.Constant(n), .Constant(m)) => {
+            .Constant((n.to_f64() * std.f64.log2(m.to_f64())).to_f32())
+        }
+        (s, o) => .Log(Box.new(move s), Box.new(move o))
+    }
+}
+
+priv fn cplx_multiply(move a: Complexity, move b: Complexity) -> Complexity {
+    match (a, b) {
+        (.Constant(n), .Constant(m)) => .Constant(n * m)
+        (s, o) => .Multiply(Box.new(move s), Box.new(move o))
+    }
+}
+
+priv fn cplx_plus(move a: Complexity, move b: Complexity) -> Complexity {
+    match (a, b) {
+        (.Constant(n), .Constant(m)) => .Constant(n + m)
+        // (A + k1) + k2 = A + (k1 + k2): bubble constants rightward so they fold.
+        (.Plus(x, y), .Constant(m)) => {
+            if y.view() is .Constant(k1) {
+                cplx_plus(x.get(), .Constant(k1 + m))
+            } else {
+                let lhs = Complexity.Plus(move x, move y)
+                .Plus(Box.new(move lhs), Box.new(.Constant(m)))
+            }
+        }
+        (s, o) => {
+            if cplx_eq(s, o) {
+                cplx_multiply(.Constant(2.0f32), move s)
+            } else {
+                .Plus(Box.new(move s), Box.new(move o))
+            }
+        }
+    }
+}
+
+priv fn cplx_trim_parens(s: str) -> str {
+    if s.len() >= 2u64 && s.starts_with("(") && s.ends_with(")") {
+        let mid: view str = s[1u64..(s.len() - 1u64)]
+        return mid.to_owned()
+    }
+    s.clone()
+}
+
+priv fn cplx_format_f32(v: f32) -> str {
+    let f = v.to_f64()
+    if std.f64.is_finite(f) && f == std.f64.trunc(f) && f >= -9_007_199_254_740_992.0 && f <= 9_007_199_254_740_992.0 {
+        return "${f.to_i64()}"
+    }
+    std.text.fmt_f64_fixed(f, 2u64)
+}
+
+/// Format a symbolic Complexity identically to upstream `Complexity`'s `Debug`.
+priv fn cplx_format(c: Complexity) -> str {
+    match c {
+        .Constant(v) => cplx_format_f32(v)
+        .Linear(linear) => match linear {
+            .Column(i) => "Col$i"
+            .AllColumns => "Cols"
+            .ColumnFromLeft(i) => "left_Col$i"
+            .AllColumnsFromLeft => "left_Cols"
+            .ColumnFromRight(i) => "right_Col$i"
+            .AllColumnsFromRight => "right_Cols"
+            .AllOutputColumns => "out_Cols"
+        }
+        .Log(n, m) => "${cplx_format(n.view())}*Log(${cplx_format(m.view())})"
+        .Plus(n, m) => {
+            let lhs = cplx_format(n.view())
+            let rhs = cplx_format(m.view())
+            if n.view() is .Plus(_, _) {
+                "(${cplx_trim_parens(lhs)}+$rhs)"
+            } else {
+                "($lhs+$rhs)"
+            }
+        }
+        .Multiply(n, m) => {
+            let lhs = cplx_format(n.view())
+            let rhs = cplx_format(m.view())
+            if n.view() is .Multiply(_, _) {
+                "(${cplx_trim_parens(lhs)}*$rhs)"
+            } else {
+                "($lhs*$rhs)"
+            }
+        }
+    }
+}
+
+impl std.Show for Complexity {
+    fn show(c: Complexity, mut out: str) {
+        out.push(cplx_format(c))
+    }
+}
+
+/// Statistics for a single stage operator node used to evaluate symbolic costs.
+@derive(Eq, Show)
+pub struct StageNodeStatistics {
+    pub num_rows: Option<u64> = .None
+    pub total_byte_size: Option<u64> = .None
+    pub column_byte_sizes: Vec<Option<u64>> = []
+}
+
+priv fn cplx_ilog2_or_zero(v: u64) -> u64 {
+    if v == 0u64 { 0u64 } else { 63u64 - std.u64.leading_zeros(v) }
+}
+
+priv fn cplx_col_bytes(stats: [StageNodeStatistics], use_last: bool, col_idx: u64) -> Option<u64> {
+    if stats.len() == 0u64 { return .None }
+    let idx = if use_last { stats.len() - 1u64 } else { 0u64 }
+    let cols = stats[idx].column_byte_sizes.view_of()
+    if col_idx >= cols.len() { return .None }
+    cols[col_idx]
+}
+
+priv fn cplx_total_bytes(stats: [StageNodeStatistics], use_last: bool) -> Option<u64> {
+    if stats.len() == 0u64 { return .None }
+    let idx = if use_last { stats.len() - 1u64 } else { 0u64 }
+    stats[idx].total_byte_size
+}
+
+/// Evaluate symbolic complexity into estimated CPU bytes processed
+/// (upstream `Complexity::cost`). Returns `.None` if any required input/output
+/// statistic is absent.
+priv fn cplx_cost(c: Complexity, output_stat: StageNodeStatistics, input_stats: [StageNodeStatistics]) -> Option<u64> {
+    match c {
+        .Constant(v) => {
+            let f = v.to_f64()
+            if std.f64.is_nan(f) || f <= 0.0 { .Some(0u64) }
+            else if f >= std.u64.MAX.to_f64() { .Some(std.u64.MAX) }
+            else { .Some(f.to_u64()) }
+        }
+        .Linear(linear) => match linear {
+            .Column(i) => cplx_col_bytes(input_stats, false, i)
+            .AllColumns => cplx_total_bytes(input_stats, false)
+            .ColumnFromLeft(i) => cplx_col_bytes(input_stats, false, i)
+            .AllColumnsFromLeft => cplx_total_bytes(input_stats, false)
+            .ColumnFromRight(i) => cplx_col_bytes(input_stats, true, i)
+            .AllColumnsFromRight => cplx_total_bytes(input_stats, true)
+            .AllOutputColumns => output_stat.total_byte_size
+        }
+        .Log(n, m) => {
+            let .Some(nv) = cplx_cost(n.view(), output_stat, input_stats) else { return .None }
+            let .Some(mv) = cplx_cost(m.view(), output_stat, input_stats) else { return .None }
+            .Some(nv.saturating_mul(cplx_ilog2_or_zero(mv)))
+        }
+        .Plus(n, m) => {
+            let .Some(nv) = cplx_cost(n.view(), output_stat, input_stats) else { return .None }
+            let .Some(mv) = cplx_cost(m.view(), output_stat, input_stats) else { return .None }
+            .Some(nv.saturating_add(mv))
+        }
+        .Multiply(n, m) => {
+            let .Some(nv) = cplx_cost(n.view(), output_stat, input_stats) else { return .None }
+            let .Some(mv) = cplx_cost(m.view(), output_stat, input_stats) else { return .None }
+            .Some(nv.saturating_mul(mv))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression trees, join filters, and per-expression complexity rules
+// ---------------------------------------------------------------------------
+
+/// Physical expression tree modeled for per-row CPU complexity estimation.
+pub enum ComplexityExpr {
+    /// Column reference at schema index `u64`.
+    Column(u64)
+    /// Constant literal (zero per-row evaluation bytes).
+    Literal
+    /// Any compound operator (Binary, Unary, Cast, Case, Like, ScalarFunc, ...).
+    Op(Vec<ComplexityExpr>)
+}
+
+/// Side of a join from which an intermediate JoinFilter column originates.
+@derive(Copy, Eq, Show)
+pub enum JoinColumnSide {
+    Left
+    Right
+    /// Sentinel column belonging to neither side (e.g. mark join).
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub struct JoinColumnIndex {
+    pub index: u64
+    pub side: JoinColumnSide
+}
+
+pub struct JoinFilterSpec {
+    pub expression: ComplexityExpr
+    pub column_indices: Vec<JoinColumnIndex>
+}
+
+priv struct CplxBytesPerRow {
+    processed: Option<Complexity>
+    cols_read: Vec<u64>
+}
+
+/// Internal recursive expression analyzer (upstream `_expression_complexity`).
+/// A leaf column contributes once per compound operation sitting above it.
+priv fn cplx_expression_complexity(expr: ComplexityExpr) -> CplxBytesPerRow {
+    match expr {
+        .Column(idx) => CplxBytesPerRow { processed: .None, cols_read: [idx] }
+        .Literal => CplxBytesPerRow { processed: .None, cols_read: [] }
+        .Op(children) => {
+            let processed: Option<Complexity> = .None
+            let cols_read: Vec<u64> = []
+            for child in children {
+                let c = cplx_expression_complexity(child)
+                if move c.processed is .Some(child_proc) {
+                    let prev = std.mem.replace(mut processed, .None)
+                    processed = match move prev {
+                        .Some(existing) => .Some(cplx_plus(move existing, move child_proc))
+                        .None => .Some(move child_proc)
+                    }
+                }
+                for col_idx in c.cols_read {
+                    let term = Complexity.Linear(.Column(col_idx))
+                    let prev = std.mem.replace(mut processed, .None)
+                    processed = match move prev {
+                        .Some(existing) => .Some(cplx_plus(move existing, move term))
+                        .None => .Some(move term)
+                    }
+                    cols_read.push(col_idx)
+                }
+            }
+            CplxBytesPerRow { processed: move processed, cols_read: move cols_read }
+        }
+    }
+}
+
+/// Per-row CPU cost of evaluating `expr` (upstream `expression_complexity`).
+/// Bare column passthroughs and literals collapse to `Constant(1)`.
+priv fn expression_complexity(expr: ComplexityExpr) -> Complexity {
+    let bpr = cplx_expression_complexity(expr)
+    match move bpr.processed {
+        .Some(c) => move c
+        .None => .Constant(1.0f32)
+    }
+}
+
+/// Complexity of reading and hashing/comparing a join key expression from
+/// either the left or right child (upstream `join_key_complexity`).
+priv fn join_key_complexity(expr: ComplexityExpr, from_left: bool) -> Complexity {
+    let bpr = cplx_expression_complexity(expr)
+    let result: Option<Complexity> = .None
+    for col_idx in bpr.cols_read {
+        let linear = if from_left { LinearComplexity.ColumnFromLeft(col_idx) }
+            else { LinearComplexity.ColumnFromRight(col_idx) }
+        let prev = std.mem.replace(mut result, .None)
+        result = match move prev {
+            .Some(existing) => .Some(cplx_plus(move existing, .Linear(linear)))
+            .None => .Some(.Linear(linear))
+        }
+    }
+    match move result {
+        .Some(c) => move c
+        .None => .Constant(1.0f32)
+    }
+}
+
+/// Rewrite intermediate `LinearComplexity.Column(i)` terms in a join filter's
+/// complexity back to left/right child columns (upstream `remap_filter_columns`).
+priv fn remap_filter_columns(move c: Complexity, column_indices: [JoinColumnIndex]) -> Complexity {
+    match move c {
+        .Constant(v) => .Constant(v)
+        .Linear(.Column(i)) => {
+            if i < column_indices.len() {
+                let entry = column_indices[i]
+                match entry.side {
+                    .Left => .Linear(.ColumnFromLeft(entry.index))
+                    .Right => .Linear(.ColumnFromRight(entry.index))
+                    .None => .Constant(1.0f32)
+                }
+            } else {
+                .Constant(1.0f32)
+            }
+        }
+        .Linear(other) => .Linear(other)
+        .Log(n, m) => cplx_log(
+            remap_filter_columns(n.get(), column_indices),
+            remap_filter_columns(m.get(), column_indices),
+        )
+        .Plus(n, m) => cplx_plus(
+            remap_filter_columns(n.get(), column_indices),
+            remap_filter_columns(m.get(), column_indices),
+        )
+        .Multiply(n, m) => cplx_multiply(
+            remap_filter_columns(n.get(), column_indices),
+            remap_filter_columns(m.get(), column_indices),
+        )
+    }
+}
+
+/// Per-row CPU cost of evaluating a join filter predicate remapped to child
+/// columns (upstream `join_filter_complexity`).
+priv fn join_filter_complexity(filter: JoinFilterSpec) -> Complexity {
+    remap_filter_columns(expression_complexity(filter.expression), filter.column_indices.view_of())
+}
+
+/// Cost of hashing or comparing an expression as a group-by, partition, or sort
+/// key, charging leaf column bytes even for bare columns
+/// (upstream `hash_or_comparison_key_complexity`).
+priv fn hash_or_comparison_key_complexity(expr: ComplexityExpr) -> Complexity {
+    let bpr = cplx_expression_complexity(expr)
+    let result: Option<Complexity> = .None
+    for col_idx in bpr.cols_read {
+        let prev = std.mem.replace(mut result, .None)
+        result = match move prev {
+            .Some(existing) => .Some(cplx_plus(move existing, .Linear(.Column(col_idx))))
+            .None => .Some(.Linear(.Column(col_idx)))
+        }
+    }
+    match move result {
+        .Some(c) => move c
+        .None => .Constant(1.0f32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Physical operator taxonomy & upstream complexity_cpu
+// ---------------------------------------------------------------------------
+
+/// Physical plan operator kinds modeled by upstream `complexity_cpu`.
+pub enum OperatorKind {
+    NestedLoopJoin { filter: Option<JoinFilterSpec> = .None }
+    CrossJoin
+    Sort { exprs: Vec<ComplexityExpr>, fetch: Option<u64> = .None }
+    HashJoin {
+        on_left: Vec<ComplexityExpr>
+        on_right: Vec<ComplexityExpr>
+        filter: Option<JoinFilterSpec> = .None
+    }
+    SortMergeJoin {
+        on_left: Vec<ComplexityExpr>
+        on_right: Vec<ComplexityExpr>
+        filter: Option<JoinFilterSpec> = .None
+    }
+    SymmetricHashJoin {
+        on_left: Vec<ComplexityExpr>
+        on_right: Vec<ComplexityExpr>
+        filter: Option<JoinFilterSpec> = .None
+    }
+    Aggregate {
+        group_exprs: Vec<ComplexityExpr> = []
+        filter_exprs: Vec<ComplexityExpr> = []
+    }
+    WindowAgg { partition_keys: Vec<ComplexityExpr> = [] }
+    BoundedWindowAgg { partition_keys: Vec<ComplexityExpr> = [] }
+    SortPreservingMerge { exprs: Vec<ComplexityExpr> }
+    Filter { predicate: ComplexityExpr }
+    Projection { exprs: Vec<ComplexityExpr> }
+    RepartitionHash { exprs: Vec<ComplexityExpr> }
+    RepartitionRange { exprs: Vec<ComplexityExpr> }
+    RepartitionRoundRobin
+    RepartitionUnknown
+    DataSource
+    GlobalLimit
+    LocalLimit
+    CoalescePartitions
+    Broadcast
+    Union
+    ChildrenIsolatorUnion
+    Interleave
+    Empty
+    Cooperative
+    Unnest
+    PartialSort { exprs: Vec<ComplexityExpr> }
+    PartitionedTopK { exprs: Vec<ComplexityExpr> }
+    PiecewiseMergeJoin
+    Unknown { name: str }
+}
+
+priv fn cplx_operator_name(op: OperatorKind) -> str {
+    match op {
+        .NestedLoopJoin { .. } => "NestedLoopJoinExec"
+        .CrossJoin => "CrossJoinExec"
+        .Sort { fetch, .. } => if fetch.is_some() { "SortExec(TopK)" } else { "SortExec" }
+        .HashJoin { .. } => "HashJoinExec"
+        .SortMergeJoin { .. } => "SortMergeJoinExec"
+        .SymmetricHashJoin { .. } => "SymmetricHashJoinExec"
+        .Aggregate { .. } => "AggregateExec"
+        .WindowAgg { .. } => "WindowAggExec"
+        .BoundedWindowAgg { .. } => "BoundedWindowAggExec"
+        .SortPreservingMerge { .. } => "SortPreservingMergeExec"
+        .Filter { .. } => "FilterExec"
+        .Projection { .. } => "ProjectionExec"
+        .RepartitionHash { .. } => "RepartitionExec(Hash)"
+        .RepartitionRange { .. } => "RepartitionExec(Range)"
+        .RepartitionRoundRobin => "RepartitionExec(RoundRobin)"
+        .RepartitionUnknown => "RepartitionExec(Unknown)"
+        .DataSource => "DataSourceExec"
+        .GlobalLimit => "GlobalLimitExec"
+        .LocalLimit => "LocalLimitExec"
+        .CoalescePartitions => "CoalescePartitionsExec"
+        .Broadcast => "BroadcastExec"
+        .Union => "UnionExec"
+        .ChildrenIsolatorUnion => "ChildrenIsolatorUnionExec"
+        .Interleave => "InterleaveExec"
+        .Empty => "EmptyExec"
+        .Cooperative => "CooperativeExec"
+        .Unnest => "UnnestExec"
+        .PartialSort { .. } => "PartialSortExec"
+        .PartitionedTopK { .. } => "PartitionedTopKExec"
+        .PiecewiseMergeJoin => "PiecewiseMergeJoinExec"
+        .Unknown { name } => name.clone()
+    }
+}
+
+/// Calculate the symbolic CPU cost for a single physical plan node without
+/// recursing into children (port of upstream `complexity_cpu`).
+priv fn complexity_cpu(op: OperatorKind) -> Complexity {
+    match op {
+        .NestedLoopJoin { filter } => {
+            let n = Complexity.Linear(.AllColumnsFromLeft)
+            let m = Complexity.Linear(.AllColumnsFromRight)
+            let c = cplx_multiply(move n, move m)
+            if filter is .Some(f) {
+                c = cplx_plus(move c, join_filter_complexity(f))
+            }
+            c
+        }
+        .CrossJoin => {
+            cplx_multiply(.Linear(.AllColumnsFromLeft), .Linear(.AllColumnsFromRight))
+        }
+        .Sort { exprs, fetch } => {
+            let input = Complexity.Linear(.AllColumns)
+            for expr in exprs {
+                input = cplx_plus(move input, hash_or_comparison_key_complexity(expr))
+            }
+            if fetch.is_some() {
+                return cplx_log(move input, .Linear(.AllOutputColumns))
+            }
+            let rhs = input.clone()
+            cplx_log(move input, move rhs)
+        }
+        .HashJoin { on_left, on_right, filter } => {
+            let c = cplx_plus(.Linear(.AllColumnsFromLeft), .Linear(.AllColumnsFromLeft))
+            for lk in on_left {
+                c = cplx_plus(move c, join_key_complexity(lk, true))
+            }
+            c = cplx_plus(move c, .Linear(.AllColumnsFromRight))
+            for rk in on_right {
+                c = cplx_plus(move c, join_key_complexity(rk, false))
+            }
+            if filter is .Some(f) {
+                c = cplx_plus(move c, join_filter_complexity(f))
+            }
+            c
+        }
+        .SortMergeJoin { on_left, on_right, filter } => {
+            let acc: Option<Complexity> = .None
+            for lk in on_left {
+                let term = join_key_complexity(lk, true)
+                let prev = std.mem.replace(mut acc, .None)
+                acc = match move prev {
+                    .Some(existing) => .Some(cplx_plus(move existing, move term))
+                    .None => .Some(move term)
+                }
+            }
+            for rk in on_right {
+                let term = join_key_complexity(rk, false)
+                let prev = std.mem.replace(mut acc, .None)
+                acc = match move prev {
+                    .Some(existing) => .Some(cplx_plus(move existing, move term))
+                    .None => .Some(move term)
+                }
+            }
+            if filter is .Some(f) {
+                let term = join_filter_complexity(f)
+                let prev = std.mem.replace(mut acc, .None)
+                acc = match move prev {
+                    .Some(existing) => .Some(cplx_plus(move existing, move term))
+                    .None => .Some(move term)
+                }
+            }
+            match move acc {
+                .Some(c) => move c
+                .None => .Constant(1.0f32)
+            }
+        }
+        .SymmetricHashJoin { on_left, on_right, filter } => {
+            let c = cplx_plus(.Linear(.AllColumnsFromLeft), .Linear(.AllColumnsFromLeft))
+            for lk in on_left {
+                c = cplx_plus(move c, join_key_complexity(lk, true))
+            }
+            c = cplx_plus(move c, .Linear(.AllColumnsFromRight))
+            c = cplx_plus(move c, .Linear(.AllColumnsFromRight))
+            for rk in on_right {
+                c = cplx_plus(move c, join_key_complexity(rk, false))
+            }
+            if filter is .Some(f) {
+                c = cplx_plus(move c, join_filter_complexity(f))
+            }
+            c
+        }
+        .Aggregate { group_exprs, filter_exprs } => {
+            let c = Complexity.Linear(.AllColumns)
+            for ge in group_exprs {
+                c = cplx_plus(move c, hash_or_comparison_key_complexity(ge))
+            }
+            for fe in filter_exprs {
+                c = cplx_plus(move c, expression_complexity(fe))
+            }
+            c
+        }
+        .WindowAgg { partition_keys } | .BoundedWindowAgg { partition_keys } => {
+            let c = Complexity.Linear(.AllColumns)
+            for pk in partition_keys {
+                c = cplx_plus(move c, hash_or_comparison_key_complexity(pk))
+            }
+            c
+        }
+        .SortPreservingMerge { exprs } | .PartialSort { exprs } | .PartitionedTopK { exprs } => {
+            let n = Complexity.Linear(.AllColumns)
+            for e in exprs {
+                n = cplx_plus(move n, hash_or_comparison_key_complexity(e))
+            }
+            n
+        }
+        .Filter { predicate } => {
+            cplx_plus(.Linear(.AllOutputColumns), expression_complexity(predicate))
+        }
+        .Projection { exprs } => {
+            let acc: Option<Complexity> = .None
+            for e in exprs {
+                let term = expression_complexity(e)
+                let prev = std.mem.replace(mut acc, .None)
+                acc = match move prev {
+                    .Some(existing) => .Some(cplx_plus(move existing, move term))
+                    .None => .Some(move term)
+                }
+            }
+            match move acc {
+                .Some(c) => move c
+                .None => .Constant(1.0f32)
+            }
+        }
+        .RepartitionHash { exprs } | .RepartitionRange { exprs } => {
+            let n = Complexity.Linear(.AllColumns)
+            for e in exprs {
+                n = cplx_plus(move n, hash_or_comparison_key_complexity(e))
+            }
+            n
+        }
+        .RepartitionRoundRobin | .RepartitionUnknown | .Unnest => {
+            .Linear(.AllColumns)
+        }
+        .DataSource => .Linear(.AllOutputColumns)
+        .GlobalLimit | .LocalLimit | .CoalescePartitions | .Broadcast | .Union
+        | .ChildrenIsolatorUnion | .Interleave | .Empty | .Cooperative => {
+            .Constant(1.0f32)
+        }
+        .PiecewiseMergeJoin => {
+            cplx_plus(.Linear(.AllColumnsFromLeft), .Linear(.AllColumnsFromRight))
+        }
+        .Unknown { .. } => .Linear(.AllOutputColumns)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage complexity & selectivity estimator + complexity-based task scaling
+// ---------------------------------------------------------------------------
+
+/// A node in a stage's physical operator tree annotated with statistics and selectivity.
+pub struct ComplexityPlanNode {
+    pub operator: OperatorKind
+    pub stats: StageNodeStatistics = StageNodeStatistics {}
+    pub selectivity: f64 = 1.0
+    pub children: Vec<ComplexityPlanNode> = []
+}
+
+/// Per-operator complexity breakdown recorded during stage estimation.
+pub struct OperatorComplexity {
+    pub operator_name: str
+    pub symbolic: Complexity
+    pub symbolic_text: str
+    pub cpu_cost_bytes: Option<u64>
+    pub selectivity: f64
+}
+
+/// Aggregated CPU complexity and selectivity estimate for an entire stage.
+pub struct ComplexityEstimate {
+    pub total_cpu_cost_bytes: u64
+    pub has_missing_stats: bool
+    pub effective_selectivity: f64
+    pub operator_costs: Vec<OperatorComplexity>
+}
+
+priv fn cplx_resolve_stats(raw: StageNodeStatistics, child_stats: [StageNodeStatistics]) -> StageNodeStatistics {
+    let resolved = raw.clone()
+    if resolved.num_rows.is_none() && child_stats.len() > 0u64 {
+        let sum_rows: u64 = 0u64
+        let any_rows = false
+        for i in 0u64..child_stats.len() {
+            if child_stats[i].num_rows is .Some(r) {
+                sum_rows = sum_rows.saturating_add(r)
+                any_rows = true
+            }
+        }
+        if any_rows {
+            resolved.num_rows = .Some(sum_rows)
+        }
+    }
+    if resolved.total_byte_size.is_none() && !resolved.column_byte_sizes.is_empty() {
+        let sum_bytes: u64 = 0u64
+        let any_bytes = false
+        for cb in resolved.column_byte_sizes {
+            if cb is .Some(b) {
+                sum_bytes = sum_bytes.saturating_add(b)
+                any_bytes = true
+            }
+        }
+        if any_bytes {
+            resolved.total_byte_size = .Some(sum_bytes)
+        }
+    }
+    resolved
+}
+
+priv fn cplx_walk_stage(
+    node: ComplexityPlanNode,
+    mut total_cpu: u64,
+    mut missing: bool,
+    mut selectivity_acc: f64,
+    mut ops: Vec<OperatorComplexity>
+) -> (StageNodeStatistics, u64, bool, f64) {
+    let child_stats = Vec.with_capacity<StageNodeStatistics>(node.children.len())
+    for child in node.children {
+        let (cs, next_cpu, next_missing, next_sel) = cplx_walk_stage(
+            child,
+            mut total_cpu,
+            mut missing,
+            mut selectivity_acc,
+            mut ops,
+        )
+        total_cpu = next_cpu
+        missing = next_missing
+        selectivity_acc = next_sel
+        child_stats.push(move cs)
+    }
+    let resolved = cplx_resolve_stats(node.stats, child_stats.view_of())
+    let symbolic = complexity_cpu(node.operator)
+    let symbolic_text = cplx_format(symbolic)
+    let cpu_cost = cplx_cost(symbolic, resolved, child_stats.view_of())
+    if cpu_cost is .Some(bytes) {
+        total_cpu = total_cpu.saturating_add(bytes)
+    } else {
+        missing = true
+    }
+    let node_sel = if std.f64.is_finite(node.selectivity) && node.selectivity >= 0.0 {
+        node.selectivity
+    } else {
+        1.0
+    }
+    selectivity_acc = selectivity_acc * node_sel
+    ops.push(OperatorComplexity {
+        operator_name: cplx_operator_name(node.operator),
+        symbolic: move symbolic,
+        symbolic_text: move symbolic_text,
+        cpu_cost_bytes: cpu_cost,
+        selectivity: node_sel,
+    })
+    (move resolved, total_cpu, missing, selectivity_acc)
+}
+
+/// Estimate total CPU byte cost, effective selectivity, and per-operator
+/// complexity breakdown for a physical stage plan (mirrors upstream `calculate_cost`).
+priv fn estimate_stage_complexity(root: ComplexityPlanNode) -> ComplexityEstimate {
+    let total_cpu: u64 = 0u64
+    let missing = false
+    let sel = 1.0
+    let ops: Vec<OperatorComplexity> = []
+    let (_, final_cpu, final_missing, final_sel) = cplx_walk_stage(root, mut total_cpu, mut missing, mut sel, mut ops)
+    ComplexityEstimate {
+        total_cpu_cost_bytes: final_cpu,
+        has_missing_stats: final_missing,
+        effective_selectivity: final_sel,
+        operator_costs: move ops,
+    }
+}
+
+/// Size downstream task count from a `ComplexityEstimate` using upstream's
+/// `prepare_dynamic_plan` formula:
+/// `min(max_tasks, cpu_cost / max(1, bytes_per_partition) / max(1, output_partitions))`,
+/// merged with `base_annotation` (`min`, `max`, `exact`, `range`).
+priv fn scale_tasks_by_complexity(
+    estimate: ComplexityEstimate,
+    bytes_per_partition: u64,
+    output_partitions: u64,
+    max_tasks: u64,
+    base_annotation: TaskCountAnnotation
+) -> TaskCountAnnotation fails { QueryError } {
+    let denom_bytes = std.num.max(1u64, bytes_per_partition).to_f64()
+    let denom_parts = std.num.max(1u64, output_partitions).to_f64()
+    let raw_soft = estimate.total_cpu_cost_bytes.to_f64() / denom_bytes / denom_parts
+    let capped_soft = if max_tasks > 0u64 {
+        std.f64.min(raw_soft, max_tasks.to_f64())
+    } else {
+        raw_soft
+    }
+    let merged = base_annotation.merge(TaskCountAnnotation.soft(capped_soft))?
+    if max_tasks > 0u64 {
+        let req_min = merged.get_min() ?? 1u64
+        if req_min <= max_tasks {
+            return merged.merge(TaskCountAnnotation.max(max_tasks, capped_soft)?)?
+        }
+    }
+    merged
+}
+
+/// Render a stage plan with per-node `O(...)` annotations matching upstream
+/// `complexity_cpu::tests::plan_costs`.
+priv fn cplx_plan_costs_display(root: ComplexityPlanNode) -> str {
+    let out = ""
+    cplx_format_plan_tree(root, 0u64, mut out)
+    out
+}
+
+priv fn cplx_format_plan_tree(node: ComplexityPlanNode, depth: u64, mut out: str) {
+    for _ in 0u64..depth {
+        out.push(" ")
+    }
+    let sym = complexity_cpu(node.operator)
+    out.push("O(${cplx_format(sym)}) | ${cplx_operator_name(node.operator)}\n")
+    for child in node.children {
+        cplx_format_plan_tree(child, depth + 1u64, mut out)
+    }
+}

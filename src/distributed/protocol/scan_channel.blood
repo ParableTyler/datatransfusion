@@ -72,15 +72,24 @@ priv fn serve_scan(fd: std.os.Fd, dir: str, request: [u8])
     }
 }
 
-priv fn receive_scan(fd: std.os.Fd, schema: arrow.Schema, window: ScanWindow, analyze: bool) -> PartitionResult
+priv fn receive_scan_batches(fd: std.os.Fd, schema: arrow.Schema, window: ScanWindow,
+                               order: [SortKey], local_limit: Option<u64>, analyze: bool) -> PartitionResult
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError, std.sys.IoError } {
     let tsv = std.bytes.Bytes.new()
+    let batches: Vec<arrow.RecordBatch> = []
+    let sorted = !order.is_empty()
     let rows: u64 = 0
     let frames: u64 = 0
     loop {
         let frame = receive_frame(fd, REPLY_TIMEOUT_NS)?
         if std.bytes.starts_with(frame, SCAN_END) {
             let counts = check_scan_end(frame, window, rows, frames)?
+            if sorted && !analyze {
+                let run = sort_partition_batches(schema, move batches, order, local_limit) catch {
+                    QueryError { message } => fail RpcError { message }
+                }
+                return PartitionResult { tsv, batch: .Some(move run), counts }
+            }
             return PartitionResult { tsv, counts }
         }
         if std.bytes.starts_with(frame, SCAN_ERROR) {
@@ -96,25 +105,49 @@ priv fn receive_scan(fd: std.os.Fd, schema: arrow.Schema, window: ScanWindow, an
         rows += batch.num_rows()
         frames += 1
         if !analyze {
-            append_batch(mut tsv, batch) catch { QueryError { message } => fail RpcError { message } }
+            if sorted {
+                if local_limit.is_some() {
+                    let top = sort_record_batch(batch, order, local_limit) catch {
+                        QueryError { message } => fail RpcError { message }
+                    }
+                    batches.push(move top)
+                } else {
+                    batches.push(move batch)
+                }
+            } else {
+                append_batch(mut tsv, batch) catch { QueryError { message } => fail RpcError { message } }
+            }
         }
     }
 }
 
+priv fn receive_scan(fd: std.os.Fd, schema: arrow.Schema, window: ScanWindow, analyze: bool) -> PartitionResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError, std.sys.IoError } {
+    let empty: Vec<SortKey> = []
+    receive_scan_batches(fd, schema, window, empty.view_of(), .None, analyze)?
+}
+
 // All retries happen before delivery. A late worker error discards the
 // partition, including any earlier rows that reached the coordinator.
-priv fn remote_projection(scan: ParquetExec, partition: u64, endpoints: Vec<std.sys.SocketAddr>, start: u64,
-                          window: ScanWindow, analyze: bool) -> PartitionResult
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+priv fn remote_projection_ordered(scan: ParquetExec, partition: u64, endpoints: Vec<std.sys.SocketAddr>, start: u64,
+                                  window: ScanWindow, order: [SortKey], local_limit: Option<u64>, analyze: bool)
+    -> PartitionResult needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
     let request = encode_scan_request(scan, partition, window.skip, window.fetch)?
     let (fd, addr) = dial_with_failover(endpoints, start, RpcRoutingOptions {})?
     defer std.sys.Net.close_quiet(move fd)
     try {
         std.sys.Net.set_nonblocking(fd, true)?
         send_frame(fd, request)?
-        receive_scan(fd, scan.properties().schema, window, analyze)?
+        receive_scan_batches(fd, scan.properties().schema, window, order, local_limit, analyze)?
     } catch {
         std.sys.IoError { kind, .. } => fail RpcError { message: "scan RPC ${addr.text()}: ${kind.message()}" }
         RpcError { message } => fail RpcError { message: "scan RPC ${addr.text()}: $message" }
     }
+}
+
+priv fn remote_projection(scan: ParquetExec, partition: u64, endpoints: Vec<std.sys.SocketAddr>, start: u64,
+                          window: ScanWindow, analyze: bool) -> PartitionResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    let empty: Vec<SortKey> = []
+    remote_projection_ordered(scan, partition, endpoints, start, window, empty.view_of(), .None, analyze)?
 }

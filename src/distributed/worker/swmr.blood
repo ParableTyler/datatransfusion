@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0, src/worker/single_write_multi_read.rs.
+namespace datatransfusion
+
+/// Errors returned by [[SingleWriteMultiRead]] operations.
+@derive(Copy, Eq)
+pub enum SwmrError {
+    AlreadyWritten,
+    Timeout,
+    NoValue,
+}
+
+impl std.Show for SwmrError {
+    fn show(e: SwmrError, mut out: str) {
+        match e {
+            .AlreadyWritten => out.push("already written"),
+            .Timeout => out.push("timed out waiting for value"),
+            .NoValue => out.push("sender dropped without writing a value"),
+        }
+    }
+}
+
+priv struct SwmrState<T: std.Portable + std.Storable + std.Clone> {
+    value: Option<T> = .None
+    read_started: bool = false
+    closed: bool = false
+    version: u64 = 0
+    waiting_readers: u64 = 0
+}
+
+priv enum SwmrPoll<T> {
+    Ready(T),
+    Wait,
+    Closed,
+}
+
+/// Synchronization primitive allowing multiple readers to wait for a value written by a producer.
+/// Writers may replace an unconsumed value until a reader starts consuming it or the slot is sealed.
+pub linear struct SingleWriteMultiRead<T: std.Portable + std.Storable + std.Clone> {
+    priv state: std.sync.Shared<std.sync.Mutex<SwmrState<T>>>
+    priv ready: std.sync.Shared<std.sync.WaitFlag>
+}
+
+pub fn SingleWriteMultiRead.new<T: std.Portable + std.Storable + std.Clone>() -> SingleWriteMultiRead<T> {
+    SingleWriteMultiRead<T> {
+        state: std.sync.Shared.new_mutex<SwmrState<T>>(SwmrState<T> {}),
+        ready: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    }
+}
+
+pub fn SingleWriteMultiRead.default<T: std.Portable + std.Storable + std.Clone>() -> SingleWriteMultiRead<T> {
+    SingleWriteMultiRead.new<T>()
+}
+
+/// Produces another shared handle pointing to the same slot.
+pub fn SingleWriteMultiRead.share<T: std.Portable + std.Storable + std.Clone>(
+    s: SingleWriteMultiRead<T>,
+) -> SingleWriteMultiRead<T> {
+    SingleWriteMultiRead<T> {
+        state: s.state.share(),
+        ready: s.ready.share(),
+    }
+}
+
+/// Returns the number of live shared handles pointing to this slot.
+pub fn SingleWriteMultiRead.strong_count<T: std.Portable + std.Storable + std.Clone>(
+    s: SingleWriteMultiRead<T>,
+) -> u64 {
+    std.sync.Shared.strong_count(s.state)
+}
+
+/// Returns how many reader tasks are currently parked waiting for a value.
+pub fn SingleWriteMultiRead.waiting_reader_count<T: std.Portable + std.Storable + std.Clone>(
+    s: SingleWriteMultiRead<T>,
+) -> u64 {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        st.waiting_readers
+    }
+}
+
+/// Explicitly releases this handle to the slot.
+pub fn SingleWriteMultiRead.release<T: std.Portable + std.Storable + std.Clone>(
+    move s: SingleWriteMultiRead<T>,
+) {
+    let SingleWriteMultiRead { state, ready } = move s
+    std.sync.Shared.release_mutex<SwmrState<T>>(move state)
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move ready) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+/// Writes `item` into the slot. An unconsumed value may be replaced until a reader starts
+/// consuming or the slot is sealed; subsequent writes fail with [[SwmrError.AlreadyWritten]].
+pub fn SingleWriteMultiRead.write<T: std.Portable + std.Storable + std.Clone>(
+    s: SingleWriteMultiRead<T>,
+    item: T,
+) fails { SwmrError } {
+    let (written, displaced): (bool, Option<T>) = std.sync.Shared.with_mutex(s.state) { mut st =>
+        if st.closed && st.value.is_none() {
+            (false, .None)
+        } else if st.value.is_none() || !st.read_started {
+            let prev = std.mem.replace(mut st.value, .Some(item.clone()))
+            st.version = st.version.wrapping_add(1)
+            (true, move prev)
+        } else {
+            (false, .None)
+        }
+    }
+    let _ = move displaced
+    if !written { fail SwmrError.AlreadyWritten }
+    std.sync.Shared.with(s.ready) { f => f.notify_all() }
+}
+
+/// Seals the slot with `item` if `predicate` accepts the current value, preventing further writes.
+/// Returns `true` on replacement, or `false` if empty or rejected by `predicate`.
+/// The displaced value is dropped after releasing the slot's lock.
+pub fn SingleWriteMultiRead.seal_with_value_if<T: std.Portable + std.Storable + std.Clone>(
+    s: SingleWriteMultiRead<T>,
+    predicate: (T) -> bool,
+    item: T,
+) -> bool {
+    loop {
+        let (snapshot, ver): (Option<T>, u64) = std.sync.Shared.with_mutex(s.state) { mut st =>
+            let cur = std.mem.take(mut st.value)
+            let snap = cur.clone()
+            st.value = move cur
+            (move snap, st.version)
+        }
+        let matched = match move snapshot {
+            .Some(current) => predicate(current),
+            .None => return false,
+        }
+        if !matched { return false }
+
+        let (done, previous): (bool, Option<T>) = std.sync.Shared.with_mutex(s.state) { mut st =>
+            if st.version != ver {
+                (false, .None)
+            } else {
+                st.read_started = true
+                st.version = st.version.wrapping_add(1)
+                let prev = std.mem.replace(mut st.value, .Some(item.clone()))
+                (true, move prev)
+            }
+        }
+        let _ = move previous
+        if done { return true }
+    }
+}
+
+/// Reads the current value without blocking and marks reading as started.
+pub fn SingleWriteMultiRead.read_now<T: std.Portable + std.Storable + std.Clone>(
+    s: SingleWriteMultiRead<T>,
+) -> Option<T> {
+    let out: Option<T> = std.sync.Shared.with_mutex(s.state) { mut st =>
+        st.read_started = true
+        let cur = std.mem.take(mut st.value)
+        let copy = cur.clone()
+        st.value = move cur
+        move copy
+    }
+    move out
+}
+
+/// Blocks until a value is written or `timeout_ns` nanoseconds elapse.
+/// Multiple concurrent readers wake together when the writer publishes a value.
+pub fn SingleWriteMultiRead.read<T: std.Portable + std.Storable + std.Clone>(
+    s: SingleWriteMultiRead<T>,
+    timeout_ns: u64,
+) -> T fails { SwmrError } {
+    let first: SwmrPoll<T> = std.sync.Shared.with_mutex(s.state) { mut st =>
+        st.read_started = true
+        let cur = std.mem.take(mut st.value)
+        let copy = cur.clone()
+        st.value = move cur
+        match move copy {
+            .Some(v) => .Ready(move v),
+            .None => if st.closed {
+                .Closed
+            } else {
+                st.waiting_readers += 1
+                .Wait
+            },
+        }
+    }
+    match move first {
+        .Ready(val) => return move val,
+        .Closed => fail SwmrError.NoValue,
+        .Wait => (),
+    }
+
+    let signaled = std.sync.Shared.with(s.ready) { f => f.wait_timeout(timeout_ns) }
+    if !signaled {
+        let late: Option<T> = std.sync.Shared.with_mutex(s.state) { mut st =>
+            if st.waiting_readers > 0 { st.waiting_readers -= 1 }
+            let cur = std.mem.take(mut st.value)
+            let copy = cur.clone()
+            st.value = move cur
+            move copy
+        }
+        match move late {
+            .Some(val) => return move val,
+            .None => fail SwmrError.Timeout,
+        }
+    }
+
+    let after: Option<T> = std.sync.Shared.with_mutex(s.state) { mut st =>
+        if st.waiting_readers > 0 { st.waiting_readers -= 1 }
+        let cur = std.mem.take(mut st.value)
+        let copy = cur.clone()
+        st.value = move cur
+        move copy
+    }
+    match move after {
+        .Some(val) => return move val,
+        .None => fail SwmrError.NoValue,
+    }
+}
+
+/// Marks the slot closed without writing a value (if unwritten), waking any waiting readers
+/// with [[SwmrError.NoValue]]. Readers still receive any previously written value.
+pub fn SingleWriteMultiRead.close<T: std.Portable + std.Storable + std.Clone>(
+    s: SingleWriteMultiRead<T>,
+) {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        st.closed = true
+    }
+    std.sync.Shared.with(s.ready) { f => f.notify_all() }
+}

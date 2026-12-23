@@ -86,9 +86,10 @@ pub struct ProjectionInput {
 }
 
 /// One or more scans with identical ordered output columns. UNION ALL
-/// preserves duplicates. Pagination applies to the combined stream.
+/// preserves duplicates. Optional ORDER BY and pagination apply to the combined stream.
 pub struct ProjectionPlan {
     pub inputs: Vec<ProjectionInput>
+    pub order: Vec<SortKey> = []
     pub limit: Option<u64> = .None
     pub offset: u64 = 0
 }

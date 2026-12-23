@@ -1,0 +1,834 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unit and seeded tests for src/distributed/distributed_planner/tree_planner.blood
+// covering datafusion-distributed 6.0.0 planner invariants, unions, joins, limits,
+// redundant boundary elimination, unequal tasks/partitions, and custom extension codecs.
+namespace datatransfusion
+
+priv fn tp_test_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        arrow.Field.new("k", .Int64, false),
+        arrow.Field.new("v", .Int64, true)
+    ])
+}
+
+priv fn tp_test_props(partitions: u64, ordering: Vec<SortKey> = []) -> PlanProperties {
+    PlanProperties {
+        schema: tp_test_schema(),
+        partition_count: partitions,
+        output_ordering: ordering.clone()
+    }
+}
+
+priv fn tp_test_scan(name: str, partitions: u64, desired: TaskCountAnnotation) -> ExecNode {
+    ExecNode.ParquetScan {
+        name: name.clone(),
+        properties: tp_test_props(partitions),
+        desired_tasks: desired
+    }
+}
+
+priv fn tp_test_count_boundaries(node: ExecNode) -> (u64, u64, u64) {
+    let coalesces: u64 = 0
+    let shuffles: u64 = 0
+    let broadcasts: u64 = 0
+    let _ = visit_exec_tree(node, .PreOrder, true) { n =>
+        match n {
+            .NetworkCoalesce(_) => coalesces += 1
+            .NetworkShuffle(_) => shuffles += 1
+            .NetworkBroadcast(_) => broadcasts += 1
+            _ => ()
+        }
+        .Continue
+    }
+    (coalesces, shuffles, broadcasts)
+}
+
+test "single-stage scan produces Stage 1 with no network boundaries" {
+    let scan = tp_test_scan("only_table", 3, TaskCountAnnotation.exact(1, 1.0)?)
+    let root = inject_network_boundaries_tree(scan.clone(), DistributedPlanConfig { max_tasks: 4 })?
+    assert root.num == 1
+    assert root.task_count == 1
+    assert root.input_stages.is_empty()
+    assert tp_test_count_boundaries(root.plan.view()) == (0, 0, 0)
+
+    // Coordinator planner also falls back to single-stage plan when 1 task needs no network boundary.
+    let coord = create_distributed_plan_tree(move scan, DistributedPlanConfig { max_tasks: 4 })?
+    assert coord.num == 1 && coord.task_count == 1 && coord.input_stages.is_empty()
+
+    // Multi-task scan wrapped by coordinator planner gets Stage 1 (scan) -> Stage 2 (NetworkCoalesce).
+    let multi = tp_test_scan("big_table", 3, TaskCountAnnotation.soft(3.0))
+    let dist = create_distributed_plan_tree(move multi, DistributedPlanConfig { max_tasks: 4 })?
+    assert dist.num == 2 && dist.task_count == 1 && dist.input_stages == [1]
+    assert tp_test_count_boundaries(dist.plan.view()) == (1, 0, 0)
+    match dist.plan.view() {
+        .CoalescePartitions { input, .. } => {
+            match input.view() {
+                .NetworkCoalesce(nc) => {
+                    assert nc.input_tasks() == 3
+                    assert nc.properties().partition_count == 9
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+priv fn tp_test_agg_plan() -> ExecNode {
+    let scan = tp_test_scan("weather", 3, TaskCountAnnotation.soft(3.0))
+    let partial = ExecNode.Aggregate {
+        mode: .Partial,
+        input: Box.new(move scan),
+        properties: tp_test_props(3)
+    }
+    let rep = ExecNode.Repartition {
+        input: Box.new(move partial),
+        partition_count: 4,
+        hash_keys: ["k"]
+    }
+    ExecNode.Aggregate {
+        mode: .FinalPartitioned,
+        input: Box.new(move rep),
+        properties: tp_test_props(4)
+    }
+}
+
+test "scan -> partial agg -> shuffle -> final agg scales producer partitions and respects cardinality factor" {
+    // Default cardinality factor (1.0): Stage 1 has 3 tasks, Stage 2 has 3 tasks, Repartition scaled to 4 * 3 = 12.
+    let s_default = inject_network_boundaries_tree(tp_test_agg_plan(), DistributedPlanConfig { max_tasks: 4 })?
+    assert s_default.num == 2
+    assert s_default.task_count == 3
+    assert s_default.input_stages == [1]
+    assert tp_test_count_boundaries(s_default.plan.view()) == (0, 1, 0)
+    match s_default.plan.view() {
+        .Aggregate { mode: .FinalPartitioned, input, .. } => {
+            match input.view() {
+                .NetworkShuffle(ns) => {
+                    assert ns.input_tasks() == 3
+                    assert ns.output_partitions() == 4
+                    assert ns.properties().partition_count == 4
+                    match ns.input_stage().plan.view() {
+                        .Repartition { partition_count, .. } => assert partition_count == 12
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Upstream test_aggregation with cardinality_task_count_factor = 1.5:
+    // Stage 1 (3 tasks) -> sf = 1/1.5 -> Stage 2 (2 tasks) -> Stage 3 (CoalescePartitions, 1 task).
+    let with_coalesce = ExecNode.CoalescePartitions { input: Box.new(tp_test_agg_plan()), fetch: .None }
+    let s_15 = inject_network_boundaries_tree(
+        move with_coalesce,
+        DistributedPlanConfig { max_tasks: 4, cardinality_task_count_factor: 1.5 }
+    )?
+    assert s_15.num == 3 && s_15.task_count == 1 && s_15.input_stages == [2]
+    let ascii = s_15.display_tree()
+    assert ascii.contains("┌───── Stage 3 ── tasks=1, partitions=1")
+    assert ascii.contains("[Stage 2] => NetworkCoalesceExec: output_partitions=8, input_tasks=2")
+    assert ascii.contains("  ┌───── Stage 2 ── tasks=2, partitions=4")
+    assert ascii.contains("[Stage 1] => NetworkShuffleExec: output_partitions=4, input_tasks=3")
+    assert ascii.contains("    ┌───── Stage 1 ── tasks=3, partitions=8")
+
+    // Upstream test_aggregation_with_high_cardinality_factor (3.0):
+    // Stage 2 shrinks to 1 task -> outer NetworkCoalesce (1->1) is elided!
+    let with_coalesce_hi = ExecNode.CoalescePartitions { input: Box.new(tp_test_agg_plan()), fetch: .None }
+    let s_30 = inject_network_boundaries_tree(
+        move with_coalesce_hi,
+        DistributedPlanConfig { max_tasks: 4, cardinality_task_count_factor: 3.0 }
+    )?
+    assert s_30.num == 2 && s_30.task_count == 1 && s_30.input_stages == [1]
+    assert tp_test_count_boundaries(s_30.plan.view()) == (0, 1, 0)
+
+    // TwoPhase salted shuffle activates when consumer_tasks * output_partitions >= threshold.
+    let s_two_phase = inject_network_boundaries_tree(
+        tp_test_agg_plan(),
+        DistributedPlanConfig { max_tasks: 4, two_step_shuffle_fanout_threshold: 8 }
+    )?
+    let saw_two_phase = false
+    let _ = visit_exec_tree(s_two_phase.plan.view(), .PreOrder, false) { n =>
+        if n is .NetworkShuffle(ns) && ns.mode is .TwoPhase { .. } { saw_two_phase = true }
+        .Continue
+    }
+    assert saw_two_phase
+}
+
+test "scan -> sort -> network coalesce -> sort preserving merge inserts or collapses coalesce cleanly" {
+    let ord: Vec<SortKey> = [SortKey { index: 0, descending: true }]
+    let multi_sort = ExecNode.SortPreservingMerge {
+        input: Box.new(ExecNode.Sort {
+            input: Box.new(tp_test_scan("events_log", 3, TaskCountAnnotation.soft(3.0))),
+            fetch: .None,
+            preserve_partitioning: true,
+            ordering: ord.clone()
+        }),
+        fetch: .None,
+        ordering: ord.clone()
+    }
+    let staged = inject_network_boundaries_tree(move multi_sort, DistributedPlanConfig { max_tasks: 4 })?
+    assert staged.num == 2 && staged.task_count == 1 && staged.input_stages == [1]
+    match staged.plan.view() {
+        .SortPreservingMerge { input, .. } => {
+            match input.view() {
+                .NetworkCoalesce(nc) => {
+                    assert nc.input_tasks() == 3
+                    assert nc.properties().partition_count == 9
+                    assert nc.input_stage().plan.view() is .Sort { .. }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // 1-task child collapses NetworkCoalesce -> single stage!
+    let single_sort = ExecNode.SortPreservingMerge {
+        input: Box.new(ExecNode.Sort {
+            input: Box.new(tp_test_scan("small_log", 3, TaskCountAnnotation.exact(1, 1.0)?)),
+            fetch: .None,
+            preserve_partitioning: true,
+            ordering: ord.clone()
+        }),
+        fetch: .None,
+        ordering: move ord
+    }
+    let collapsed = inject_network_boundaries_tree(move single_sort, DistributedPlanConfig { max_tasks: 4 })?
+    assert collapsed.num == 1 && collapsed.task_count == 1 && collapsed.input_stages.is_empty()
+    assert tp_test_count_boundaries(collapsed.plan.view()) == (0, 0, 0)
+}
+
+test "broadcast hash join (CollectLeft) vs partitioned hash join and unsafe build-emitting joins" {
+    // 1) CollectLeft Inner join with broadcast_joins = true (1-to-many broadcast).
+    let build = ExecNode.CoalescePartitions {
+        input: Box.new(tp_test_scan("dim", 3, TaskCountAnnotation.exact(1, 1.0)?)),
+        fetch: .None
+    }
+    let probe = tp_test_scan("fact", 3, TaskCountAnnotation.soft(4.0))
+    let collect_join = ExecNode.HashJoin {
+        left: Box.new(move build),
+        right: Box.new(move probe),
+        mode: .CollectLeft,
+        properties: tp_test_props(3),
+        join_type: .Inner
+    }
+    let bcast_plan = inject_network_boundaries_tree(collect_join.clone(), DistributedPlanConfig { max_tasks: 4, broadcast_joins: true })?
+    assert bcast_plan.num == 2 && bcast_plan.task_count == 4 && bcast_plan.input_stages == [1]
+    assert tp_test_count_boundaries(bcast_plan.plan.view()) == (0, 0, 1)
+    let ascii = bcast_plan.display_tree()
+    assert ascii.contains("[Stage 1] => NetworkBroadcastExec: partitions_per_consumer=3, stage_partitions=12, input_tasks=1")
+    assert ascii.contains("BroadcastExec: input_partitions=3, consumer_tasks=4, output_partitions=12")
+
+    // 2) Same CollectLeft join with broadcast_joins = false -> pinned to 1 task (no broadcast).
+    let no_bcast = inject_network_boundaries_tree(move collect_join, DistributedPlanConfig { max_tasks: 4, broadcast_joins: false })?
+    assert no_bcast.num == 1 && no_bcast.task_count == 1
+    assert tp_test_count_boundaries(no_bcast.plan.view()) == (0, 0, 0)
+
+    // 3) CollectLeft with Left join type is NOT broadcast-safe -> stays pinned to 1 task even when broadcast_joins = true.
+    let left_collect = ExecNode.HashJoin {
+        left: Box.new(ExecNode.CoalescePartitions {
+            input: Box.new(tp_test_scan("dim_l", 3, TaskCountAnnotation.soft(3.0))),
+            fetch: .None
+        }),
+        right: Box.new(tp_test_scan("fact_r", 3, TaskCountAnnotation.soft(3.0))),
+        mode: .CollectLeft,
+        properties: tp_test_props(3),
+        join_type: .Left
+    }
+    let left_staged = inject_network_boundaries_tree(move left_collect, DistributedPlanConfig { max_tasks: 4, broadcast_joins: true })?
+    assert left_staged.task_count == 1
+    assert tp_test_count_boundaries(left_staged.plan.view()) == (1, 0, 0)
+
+    // 4) Fetch-bearing CoalescePartitions on CollectLeft build side stays BELOW BroadcastExec!
+    let limited_build = ExecNode.CoalescePartitions {
+        input: Box.new(tp_test_scan("dim_lim", 2, TaskCountAnnotation.soft(2.0))),
+        fetch: .Some(50)
+    }
+    let lim_join = ExecNode.HashJoin {
+        left: Box.new(move limited_build),
+        right: Box.new(tp_test_scan("fact_big", 2, TaskCountAnnotation.soft(3.0))),
+        mode: .CollectLeft,
+        properties: tp_test_props(2),
+        join_type: .Inner
+    }
+    let lim_staged = inject_network_boundaries_tree(move lim_join, DistributedPlanConfig { max_tasks: 4, broadcast_joins: true })?
+    assert lim_staged.num == 3 && lim_staged.task_count == 3
+    assert tp_test_count_boundaries(lim_staged.plan.view()) == (1, 0, 1)
+
+    // 5) Partitioned HashJoin uses two NetworkShuffles and ZERO NetworkBroadcasts.
+    let part_join = ExecNode.HashJoin {
+        left: Box.new(ExecNode.Repartition {
+            input: Box.new(tp_test_scan("a", 3, TaskCountAnnotation.soft(3.0))),
+            partition_count: 4,
+            hash_keys: ["k"]
+        }),
+        right: Box.new(ExecNode.Repartition {
+            input: Box.new(tp_test_scan("b", 3, TaskCountAnnotation.soft(3.0))),
+            partition_count: 4,
+            hash_keys: ["k"]
+        }),
+        mode: .Partitioned,
+        properties: tp_test_props(4),
+        join_type: .Left
+    }
+    let part_staged = inject_network_boundaries_tree(move part_join, DistributedPlanConfig { max_tasks: 4, broadcast_joins: true })?
+    assert part_staged.num == 3 && part_staged.task_count == 3 && part_staged.input_stages == [1, 2]
+    assert tp_test_count_boundaries(part_staged.plan.view()) == (0, 2, 0)
+}
+
+test "nested unions propagate fractional, exact, min, max, and range task counts cleanly" {
+    // 1) Fractional hints added before rounding across nested unions:
+    //    InnerUnion(0.4 + 0.4 = 0.8) UNION 0.4 -> total 1.2 -> 2 outer tasks (1 for inner, 1 for sibling).
+    let inner_frac = ExecNode.Union {
+        inputs: [
+            tp_test_scan("f0", 1, TaskCountAnnotation.soft(0.4)),
+            tp_test_scan("f1", 1, TaskCountAnnotation.soft(0.4))
+        ],
+        properties: tp_test_props(1)
+    }
+    let outer_frac = ExecNode.Union {
+        inputs: [move inner_frac, tp_test_scan("f2", 1, TaskCountAnnotation.soft(0.4))],
+        properties: tp_test_props(1)
+    }
+    let frac_stage = inject_network_boundaries_tree(move outer_frac, DistributedPlanConfig { max_tasks: 4 })?
+    assert frac_stage.task_count == 2
+    match frac_stage.plan.view() {
+        .Union { inputs, task_idx_map, .. } => {
+            assert child_task_counts(task_idx_map, 2)? == [1, 1]
+            match inputs[0] {
+                .Union { task_idx_map: inner_map, .. } => {
+                    assert inner_map.len() == 1
+                    assert child_task_counts(inner_map, 2)? == [1, 1]
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // 2) Upstream nested_union_preserves_exact_task_counts:
+    //    InnerUnion(exact(2, 0.0), exact(2, 0.0)) UNION soft(4.0) with max_tasks = 4
+    //    -> outer gets 4 tasks (widths [2, 4]), inner gets 2 tasks (widths [2, 2]).
+    let inner_exact = ExecNode.Union {
+        inputs: [
+            tp_test_scan("e0", 2, TaskCountAnnotation.exact(2, 0.0)?),
+            tp_test_scan("e1", 2, TaskCountAnnotation.exact(2, 0.0)?)
+        ],
+        properties: tp_test_props(2)
+    }
+    let outer_exact = ExecNode.Union {
+        inputs: [move inner_exact, tp_test_scan("heavy", 2, TaskCountAnnotation.soft(4.0))],
+        properties: tp_test_props(2)
+    }
+    let exact_stage = inject_network_boundaries_tree(move outer_exact, DistributedPlanConfig { max_tasks: 4 })?
+    assert exact_stage.task_count == 4
+    match exact_stage.plan.view() {
+        .Union { inputs, task_idx_map, .. } => {
+            assert child_task_counts(task_idx_map, 2)? == [2, 4]
+            match inputs[0] {
+                .Union { task_idx_map: inner_map, .. } => {
+                    assert inner_map.len() == 2
+                    assert child_task_counts(inner_map, 2)? == [2, 2]
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // 3) Upstream flat_union_preserves_max_and_range_task_counts:
+    //    max(1, 4.0) + range(3..=4, 0.5) + soft(0.5) -> total load 1 + 0.5 + 0.5 = 2, min = 3 -> 3 tasks, widths [1, 3, 1].
+    let bounded = ExecNode.Union {
+        inputs: [
+            tp_test_scan("capped", 3, TaskCountAnnotation.max(1, 4.0)?),
+            tp_test_scan("ranged", 3, TaskCountAnnotation.try_range(3, 4, 0.5)?),
+            tp_test_scan("tiny", 3, TaskCountAnnotation.soft(0.5))
+        ],
+        properties: tp_test_props(3)
+    }
+    let bounded_stage = inject_network_boundaries_tree(
+        ExecNode.CoalescePartitions { input: Box.new(move bounded), fetch: .None },
+        DistributedPlanConfig { max_tasks: 4 }
+    )?
+    assert bounded_stage.num == 2 && bounded_stage.task_count == 1
+    match bounded_stage.plan.view() {
+        .CoalescePartitions { input, .. } => {
+            match input.view() {
+                .NetworkCoalesce(nc) => {
+                    assert nc.input_tasks() == 3
+                    // Slot 0 holds c0(3) + c1(3) + c2(3) = 9 partitions; 3 tasks * 9 = 27 output partitions!
+                    assert nc.properties().partition_count == 27
+                    match nc.input_stage().plan.view() {
+                        .Union { task_idx_map, .. } => assert child_task_counts(task_idx_map, 3)? == [1, 3, 1]
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // 4) Nested union across CoalescePartitions boundaries (upstream distributed_unions::nested_unions).
+    let branch_a = ExecNode.CoalescePartitions {
+        input: Box.new(ExecNode.Union {
+            inputs: [
+                tp_test_scan("a0", 3, TaskCountAnnotation.soft(3.0)),
+                tp_test_scan("a1", 3, TaskCountAnnotation.soft(3.0))
+            ],
+            properties: tp_test_props(3)
+        }),
+        fetch: .Some(100)
+    }
+    let branch_b = ExecNode.CoalescePartitions {
+        input: Box.new(ExecNode.Union {
+            inputs: [
+                tp_test_scan("b0", 3, TaskCountAnnotation.soft(3.0)),
+                tp_test_scan("b1", 3, TaskCountAnnotation.soft(3.0))
+            ],
+            properties: tp_test_props(3)
+        }),
+        fetch: .Some(100)
+    }
+    let nested_staged_plan = ExecNode.CoalescePartitions {
+        input: Box.new(ExecNode.Union {
+            inputs: [move branch_a, move branch_b],
+            properties: tp_test_props(1)
+        }),
+        fetch: .None
+    }
+    let nested_res = inject_network_boundaries_tree(move nested_staged_plan, DistributedPlanConfig { max_tasks: 3 })?
+    // Stage 1 (inner union A, 3 tasks), Stage 2 (inner union B, 3 tasks), Stage 3 (outer union, 2 tasks), Stage 4 (root, 1 task).
+    assert nested_res.num == 4 && nested_res.task_count == 1 && nested_res.input_stages == [3]
+    assert tp_test_count_boundaries(nested_res.plan.view()) == (3, 0, 0)
+}
+
+test "redundant boundary elimination collapses 1-to-1 and adjacent boundaries cleanly" {
+    // Duplicate CoalescePartitions -> single NetworkCoalesce and single CoalescePartitions.
+    let dup_coalesce = ExecNode.CoalescePartitions {
+        input: Box.new(ExecNode.CoalescePartitions {
+            input: Box.new(tp_test_scan("dup", 3, TaskCountAnnotation.soft(3.0))),
+            fetch: .None
+        }),
+        fetch: .None
+    }
+    let cleaned = inject_network_boundaries_tree(move dup_coalesce, DistributedPlanConfig { max_tasks: 4 })?
+    assert cleaned.num == 2 && cleaned.task_count == 1
+    assert tp_test_count_boundaries(cleaned.plan.view()) == (1, 0, 0)
+    match cleaned.plan.view() {
+        .CoalescePartitions { input, .. } => assert input.view() is .NetworkCoalesce(_)
+        _ => assert false
+    }
+
+    // Direct adjacent NetworkCoalesce -> NetworkCoalesce collapses into a single NetworkCoalesce.
+    let leaf_stage = ExecutionStage {
+        query_id: 1,
+        num: 1,
+        plan: Box.new(tp_test_scan("inner", 2, TaskCountAnnotation.soft(3.0))),
+        task_count: 3,
+        workers: [],
+        input_stages: []
+    }
+    let inner_nc = NetworkCoalesceExec.try_from_stage(move leaf_stage, 2)?
+    let mid_stage = ExecutionStage {
+        query_id: 1,
+        num: 2,
+        plan: Box.new(ExecNode.NetworkCoalesce(move inner_nc)),
+        task_count: 2,
+        workers: [],
+        input_stages: [1]
+    }
+    let outer_nc = ExecNode.NetworkCoalesce(NetworkCoalesceExec.try_from_stage(move mid_stage, 1)?)
+    let collapsed_adj = prepare_network_boundaries_tree(move outer_nc, 1, DistributedPlanConfig { max_tasks: 4 })?
+    assert collapsed_adj.num == 2
+    assert tp_test_count_boundaries(collapsed_adj.plan.view()) == (1, 0, 0)
+    match collapsed_adj.plan.view() {
+        .NetworkCoalesce(nc) => {
+            assert nc.input_tasks() == 3
+            assert nc.properties().partition_count == 6
+        }
+        _ => assert false
+    }
+
+    // CoalescePartitions over 1-task, 1-partition scan collapses completely to the scan!
+    let trivial = ExecNode.CoalescePartitions {
+        input: Box.new(tp_test_scan("one", 1, TaskCountAnnotation.exact(1, 1.0)?)),
+        fetch: .None
+    }
+    let collapsed_trivial = inject_network_boundaries_tree(trivial.clone(), DistributedPlanConfig { max_tasks: 4 })?
+    assert collapsed_trivial.num == 1
+    assert collapsed_trivial.plan.view() is .ParquetScan { .. }
+
+    // CoalescePartitions directly over Hash Repartition avoids inserting a middle NetworkCoalesce.
+    let coal_over_hash = ExecNode.CoalescePartitions {
+        input: Box.new(ExecNode.Repartition {
+            input: Box.new(tp_test_scan("h", 2, TaskCountAnnotation.soft(3.0))),
+            partition_count: 4,
+            hash_keys: ["k"]
+        }),
+        fetch: .None
+    }
+    let single_hop = inject_network_boundaries_tree(move coal_over_hash, DistributedPlanConfig { max_tasks: 4 })?
+    assert single_hop.num == 2 && single_hop.task_count == 1
+    assert tp_test_count_boundaries(single_hop.plan.view()) == (0, 1, 0)
+
+    // With eliminate_redundant_boundaries = false, 1-to-1 NetworkCoalesce is retained.
+    let kept = inject_network_boundaries_tree(
+        move trivial,
+        DistributedPlanConfig { max_tasks: 4, eliminate_redundant_boundaries: false }
+    )?
+    assert kept.num == 2
+    assert tp_test_count_boundaries(kept.plan.view()) == (1, 0, 0)
+}
+
+test "GlobalLimit skip+fetch pushes down through NetworkCoalesceExec while preserving root limit" {
+    // 1) GlobalLimit(skip=100, fetch=10) -> CoalescePartitions -> ParquetScan(tasks=3)
+    //    pushes LocalLimit(110) into Stage 1!
+    let plan = ExecNode.GlobalLimit {
+        input: Box.new(ExecNode.CoalescePartitions {
+            input: Box.new(tp_test_scan("big", 3, TaskCountAnnotation.soft(3.0))),
+            fetch: .None
+        }),
+        skip: 100,
+        fetch: .Some(10)
+    }
+    let staged = inject_network_boundaries_tree(plan.clone(), DistributedPlanConfig { max_tasks: 4 })?
+    assert staged.num == 2
+    match staged.plan.view() {
+        .GlobalLimit { skip, fetch, input } => {
+            assert skip == 100 && fetch == .Some(10)
+            match input.view() {
+                .CoalescePartitions { fetch: c_fetch, input: c_in } => {
+                    assert c_fetch == .Some(110)
+                    match c_in.view() {
+                        .NetworkCoalesce(nc) => {
+                            match nc.input_stage().plan.view() {
+                                .LocalLimit { fetch: l_fetch, .. } => assert l_fetch == 110
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // 2) GlobalLimit(skip=5, fetch=20) -> SortPreservingMerge -> Sort -> Scan(tasks=3)
+    //    pushes fetch=25 straight onto Stage 1 Sort (TopK)!
+    let ord: Vec<SortKey> = [SortKey { index: 0, descending: false }]
+    let topk = ExecNode.GlobalLimit {
+        input: Box.new(ExecNode.SortPreservingMerge {
+            input: Box.new(ExecNode.Sort {
+                input: Box.new(tp_test_scan("ordered", 2, TaskCountAnnotation.soft(3.0))),
+                fetch: .None,
+                preserve_partitioning: true,
+                ordering: ord.clone()
+            }),
+            fetch: .None,
+            ordering: move ord
+        }),
+        skip: 5,
+        fetch: .Some(20)
+    }
+    let topk_staged = inject_network_boundaries_tree(move topk, DistributedPlanConfig { max_tasks: 4 })?
+    match topk_staged.plan.view() {
+        .GlobalLimit { input, .. } => {
+            match input.view() {
+                .SortPreservingMerge { input: spm_in, .. } => {
+                    match spm_in.view() {
+                        .NetworkCoalesce(nc) => {
+                            match nc.input_stage().plan.view() {
+                                .Sort { fetch: s_fetch, .. } => assert s_fetch == .Some(25)
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // 3) Overflowing skip + fetch does not push a bogus wrapped limit.
+    let overflow_plan = ExecNode.GlobalLimit {
+        input: Box.new(ExecNode.CoalescePartitions {
+            input: Box.new(tp_test_scan("ovf", 2, TaskCountAnnotation.soft(2.0))),
+            fetch: .None
+        }),
+        skip: std.u64.MAX,
+        fetch: .Some(10)
+    }
+    let ovf_staged = inject_network_boundaries_tree(move overflow_plan, DistributedPlanConfig { max_tasks: 4 })?
+    match ovf_staged.plan.view() {
+        .GlobalLimit { input, .. } => {
+            match input.view() {
+                .CoalescePartitions { input: c_in, .. } => {
+                    match c_in.view() {
+                        .NetworkCoalesce(nc) => assert nc.input_stage().plan.view() is .ParquetScan { .. }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // 4) push_fetch = false leaves Stage 1 unbounded.
+    let no_push = inject_network_boundaries_tree(move plan, DistributedPlanConfig { max_tasks: 4, push_fetch: false })?
+    match no_push.plan.view() {
+        .GlobalLimit { input, .. } => {
+            match input.view() {
+                .CoalescePartitions { input: c_in, .. } => {
+                    match c_in.view() {
+                        .NetworkCoalesce(nc) => assert nc.input_stage().plan.view() is .ParquetScan { .. }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "unequal task and partition counts match upstream task_estimator_test scenarios" {
+    // 1) custom_routing_union_variant: left soft(8.0) / 1 part, right soft(2.0) / 4 parts, max_tasks = 5
+    //    -> DistributedUnion allocates 4 tasks to left and 1 task to right!
+    let union_var = ExecNode.CoalescePartitions {
+        input: Box.new(ExecNode.Aggregate {
+            mode: .FinalPartitioned,
+            input: Box.new(ExecNode.Repartition {
+                input: Box.new(ExecNode.Aggregate {
+                    mode: .Partial,
+                    input: Box.new(ExecNode.Union {
+                        inputs: [
+                            tp_test_scan("left_u", 1, TaskCountAnnotation.soft(8.0)),
+                            tp_test_scan("right_u", 4, TaskCountAnnotation.soft(2.0))
+                        ],
+                        properties: tp_test_props(4)
+                    }),
+                    properties: tp_test_props(4)
+                }),
+                partition_count: 3,
+                hash_keys: ["k"]
+            }),
+            properties: tp_test_props(3)
+        }),
+        fetch: .None
+    }
+    let staged_u = inject_network_boundaries_tree(move union_var, DistributedPlanConfig { max_tasks: 5 })?
+    assert staged_u.num == 3 && staged_u.task_count == 1
+    let u_ascii = staged_u.display_tree()
+    assert u_ascii.contains("[Stage 2] => NetworkCoalesceExec: output_partitions=15, input_tasks=5")
+    assert u_ascii.contains("Stage 2 ── tasks=5, partitions=3")
+    assert u_ascii.contains("[Stage 1] => NetworkShuffleExec: output_partitions=3, input_tasks=5")
+    assert u_ascii.contains("Stage 1 ── tasks=5, partitions=15")
+    assert u_ascii.contains("DistributedUnionExec: t0:[c0(0/4)] t1:[c0(1/4)] t2:[c0(2/4)] t3:[c0(3/4)] t4:[c1]")
+
+    // 2) custom_routing_join_variant: left (soft 9, 3 parts) JOIN right (soft 10, 2 parts), max_tasks = 5, hash_partitions = 3.
+    let join_var = ExecNode.CoalescePartitions {
+        input: Box.new(ExecNode.HashJoin {
+            left: Box.new(ExecNode.Repartition {
+                input: Box.new(tp_test_scan("jl", 3, TaskCountAnnotation.soft(9.0))),
+                partition_count: 3,
+                hash_keys: ["k"]
+            }),
+            right: Box.new(ExecNode.Repartition {
+                input: Box.new(tp_test_scan("jr", 2, TaskCountAnnotation.soft(10.0))),
+                partition_count: 3,
+                hash_keys: ["k"]
+            }),
+            mode: .Partitioned,
+            properties: tp_test_props(3)
+        }),
+        fetch: .None
+    }
+    let staged_j = inject_network_boundaries_tree(move join_var, DistributedPlanConfig { max_tasks: 5 })?
+    assert staged_j.num == 4 && staged_j.task_count == 1 && staged_j.input_stages == [3]
+    let j_ascii = staged_j.display_tree()
+    assert j_ascii.contains("Stage 3 ── tasks=5, partitions=3")
+    assert j_ascii.contains("Stage 1 ── tasks=5, partitions=15")
+    assert j_ascii.contains("Stage 2 ── tasks=5, partitions=15")
+}
+
+test "custom extension nodes survive full distributed planning and binary codec round-trip" {
+    let wrapped_leaf = ExecNode.CustomExtension {
+        tag: "acme.passthrough",
+        payload: [1u8, 2u8, 3u8, 4u8],
+        children: [tp_test_scan("raw_src", 3, TaskCountAnnotation.soft(3.0))],
+        properties: tp_test_props(3)
+    }
+    let plan = ExecNode.SortPreservingMerge {
+        input: Box.new(ExecNode.Sort {
+            input: Box.new(ExecNode.CustomExtension {
+                tag: "acme.telemetry",
+                payload: [9u8, 8u8, 7u8],
+                children: [move wrapped_leaf],
+                properties: tp_test_props(3)
+            }),
+            fetch: .Some(10),
+            preserve_partitioning: true,
+            ordering: [SortKey { index: 0, descending: true }]
+        }),
+        fetch: .Some(10),
+        ordering: [SortKey { index: 0, descending: true }]
+    }
+    let staged = inject_network_boundaries_tree(move plan, DistributedPlanConfig { max_tasks: 4 })?
+    assert staged.num == 2 && staged.task_count == 1
+
+    // Verify both custom extension nodes survived into Stage 1 with exact tags and payloads.
+    let tags: Vec<str> = []
+    let _ = visit_exec_tree(staged.plan.view(), .PreOrder, true) { n =>
+        if n is .CustomExtension { tag, .. } { tags.push(tag.clone()) }
+        .Continue
+    }
+    assert tags == ["acme.telemetry", "acme.passthrough"]
+
+    // Encode and decode the entire planned ExecutionStage with a validating custom hook.
+    let bytes = encode_execution_stage_with_hook(staged) { tag, payload =>
+        if !tag.starts_with("acme.") { fail QueryError { message: "unknown extension $tag" } }
+        payload.to_vec()
+    }?
+    let roundtripped = decode_execution_stage_with_hook(bytes.view_of()) { tag, payload =>
+        if !tag.starts_with("acme.") { fail QueryError { message: "unknown extension $tag" } }
+        payload.to_vec()
+    }?
+    assert execution_stage_eq(staged, roundtripped)
+    validate_execution_stage_tree(roundtripped, 4)?
+    assert roundtripped.display_tree().contains("CustomExtensionExec: tag=acme.passthrough, payload_bytes=4")
+}
+
+test "planner rejects invalid configs, empty unions, zero partitions, and infeasible task requirements" {
+    let ok = tp_test_scan("ok", 2, TaskCountAnnotation.soft(2.0))
+    assert (try inject_network_boundaries_tree(ok.clone(), DistributedPlanConfig { max_tasks: 0 })).is_err()
+    assert (try inject_network_boundaries_tree(ok.clone(), DistributedPlanConfig { max_tasks: 4, cardinality_task_count_factor: 0.0 })).is_err()
+    assert (try inject_network_boundaries_tree(ok.clone(), DistributedPlanConfig { max_tasks: 4, cardinality_task_count_factor: -1.0 })).is_err()
+    assert (try inject_network_boundaries_tree(tp_test_scan("zero_p", 0, TaskCountAnnotation.soft(2.0)), DistributedPlanConfig { max_tasks: 4 })).is_err()
+    assert (try inject_network_boundaries_tree(ExecNode.Union { inputs: [], properties: tp_test_props(1) }, DistributedPlanConfig { max_tasks: 4 })).is_err()
+    assert (try inject_network_boundaries_tree(tp_test_scan("too_big", 2, TaskCountAnnotation.min(5, 5.0)?), DistributedPlanConfig { max_tasks: 4 })).is_err()
+    // Conflicting exact task counts on two sides of a join without an intervening boundary.
+    let conflict = ExecNode.HashJoin {
+        left: Box.new(tp_test_scan("a", 2, TaskCountAnnotation.exact(2, 2.0)?)),
+        right: Box.new(tp_test_scan("b", 2, TaskCountAnnotation.exact(3, 3.0)?)),
+        mode: .Partitioned,
+        properties: tp_test_props(2)
+    }
+    assert (try inject_network_boundaries_tree(move conflict, DistributedPlanConfig { max_tasks: 4 })).is_err()
+}
+
+priv fn tp_test_random_plan(mut rng: std.rand.Rng, depth: u64, max_tasks: u64) -> ExecNode fails { QueryError } {
+    let parts = rng.range_u64(1, 5)
+    if depth == 0 {
+        let soft = rng.range_u64(1, max_tasks * 2 + 1).to_f64() / 2.0
+        return tp_test_scan("t_${rng.range_u64(0, 100)}", parts, TaskCountAnnotation.soft(soft))
+    }
+    match rng.range_u64(0, 9) {
+        0 => ExecNode.Filter {
+            input: Box.new(tp_test_random_plan(mut rng, depth - 1, max_tasks)?),
+            predicate_desc: "k >= 0"
+        }
+        1 => {
+            let child = tp_test_random_plan(mut rng, depth - 1, max_tasks)?
+            let p = child.properties().partition_count
+            ExecNode.Projection { input: Box.new(move child), properties: tp_test_props(p) }
+        }
+        2 => {
+            let child = tp_test_random_plan(mut rng, depth - 1, max_tasks)?
+            let p = child.properties().partition_count
+            let partial = ExecNode.Aggregate { mode: .Partial, input: Box.new(move child), properties: tp_test_props(p) }
+            let rep = ExecNode.Repartition { input: Box.new(move partial), partition_count: parts, hash_keys: ["k"] }
+            ExecNode.Aggregate { mode: .FinalPartitioned, input: Box.new(move rep), properties: tp_test_props(parts) }
+        }
+        3 => {
+            let ord: Vec<SortKey> = [SortKey { index: 0, descending: rng.range_u64(0, 2) == 0 }]
+            let s = ExecNode.Sort {
+                input: Box.new(tp_test_random_plan(mut rng, depth - 1, max_tasks)?),
+                fetch: .None,
+                preserve_partitioning: true,
+                ordering: ord.clone()
+            }
+            ExecNode.SortPreservingMerge { input: Box.new(move s), fetch: .None, ordering: move ord }
+        }
+        4 => ExecNode.CoalescePartitions {
+            input: Box.new(tp_test_random_plan(mut rng, depth - 1, max_tasks)?),
+            fetch: if rng.range_u64(0, 2) == 0 { .None } else { .Some(rng.range_u64(1, 50)) }
+        }
+        5 => ExecNode.GlobalLimit {
+            input: Box.new(ExecNode.CoalescePartitions {
+                input: Box.new(tp_test_random_plan(mut rng, depth - 1, max_tasks)?),
+                fetch: .None
+            }),
+            skip: rng.range_u64(0, 20),
+            fetch: .Some(rng.range_u64(1, 30))
+        }
+        6 => {
+            let l = tp_test_random_plan(mut rng, depth - 1, max_tasks)?
+            let r = tp_test_random_plan(mut rng, depth - 1, max_tasks)?
+            let r_parts = r.properties().partition_count
+            ExecNode.HashJoin {
+                left: Box.new(move l),
+                right: Box.new(move r),
+                mode: .CollectLeft,
+                properties: tp_test_props(r_parts),
+                join_type: .Inner
+            }
+        }
+        7 => ExecNode.Union {
+            inputs: [
+                tp_test_random_plan(mut rng, depth - 1, max_tasks)?,
+                tp_test_random_plan(mut rng, depth - 1, max_tasks)?
+            ],
+            properties: tp_test_props(parts)
+        }
+        _ => {
+            let child = tp_test_random_plan(mut rng, depth - 1, max_tasks)?
+            let p = child.properties().partition_count
+            ExecNode.CustomExtension {
+                tag: "seed.ext",
+                payload: [rng.range_u64(0, 256).to_u8()],
+                children: [move child],
+                properties: tp_test_props(p)
+            }
+        }
+    }
+}
+
+test "seeded random ExecNode plans produce valid ExecutionStages, StageGraphs, codecs, and ASCII displays" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..30 {
+        let max_tasks = rng.range_u64(1, 7)
+        let plan = tp_test_random_plan(mut rng, 3, max_tasks)?
+        let cfg = DistributedPlanConfig {
+            max_tasks,
+            broadcast_joins: rng.range_u64(0, 2) == 0,
+            push_fetch: rng.range_u64(0, 2) == 0,
+            eliminate_redundant_boundaries: rng.range_u64(0, 2) == 0,
+            cardinality_task_count_factor: if rng.range_u64(0, 2) == 0 { 1.0 } else { 1.5 },
+            query_id: seed
+        }
+        let stage = inject_network_boundaries_tree(move plan, cfg)?
+        validate_execution_stage_tree(stage, max_tasks)?
+
+        let encoded = encode_execution_stage(stage)?
+        let decoded = decode_execution_stage(encoded.view_of())?
+        assert execution_stage_eq(stage, decoded)
+
+        let ascii = stage.display_tree()
+        for s in 1..=stage.num {
+            assert ascii.contains("Stage $s ──")
+        }
+
+        let graph = StageGraph.from_root(move stage)?
+        assert graph.stages.len() == graph.root_stage
+        let remapped = map_plan_and_stages(move graph) { move p, _, _ => p }?
+        assert remapped.stages.len() == remapped.root_stage
+    }
+}

@@ -1,0 +1,1018 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0, src/execution_plans/sampler.rs.
+// Implements RecordBatchPeek (zero-clone FIFO buffering + exact replay),
+// Arrow column/batch byte sizing, sampled per-column NDV and null percentages,
+// LoadInfo collection, SamplerGate / SamplerExec / PartitionSampler, and
+// StageSampler adaptive task-count sizing bounded by TaskCountAnnotation.
+namespace datatransfusion
+
+/// Maximum number of rows sampled from the peek queue when estimating per-column NDV.
+priv const SAMP_NDV_MAX_ROWS_SAMPLE: u64 = 1000u64
+
+/// Fallback completion fraction when leaf row estimates are unavailable and EOS
+/// has not yet been reached (matches upstream FALLBACK_PCT_COMPLETION = 0.2).
+priv const SAMP_FALLBACK_PCT_COMPLETION: f64 = 0.2
+
+// ---------------------------------------------------------------------------
+// Arrow memory size helpers (upstream column_size, record_batch_size)
+// ---------------------------------------------------------------------------
+
+priv fn samp_null_bitmap_bytes(len: u64, null_count: u64) -> u64 {
+    if null_count == 0u64 { 0u64 } else { (len + 7u64) / 8u64 }
+}
+
+/// Active sliced memory footprint in bytes of an Arrow column array
+/// (upstream `column_size`).
+priv fn column_size(arr: arrow.Array) -> u64 {
+    match arr {
+        .Null(_) => 0u64
+        .Boolean(b) => ((b.len() + 7u64) / 8u64) + samp_null_bitmap_bytes(b.len(), b.null_count())
+        .Primitive(p) => p.raw_values().len() + samp_null_bitmap_bytes(p.len(), p.null_count())
+        .Binary(b) => {
+            let n = b.len()
+            let off_w: u64 = if b.is_large() { 8u64 } else { 4u64 }
+            let off_bytes = (n + 1u64) * off_w
+            let data_bytes: u64 = if n == 0u64 {
+                0u64
+            } else {
+                let raw_off = b.offsets_bytes()
+                let s_slot = b.offset()
+                let e_slot = s_slot + n
+                if b.is_large() {
+                    let s = std.bytes.load_i64_le(raw_off, s_slot * 8u64).to_u64()
+                    let e = std.bytes.load_i64_le(raw_off, e_slot * 8u64).to_u64()
+                    e.saturating_sub(s)
+                } else {
+                    let s = std.bytes.load_i32_le(raw_off, s_slot * 4u64).to_u64()
+                    let e = std.bytes.load_i32_le(raw_off, e_slot * 4u64).to_u64()
+                    e.saturating_sub(s)
+                }
+            }
+            off_bytes + data_bytes + samp_null_bitmap_bytes(n, b.null_count())
+        }
+        .FixedSizeBinary(f) => f.raw_data().len() + samp_null_bitmap_bytes(f.len(), f.null_count())
+        .List(l) => {
+            let off_w: u64 = if l.is_large() { 8u64 } else { 4u64 }
+            let off_bytes = (l.len() + 1u64) * off_w
+            off_bytes + column_size(l.values()) + samp_null_bitmap_bytes(l.len(), l.null_count())
+        }
+        .FixedSizeList(fl) => {
+            column_size(fl.values()) + samp_null_bitmap_bytes(fl.len(), fl.null_count())
+        }
+        .Struct(s) => {
+            let total = samp_null_bitmap_bytes(s.len(), s.null_count())
+            for i in 0u64..s.num_fields() {
+                total += column_size(s.column(i))
+            }
+            total
+        }
+        .Dictionary(d) => {
+            let keys_bytes = d.keys().raw_values().len() + samp_null_bitmap_bytes(d.len(), d.null_count())
+            keys_bytes + column_size(d.values())
+        }
+    }
+}
+
+/// Active sliced memory footprint in bytes of an Arrow RecordBatch
+/// (upstream `record_batch_size`).
+priv fn record_batch_size(batch: arrow.RecordBatch) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..batch.num_columns() {
+        total += column_size(batch.column(i))
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// LoadInfo and SamplerExecMetrics
+// ---------------------------------------------------------------------------
+
+/// Per-partition runtime load sample emitted by a PartitionSampler.
+@derive(Eq, Show)
+pub struct LoadInfo {
+    pub partition: u64
+    pub rows_ready: u64
+    pub per_column_bytes_ready: Vec<u64>
+    pub per_column_ndv_percentage: Vec<f32>
+    pub per_column_null_percentage: Vec<f32>
+    pub rows_pulled_from_leaf: u64
+    pub reached_eos: bool
+}
+
+/// Construct a zeroed LoadInfo for `partition_idx` with `n_cols` columns
+/// (upstream `zero_load_info`).
+priv fn zero_load_info(partition_idx: u64, n_cols: u64) -> LoadInfo {
+    LoadInfo {
+        partition: partition_idx,
+        rows_ready: 0u64,
+        per_column_bytes_ready: Vec.filled(n_cols, 0u64),
+        per_column_ndv_percentage: Vec.filled(n_cols, 0.0f32),
+        per_column_null_percentage: Vec.filled(n_cols, 0.0f32),
+        rows_pulled_from_leaf: 0u64,
+        reached_eos: false,
+    }
+}
+
+/// Metrics quantifying sampling latency, peak buffered memory, and ready bytes
+/// (upstream `SamplerExecMetrics`).
+@derive(Copy, Eq, Show)
+pub struct SamplerExecMetrics {
+    pub kick_off_to_first_batch_ns: u64 = 0u64
+    pub kick_off_to_load_info_sent_ns: u64 = 0u64
+    pub kick_off_to_execution_ns: u64 = 0u64
+    pub max_batches_peeked: u64 = 0u64
+    pub max_mem_used: u64 = 0u64
+    pub bytes_ready: u64 = 0u64
+    pub elapsed_compute_ns: u64 = 0u64
+}
+
+priv fn sampler_exec_metrics_new() -> SamplerExecMetrics {
+    SamplerExecMetrics {}
+}
+
+// ---------------------------------------------------------------------------
+// RecordBatchPeek (zero-clone two-stack FIFO queue + column statistics)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Hash)
+priv enum SampScalarKey {
+    Bool(bool)
+    Int(i64)
+    Uint(u64)
+    FloatBits(u64)
+    Bytes(Vec<u8>)
+    Other(u64)
+}
+
+priv fn samp_extract_scalar_key(arr: arrow.Array, row: u64) -> SampScalarKey {
+    match arr {
+        .Boolean(b) => .Bool(b.value(row))
+        .Primitive(p) => {
+            let bw = p.byte_width()
+            match p.data_type() {
+                .Int8 => .Int(p.i8_at(row).to_i64())
+                .Int16 => .Int(p.i16_at(row).to_i64())
+                .Int32 | .Date32 | .Time32 { .. } => .Int(p.i32_at(row).to_i64())
+                .Int64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => .Int(p.i64_at(row))
+                .UInt8 => .Uint(p.u8_at(row).to_u64())
+                .UInt16 => .Uint(p.u16_at(row).to_u64())
+                .UInt32 => .Uint(p.u32_at(row).to_u64())
+                .UInt64 => .Uint(p.u64_at(row))
+                .Float32 => .FloatBits(p.f32_at(row).to_bits().to_u64())
+                .Float64 => .FloatBits(p.f64_at(row).to_bits())
+                _ => {
+                    let raw = p.raw_values()
+                    let s = row * bw
+                    .Bytes(raw[s..s + bw].to_vec())
+                }
+            }
+        }
+        .Binary(b) => .Bytes(b.bytes_at(row).to_vec())
+        .FixedSizeBinary(f) => .Bytes(f.bytes_at(row).to_vec())
+        .Dictionary(d) => {
+            let idx = d.key_index(row)
+            samp_extract_scalar_key(d.values(), idx)
+        }
+        _ => .Other(row)
+    }
+}
+
+/// Deterministic sorted sample of `k` unique indices in `0..total` using Floyd's
+/// O(k) algorithm, avoiding full-range allocation when `total` is large.
+priv fn samp_sample_indices(total: u64, k: u64, seed: u64) -> Vec<u64> {
+    if total <= k {
+        let out = Vec.with_capacity<u64>(total)
+        for i in 0u64..total {
+            out.push(i)
+        }
+        return out
+    }
+    let rng = std.rand.seeded(seed)
+    let chosen = Set.new<u64>()
+    let start = total - k
+    for j in start..total {
+        let t = rng.below(j + 1u64)
+        if !chosen.insert(t) {
+            let _ = chosen.insert(j)
+        }
+    }
+    let items = chosen.items_view()
+    let out = Vec.with_capacity<u64>(items.len())
+    for i in 0u64..items.len() {
+        out.push(items[i])
+    }
+    out.sort()
+    out
+}
+
+/// FIFO peek buffer storing initial RecordBatches during sampling and replaying
+/// them verbatim without dropping, cloning, or duplicating any rows
+/// (upstream `RecordBatchPeek`).
+pub struct RecordBatchPeek {
+    priv front: Vec<arrow.RecordBatch> = []
+    priv back: Vec<arrow.RecordBatch> = []
+    pub n_cols: u64
+    pub max_batches_peeked: u64 = 0u64
+    pub max_mem_used: u64 = 0u64
+    pub current_mem_used: u64 = 0u64
+    pub total_rows_buffered: u64 = 0u64
+    pub first_batch_seen: bool = false
+}
+
+priv fn record_batch_peek_new(n_cols: u64) -> RecordBatchPeek {
+    RecordBatchPeek { n_cols }
+}
+
+priv fn samp_peek_len(peek: RecordBatchPeek) -> u64 {
+    peek.front.len() + peek.back.len()
+}
+
+priv fn record_batch_peek_reserve(mut peek: RecordBatchPeek, size: u64) {
+    peek.back.reserve(size)
+}
+
+/// Append a batch to the peek buffer, updating peak memory and batch gauges
+/// (upstream `RecordBatchPeek::push`).
+priv fn record_batch_peek_push(mut peek: RecordBatchPeek, move batch: arrow.RecordBatch) {
+    let batch_bytes = record_batch_size(batch)
+    let rows = batch.num_rows()
+    if !peek.first_batch_seen {
+        peek.first_batch_seen = true
+    }
+    peek.current_mem_used += batch_bytes
+    if peek.current_mem_used > peek.max_mem_used {
+        peek.max_mem_used = peek.current_mem_used
+    }
+    peek.total_rows_buffered += rows
+    peek.back.push(move batch)
+    let n = samp_peek_len(peek)
+    if n > peek.max_batches_peeked {
+        peek.max_batches_peeked = n
+    }
+}
+
+priv fn samp_peek_batch_at(peek: RecordBatchPeek, logical_idx: u64) -> view arrow.RecordBatch from { peek } {
+    let f_len = peek.front.len()
+    if logical_idx < f_len {
+        peek.front[f_len - 1u64 - logical_idx]
+    } else {
+        peek.back[logical_idx - f_len]
+    }
+}
+
+/// Total active bytes buffered per column across all peeked batches
+/// (upstream `RecordBatchPeek::per_col_bytes_ready`).
+priv fn record_batch_peek_per_col_bytes_ready(peek: RecordBatchPeek) -> Vec<u64> {
+    let result = Vec.filled(peek.n_cols, 0u64)
+    let count = samp_peek_len(peek)
+    for b_idx in 0u64..count {
+        let batch = samp_peek_batch_at(peek, b_idx)
+        for c in 0u64..batch.num_columns() {
+            if c < result.len() {
+                result[c] += column_size(batch.column(c))
+            }
+        }
+    }
+    result
+}
+
+/// Total buffered rows currently held in `peek` (upstream `RecordBatchPeek::rows_ready`).
+priv fn record_batch_peek_rows_ready(peek: RecordBatchPeek) -> u64 {
+    let total: u64 = 0u64
+    let count = samp_peek_len(peek)
+    for b_idx in 0u64..count {
+        total += samp_peek_batch_at(peek, b_idx).num_rows()
+    }
+    total
+}
+
+/// Estimated per-column NDV ratio over up to `SAMP_NDV_MAX_ROWS_SAMPLE` rows
+/// (upstream `RecordBatchPeek::per_col_ndv`).
+priv fn record_batch_peek_per_col_ndv(peek: RecordBatchPeek, seed: u64 = 0u64) -> Vec<f32> {
+    let total_rows = record_batch_peek_rows_ready(peek)
+    if total_rows == 0u64 || peek.n_cols == 0u64 {
+        return Vec.filled(peek.n_cols, 0.0f32)
+    }
+    let sampled_indices = samp_sample_indices(total_rows, SAMP_NDV_MAX_ROWS_SAMPLE, seed)
+    let rows_sampled = sampled_indices.len()
+    let sets = Vec.with_capacity<Set<SampScalarKey>>(peek.n_cols)
+    for _ in 0u64..peek.n_cols {
+        sets.push(Set.new<SampScalarKey>())
+    }
+    let flat_base: u64 = 0u64
+    let sample_pos: u64 = 0u64
+    let batch_count = samp_peek_len(peek)
+    for b_idx in 0u64..batch_count {
+        let batch = samp_peek_batch_at(peek, b_idx)
+        let batch_end = flat_base + batch.num_rows()
+        while sample_pos < rows_sampled && sampled_indices[sample_pos] < batch_end {
+            let row = sampled_indices[sample_pos] - flat_base
+            for c in 0u64..peek.n_cols {
+                if c < batch.num_columns() {
+                    let col = batch.column(c)
+                    if !col.is_null(row) {
+                        let _ = sets[c].insert(samp_extract_scalar_key(col, row))
+                    }
+                }
+            }
+            sample_pos += 1u64
+        }
+        if sample_pos >= rows_sampled { break }
+        flat_base = batch_end
+    }
+    let out = Vec.with_capacity<f32>(peek.n_cols)
+    let denom = rows_sampled.to_f64()
+    for s in sets {
+        out.push((s.len().to_f64() / denom).to_f32())
+    }
+    out
+}
+
+/// Exact per-column null ratio across all buffered batches
+/// (upstream `RecordBatchPeek::per_col_null_pct`).
+priv fn record_batch_peek_per_col_null_pct(peek: RecordBatchPeek) -> Vec<f32> {
+    let total_rows = record_batch_peek_rows_ready(peek)
+    if total_rows == 0u64 || peek.n_cols == 0u64 {
+        return Vec.filled(peek.n_cols, 0.0f32)
+    }
+    let counts = Vec.filled(peek.n_cols, 0u64)
+    let batch_count = samp_peek_len(peek)
+    for b_idx in 0u64..batch_count {
+        let batch = samp_peek_batch_at(peek, b_idx)
+        for c in 0u64..peek.n_cols {
+            if c < batch.num_columns() {
+                counts[c] += batch.column(c).null_count()
+            }
+        }
+    }
+    let out = Vec.with_capacity<f32>(peek.n_cols)
+    let denom = total_rows.to_f64()
+    for cnt in counts {
+        out.push((cnt.to_f64() / denom).to_f32())
+    }
+    out
+}
+
+/// Pop the oldest buffered batch in exact FIFO order and shrink live memory
+/// tracking (upstream `<RecordBatchPeek as Stream>::poll_next`).
+priv fn record_batch_peek_poll_next(mut peek: RecordBatchPeek) -> Option<arrow.RecordBatch> {
+    if peek.front.is_empty() {
+        while !peek.back.is_empty() {
+            let popped = peek.back.try_pop()
+            if move popped is .Some(b) {
+                peek.front.push(move b)
+            }
+        }
+    }
+    let popped = peek.front.try_pop()
+    if move popped is .Some(batch) {
+        let bytes = record_batch_size(batch)
+        peek.current_mem_used = peek.current_mem_used.saturating_sub(bytes)
+        return .Some(move batch)
+    }
+    .None
+}
+
+/// Remaining buffered batch count `(len, Some(len))`
+/// (upstream `<RecordBatchPeek as Stream>::size_hint`).
+priv fn record_batch_peek_size_hint(peek: RecordBatchPeek) -> (u64, Option<u64>) {
+    let n = samp_peek_len(peek)
+    (n, .Some(n))
+}
+
+// ---------------------------------------------------------------------------
+// LoadInfoDropHandler (upstream LoadInfoDropHandler methods)
+// ---------------------------------------------------------------------------
+
+pub struct LoadInfoDropHandler {
+    pub omit: bool = false
+    pub load_info: LoadInfo
+    pub bytes_ready_metric: u64 = 0u64
+    pub sent: bool = false
+}
+
+priv fn load_info_handler_new(partition_idx: u64, n_cols: u64, omit: bool = false) -> LoadInfoDropHandler {
+    LoadInfoDropHandler {
+        omit,
+        load_info: zero_load_info(partition_idx, n_cols),
+        bytes_ready_metric: 0u64,
+        sent: false,
+    }
+}
+
+priv fn load_info_handler_set_per_col_bytes_ready(mut h: LoadInfoDropHandler, move bytes_ready: Vec<u64>) {
+    let total: u64 = 0u64
+    for b in bytes_ready {
+        total += b
+    }
+    h.bytes_ready_metric += total
+    h.load_info.per_column_bytes_ready = move bytes_ready
+}
+
+priv fn load_info_handler_set_rows_ready(mut h: LoadInfoDropHandler, rows_ready: u64) {
+    h.load_info.rows_ready = rows_ready
+}
+
+priv fn load_info_handler_set_per_col_ndv(mut h: LoadInfoDropHandler, move ndv: Vec<f32>) {
+    h.load_info.per_column_ndv_percentage = move ndv
+}
+
+priv fn load_info_handler_set_per_col_null_pct(mut h: LoadInfoDropHandler, move null_pct: Vec<f32>) {
+    h.load_info.per_column_null_percentage = move null_pct
+}
+
+/// Approximate per-partition leaf rows pulled by dividing global leaf output
+/// rows evenly across `partition_count` (upstream `set_rows_pulled_from_leaf`).
+priv fn load_info_handler_set_rows_pulled_from_leaf(
+    mut h: LoadInfoDropHandler,
+    global_leaf_output_rows: u64,
+    partition_count: u64
+) {
+    let denom = std.num.max(1u64, partition_count)
+    h.load_info.rows_pulled_from_leaf = global_leaf_output_rows / denom
+}
+
+/// Populate all peek-derived statistics into `h` unless omitted
+/// (upstream `LoadInfoDropHandler::report`).
+priv fn load_info_handler_report(mut h: LoadInfoDropHandler, peek: RecordBatchPeek, seed: u64 = 0u64) {
+    if h.omit { return }
+    load_info_handler_set_per_col_bytes_ready(mut h, record_batch_peek_per_col_bytes_ready(peek))
+    load_info_handler_set_rows_ready(mut h, record_batch_peek_rows_ready(peek))
+    load_info_handler_set_per_col_ndv(mut h, record_batch_peek_per_col_ndv(peek, seed))
+    load_info_handler_set_per_col_null_pct(mut h, record_batch_peek_per_col_null_pct(peek))
+}
+
+/// Finalize and emit LoadInfo once (upstream `<LoadInfoDropHandler as Drop>::drop`).
+priv fn load_info_handler_finish(
+    mut h: LoadInfoDropHandler,
+    global_leaf_output_rows: u64,
+    partition_count: u64
+) -> Option<LoadInfo> {
+    if h.omit || h.sent { return .None }
+    load_info_handler_set_rows_pulled_from_leaf(mut h, global_leaf_output_rows, partition_count)
+    h.sent = true
+    .Some(h.load_info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// SamplerConfig, SampleStats, PartitionSampler, SamplerGate, StageSampler, SamplerExec
+// ---------------------------------------------------------------------------
+
+/// Configuration controlling sampling budget and adaptive task-count scaling.
+@derive(Eq, Show)
+pub struct SamplerConfig {
+    /// Row budget per partition before sampling stops (0 = unlimited).
+    pub max_sample_rows: u64 = 10_000u64
+    /// Byte budget per partition before sampling stops (0 = unlimited).
+    pub max_sample_bytes: u64 = 8_388_608u64
+    /// Batch count budget per partition before sampling stops (0 = unlimited).
+    pub max_sample_batches: u64 = 1024u64
+    /// Target input bytes per downstream task for adaptive scaling.
+    pub target_bytes_per_task: u64 = 16_777_216u64
+    /// Optional target rows per downstream task (0 = disabled, bytes only).
+    pub target_rows_per_task: u64 = 0u64
+    /// Partitions executed per task (matches upstream denominator).
+    pub partitions_per_task: u64 = 1u64
+    /// Upper cap on worker/task count (0 = uncapped).
+    pub worker_cap: u64 = 0u64
+    /// Fallback completion fraction when leaf row estimate is absent.
+    pub fallback_completion_fraction: f64 = SAMP_FALLBACK_PCT_COMPLETION
+    /// Deterministic RNG seed for NDV row subsampling.
+    pub ndv_sample_seed: u64 = 0u64
+}
+
+/// Aggregated runtime statistics computed by StageSampler across sampled partitions.
+@derive(Show)
+pub struct SampleStats {
+    pub sampled_partitions: u64 = 0u64
+    pub sampled_batches: u64 = 0u64
+    pub sampled_rows: u64 = 0u64
+    pub sampled_bytes: u64 = 0u64
+    pub per_column_bytes_ready: Vec<u64> = []
+    pub per_column_ndv_percentage: Vec<f32> = []
+    pub per_column_null_percentage: Vec<f32> = []
+    pub rows_pulled_from_leaf: u64 = 0u64
+    pub estimated_leaf_rows: Option<u64> = .None
+    pub reached_eos: bool = false
+    pub estimated_completion_fraction: f64 = 1.0
+    pub extrapolated_total_rows: u64 = 0u64
+    pub extrapolated_total_bytes: u64 = 0u64
+    pub selectivity_ratio: f64 = 1.0
+    pub skewness_ratio: f64 = 1.0
+    pub peak_mem_used: u64 = 0u64
+}
+
+priv fn samp_budget_reached(peek: RecordBatchPeek, config: SamplerConfig) -> bool {
+    let rows_hit = config.max_sample_rows > 0u64 && peek.total_rows_buffered >= config.max_sample_rows
+    let bytes_hit = config.max_sample_bytes > 0u64 && peek.max_mem_used >= config.max_sample_bytes
+    let batches_hit = config.max_sample_batches > 0u64 && samp_peek_len(peek) >= config.max_sample_batches
+    rows_hit || bytes_hit || batches_hit
+}
+
+/// Per-partition sampling and replay state (upstream `PartitionSampler`).
+pub struct PartitionSampler {
+    pub partition_idx: u64
+    pub peek: RecordBatchPeek
+    priv tail: RecordBatchPeek
+    pub reached_eos: bool = false
+    pub budget_reached: bool = false
+    pub kicked_off: bool = false
+    pub execution_started: bool = false
+    pub rows_pulled_from_leaf: u64 = 0u64
+    pub load_info: Option<LoadInfo> = .None
+    pub metrics: SamplerExecMetrics = SamplerExecMetrics {}
+}
+
+priv fn partition_sampler_new(partition_idx: u64, n_cols: u64) -> PartitionSampler {
+    PartitionSampler {
+        partition_idx,
+        peek: record_batch_peek_new(n_cols),
+        tail: record_batch_peek_new(n_cols),
+        metrics: sampler_exec_metrics_new(),
+    }
+}
+
+priv fn partition_sampler_fmt(_ps: PartitionSampler) -> str {
+    "PartitionSampler"
+}
+
+/// Populate `ps` from an incoming partition batch stream up to `config` sample
+/// budget, retaining all post-budget batches in `ps.tail` so replay never drops
+/// or duplicates any rows (upstream `PartitionSampler::spawn_sampler`).
+priv fn partition_sampler_spawn_sampler(
+    mut ps: PartitionSampler,
+    move batches: Vec<arrow.RecordBatch>,
+    reached_eos: bool,
+    global_leaf_output_rows: u64,
+    partition_count: u64,
+    config: SamplerConfig
+) -> LoadInfo {
+    ps.kicked_off = true
+    record_batch_peek_reserve(mut ps.peek, batches.len())
+    let spilled_to_tail = false
+    for batch in move batches {
+        if !ps.budget_reached {
+            record_batch_peek_push(mut ps.peek, move batch)
+            if samp_budget_reached(ps.peek, config) {
+                ps.budget_reached = true
+            }
+        } else {
+            spilled_to_tail = true
+            record_batch_peek_push(mut ps.tail, move batch)
+        }
+    }
+    // Only report EOS on the sampled prefix if the stream ended with no unsampled tail batches.
+    ps.reached_eos = reached_eos && !spilled_to_tail
+    let handler = load_info_handler_new(ps.partition_idx, ps.peek.n_cols, ps.execution_started)
+    handler.load_info.reached_eos = ps.reached_eos
+    load_info_handler_report(mut handler, ps.peek, config.ndv_sample_seed)
+    let emitted = load_info_handler_finish(mut handler, global_leaf_output_rows, partition_count)
+    ps.rows_pulled_from_leaf = handler.load_info.rows_pulled_from_leaf
+    ps.metrics.max_batches_peeked = ps.peek.max_batches_peeked
+    ps.metrics.max_mem_used = ps.peek.max_mem_used
+    ps.metrics.bytes_ready = handler.bytes_ready_metric
+    let info = emitted ?? zero_load_info(ps.partition_idx, ps.peek.n_cols)
+    ps.load_info = .Some(info.clone())
+    info
+}
+
+/// Replay all sampled batches followed by any post-budget tail batches in exact
+/// original order (upstream `PartitionSampler::start_stream`).
+priv fn partition_sampler_start_stream(mut ps: PartitionSampler) -> Option<Vec<arrow.RecordBatch>> {
+    if !ps.kicked_off {
+        return .None
+    }
+    ps.execution_started = true
+    let out = Vec.with_capacity<arrow.RecordBatch>(samp_peek_len(ps.peek) + samp_peek_len(ps.tail))
+    while record_batch_peek_poll_next(mut ps.peek) is .Some(b) {
+        out.push(move b)
+    }
+    while record_batch_peek_poll_next(mut ps.tail) is .Some(b) {
+        out.push(move b)
+    }
+    .Some(move out)
+}
+
+/// Gate controlling irreversible sampling kickoff and one-shot retrieval of
+/// collected per-partition LoadInfo snapshots (upstream `SamplerGate`).
+pub struct SamplerGate {
+    pub kicked_off: bool = false
+    priv receivers: Vec<LoadInfo> = []
+}
+
+/// Take the collected LoadInfo receivers once; subsequent calls return `[]`
+/// (upstream `SamplerGate::take_receivers`).
+priv fn sampler_gate_take_receivers(mut gate: SamplerGate) -> Vec<LoadInfo> {
+    std.mem.take(mut gate.receivers)
+}
+
+/// Mark sampling kicked off (upstream `SamplerGate::kick_off`).
+priv fn sampler_gate_kick_off(mut gate: SamplerGate) {
+    gate.kicked_off = true
+}
+
+/// Multi-partition runtime statistics sampler supporting incremental batch
+/// ingestion, extrapolation, skew/selectivity computation, adaptive task
+/// sizing, and exact row-preserving batch replay.
+pub struct StageSampler {
+    pub schema: arrow.Schema
+    pub config: SamplerConfig
+    pub partitions: Vec<PartitionSampler>
+    pub estimated_leaf_rows: Option<u64> = .None
+    pub metrics: SamplerExecMetrics = SamplerExecMetrics {}
+    pub kicked_off: bool = false
+    pub execution_started: bool = false
+}
+
+priv fn samp_validate_partition(partition: u64, count: u64) fails { QueryError } {
+    if partition >= count {
+        fail QueryError { message: "Partition $partition not available in SamplerExec" }
+    }
+}
+
+priv fn stage_sampler_new(schema: arrow.Schema, partition_count: u64, config: SamplerConfig)
+    -> StageSampler fails { QueryError } {
+    if partition_count == 0u64 {
+        fail QueryError { message: "StageSampler requires at least one partition" }
+    }
+    if config.target_bytes_per_task == 0u64 {
+        fail QueryError { message: "StageSampler requires positive target_bytes_per_task" }
+    }
+    let n_cols = schema.num_fields()
+    let parts = Vec.with_capacity<PartitionSampler>(partition_count)
+    for i in 0u64..partition_count {
+        parts.push(partition_sampler_new(i, n_cols))
+    }
+    StageSampler {
+        schema: schema.clone(),
+        config: config.clone(),
+        partitions: move parts,
+        metrics: sampler_exec_metrics_new(),
+    }
+}
+
+/// Return true while `partition` is still buffering initial batches for sampling.
+priv fn stage_sampler_needs_sample(sampler: StageSampler, partition: u64) -> bool fails { QueryError } {
+    samp_validate_partition(partition, sampler.partitions.len())?
+    let ps = sampler.partitions[partition]
+    !ps.reached_eos && !ps.budget_reached
+}
+
+/// Ingest a batch for `partition`. While within the sampling budget the batch
+/// is buffered in `peek` for statistics computation; once the budget is reached
+/// additional batches are queued in `tail` so ZERO rows are ever dropped.
+/// Returns `true` iff `partition` has now satisfied its sample budget.
+priv fn stage_sampler_ingest_batch(
+    mut sampler: StageSampler,
+    partition: u64,
+    move batch: arrow.RecordBatch
+) -> bool fails { QueryError } {
+    samp_validate_partition(partition, sampler.partitions.len())?
+    if batch.schema() != sampler.schema {
+        fail QueryError { message: "Batch schema mismatch in StageSampler partition $partition" }
+    }
+    sampler.kicked_off = true
+    sampler.partitions[partition].kicked_off = true
+    if !sampler.partitions[partition].budget_reached {
+        record_batch_peek_push(mut sampler.partitions[partition].peek, move batch)
+        if samp_budget_reached(sampler.partitions[partition].peek, sampler.config) {
+            sampler.partitions[partition].budget_reached = true
+        }
+    } else {
+        record_batch_peek_push(mut sampler.partitions[partition].tail, move batch)
+    }
+    sampler.partitions[partition].budget_reached
+}
+
+/// Mark `partition` as having reached end-of-stream.
+priv fn stage_sampler_mark_eos(mut sampler: StageSampler, partition: u64) fails { QueryError } {
+    samp_validate_partition(partition, sampler.partitions.len())?
+    sampler.kicked_off = true
+    sampler.partitions[partition].kicked_off = true
+    // Reached EOS during sampling only when no unsampled tail batches were spilled.
+    sampler.partitions[partition].reached_eos = samp_peek_len(sampler.partitions[partition].tail) == 0u64
+}
+
+/// Record how many rows have been pulled from leaf scans for `partition` and
+/// optionally the estimated total leaf rows across the stage.
+priv fn stage_sampler_record_leaf_progress(
+    mut sampler: StageSampler,
+    partition: u64,
+    rows_pulled: u64,
+    estimated_total_leaf_rows: Option<u64>
+) fails { QueryError } {
+    samp_validate_partition(partition, sampler.partitions.len())?
+    sampler.partitions[partition].rows_pulled_from_leaf = rows_pulled
+    if estimated_total_leaf_rows.is_some() {
+        sampler.estimated_leaf_rows = estimated_total_leaf_rows
+    }
+}
+
+priv fn samp_safe_f64_to_u64(v: f64) -> u64 {
+    if std.f64.is_nan(v) || v <= 0.0 { return 0u64 }
+    if v >= std.u64.MAX.to_f64() { return std.u64.MAX }
+    std.f64.round(v).to_u64()
+}
+
+/// Compute runtime statistics, extrapolated total rows/bytes, selectivity, and
+/// partition skewness across all sampled partitions (mirroring upstream
+/// `gather_runtime_statistics`).
+priv fn stage_sampler_compute_stats(mut sampler: StageSampler) -> SampleStats {
+    let n_parts = sampler.partitions.len()
+    let n_cols = sampler.schema.num_fields()
+    let per_col_bytes = Vec.filled(n_cols, 0u64)
+    let ndv_sum = Vec.filled(n_cols, 0.0f64)
+    let null_sum = Vec.filled(n_cols, 0.0f64)
+    let total_sampled_rows: u64 = 0u64
+    let total_sampled_batches: u64 = 0u64
+    let total_leaf_pulled: u64 = 0u64
+    let partitions_eos: u64 = 0u64
+    let max_part_rows: u64 = 0u64
+    let peak_mem: u64 = 0u64
+    let max_batches: u64 = 0u64
+
+    for ps in mut sampler.partitions {
+        let p_rows = record_batch_peek_rows_ready(ps.peek)
+        let p_bytes = record_batch_peek_per_col_bytes_ready(ps.peek)
+        let p_ndv = record_batch_peek_per_col_ndv(ps.peek, sampler.config.ndv_sample_seed)
+        let p_null = record_batch_peek_per_col_null_pct(ps.peek)
+        let p_batches = samp_peek_len(ps.peek)
+
+        total_sampled_rows += p_rows
+        total_sampled_batches += p_batches
+        total_leaf_pulled += ps.rows_pulled_from_leaf
+        if ps.reached_eos { partitions_eos += 1u64 }
+        if p_rows > max_part_rows { max_part_rows = p_rows }
+        if ps.peek.max_mem_used > peak_mem { peak_mem = ps.peek.max_mem_used }
+        if ps.peek.max_batches_peeked > max_batches { max_batches = ps.peek.max_batches_peeked }
+
+        let p_total_bytes: u64 = 0u64
+        for c in 0u64..n_cols {
+            per_col_bytes[c] += p_bytes[c]
+            p_total_bytes += p_bytes[c]
+            ndv_sum[c] += p_ndv[c].to_f64()
+            null_sum[c] += p_null[c].to_f64()
+        }
+        ps.metrics.max_batches_peeked = ps.peek.max_batches_peeked
+        ps.metrics.max_mem_used = ps.peek.max_mem_used
+        ps.metrics.bytes_ready = p_total_bytes
+        ps.load_info = .Some(LoadInfo {
+            partition: ps.partition_idx,
+            rows_ready: p_rows,
+            per_column_bytes_ready: move p_bytes,
+            per_column_ndv_percentage: move p_ndv,
+            per_column_null_percentage: move p_null,
+            rows_pulled_from_leaf: ps.rows_pulled_from_leaf,
+            reached_eos: ps.reached_eos,
+        })
+    }
+
+    let total_sampled_bytes: u64 = 0u64
+    for b in per_col_bytes {
+        total_sampled_bytes += b
+    }
+
+    let all_eos = partitions_eos == n_parts
+    let fallback = if std.f64.is_finite(sampler.config.fallback_completion_fraction) &&
+                      sampler.config.fallback_completion_fraction > 0.0 &&
+                      sampler.config.fallback_completion_fraction <= 1.0 {
+        sampler.config.fallback_completion_fraction
+    } else {
+        SAMP_FALLBACK_PCT_COMPLETION
+    }
+    let completion = if all_eos {
+        1.0
+    } else if sampler.estimated_leaf_rows is .Some(est_leaf) {
+        if est_leaf > 0u64 && total_leaf_pulled > 0u64 {
+            std.f64.min(1.0, total_leaf_pulled.to_f64() / est_leaf.to_f64())
+        } else {
+            fallback
+        }
+    } else {
+        fallback
+    }
+
+    let extrap_rows = samp_safe_f64_to_u64(total_sampled_rows.to_f64() / completion)
+    let extrap_bytes = samp_safe_f64_to_u64(total_sampled_bytes.to_f64() / completion)
+
+    let selectivity = if total_leaf_pulled > 0u64 {
+        total_sampled_rows.to_f64() / total_leaf_pulled.to_f64()
+    } else {
+        1.0
+    }
+    let skewness = if total_sampled_rows > 0u64 {
+        let mean = total_sampled_rows.to_f64() / n_parts.to_f64()
+        max_part_rows.to_f64() / mean
+    } else {
+        1.0
+    }
+
+    let avg_ndv = Vec.with_capacity<f32>(n_cols)
+    let avg_null = Vec.with_capacity<f32>(n_cols)
+    let inv_parts = 1.0 / n_parts.to_f64()
+    for c in 0u64..n_cols {
+        avg_ndv.push((ndv_sum[c] * inv_parts).to_f32())
+        avg_null.push((null_sum[c] * inv_parts).to_f32())
+    }
+
+    sampler.metrics.max_batches_peeked = max_batches
+    sampler.metrics.max_mem_used = peak_mem
+    sampler.metrics.bytes_ready = total_sampled_bytes
+
+    SampleStats {
+        sampled_partitions: n_parts,
+        sampled_batches: total_sampled_batches,
+        sampled_rows: total_sampled_rows,
+        sampled_bytes: total_sampled_bytes,
+        per_column_bytes_ready: move per_col_bytes,
+        per_column_ndv_percentage: move avg_ndv,
+        per_column_null_percentage: move avg_null,
+        rows_pulled_from_leaf: total_leaf_pulled,
+        estimated_leaf_rows: sampler.estimated_leaf_rows,
+        reached_eos: all_eos,
+        estimated_completion_fraction: completion,
+        extrapolated_total_rows: extrap_rows,
+        extrapolated_total_bytes: extrap_bytes,
+        selectivity_ratio: selectivity,
+        skewness_ratio: skewness,
+        peak_mem_used: peak_mem,
+    }
+}
+
+/// Select an adaptive task count from `stats` bounded by `annotation` (`min`,
+/// `max`, `exact`, `range`) and `sampler.config.worker_cap`.
+priv fn stage_sampler_select_task_count(
+    sampler: StageSampler,
+    stats: SampleStats,
+    annotation: TaskCountAnnotation
+) -> u64 fails { QueryError } {
+    let denom_parts = std.num.max(1u64, sampler.config.partitions_per_task).to_f64()
+    let bytes_soft = stats.extrapolated_total_bytes.to_f64() /
+        std.num.max(1u64, sampler.config.target_bytes_per_task).to_f64() / denom_parts
+    let soft = if sampler.config.target_rows_per_task > 0u64 {
+        let rows_soft = stats.extrapolated_total_rows.to_f64() /
+            sampler.config.target_rows_per_task.to_f64() / denom_parts
+        std.f64.max(bytes_soft, rows_soft)
+    } else {
+        bytes_soft
+    }
+    let capped_soft = if sampler.config.worker_cap > 0u64 {
+        std.f64.min(soft, sampler.config.worker_cap.to_f64())
+    } else {
+        soft
+    }
+    let merged = annotation.merge(TaskCountAnnotation.soft(capped_soft))?
+    let bounded = if sampler.config.worker_cap > 0u64 {
+        // Respect worker_cap unless an explicit exact/min bound requires otherwise.
+        let cap = sampler.config.worker_cap
+        let req_min = merged.get_min() ?? 1u64
+        if req_min <= cap {
+            merged.merge(TaskCountAnnotation.max(cap, capped_soft)?)?
+        } else {
+            merged
+        }
+    } else {
+        merged
+    }
+    bounded.as_usize()
+}
+
+/// Pop the next replayed batch for `partition` (sampled prefix first, then tail)
+/// without dropping or duplicating a single row.
+priv fn stage_sampler_next_batch(mut sampler: StageSampler, partition: u64)
+    -> Option<arrow.RecordBatch> fails { QueryError } {
+    samp_validate_partition(partition, sampler.partitions.len())?
+    sampler.execution_started = true
+    sampler.partitions[partition].execution_started = true
+    if record_batch_peek_poll_next(mut sampler.partitions[partition].peek) is .Some(b) {
+        return .Some(move b)
+    }
+    record_batch_peek_poll_next(mut sampler.partitions[partition].tail)
+}
+
+/// Drain all buffered + tail batches for `partition` in exact original order.
+priv fn stage_sampler_drain_partition(mut sampler: StageSampler, partition: u64)
+    -> Vec<arrow.RecordBatch> fails { QueryError } {
+    samp_validate_partition(partition, sampler.partitions.len())?
+    let out: Vec<arrow.RecordBatch> = []
+    while stage_sampler_next_batch(mut sampler, partition)? is .Some(b) {
+        out.push(move b)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SamplerExec (upstream ExecutionPlan wrapper over StageSampler)
+// ---------------------------------------------------------------------------
+
+pub struct SamplerExec {
+    pub properties: PlanProperties
+    pub input_name: str
+    pub filters: Vec<Filter> = []
+    pub sampler: StageSampler
+}
+
+priv fn sampler_exec_new(
+    properties: PlanProperties,
+    input_name: str,
+    filters: Vec<Filter>,
+    config: SamplerConfig
+) -> SamplerExec fails { QueryError } {
+    let sampler = stage_sampler_new(properties.schema, properties.partition_count, config)?
+    SamplerExec {
+        properties: properties.clone(),
+        input_name: input_name.clone(),
+        filters: filters.clone(),
+        sampler: move sampler,
+    }
+}
+
+/// Gate sampling across all partitions of `exec` and return a `SamplerGate`
+/// carrying each partition's `LoadInfo` (upstream `SamplerExec::gate_for_first_sampler`).
+priv fn sampler_exec_gate_for_first_sampler(
+    mut exec: SamplerExec,
+    move partition_batches: Vec<Vec<arrow.RecordBatch>>,
+    partition_eos: [bool],
+    global_leaf_output_rows: u64
+) -> SamplerGate fails { QueryError } {
+    let n_parts = exec.sampler.partitions.len()
+    if partition_batches.len() != n_parts || partition_eos.len() != n_parts {
+        fail QueryError { message: "SamplerExec partition batch count mismatch: expected $n_parts" }
+    }
+    let receivers = Vec.with_capacity<LoadInfo>(n_parts)
+    exec.sampler.kicked_off = true
+    let idx: u64 = 0u64
+    for batches in move partition_batches {
+        let info = partition_sampler_spawn_sampler(
+            mut exec.sampler.partitions[idx],
+            move batches,
+            partition_eos[idx],
+            global_leaf_output_rows,
+            n_parts,
+            exec.sampler.config,
+        )
+        let ps_m = exec.sampler.partitions[idx].metrics
+        if ps_m.max_batches_peeked > exec.sampler.metrics.max_batches_peeked {
+            exec.sampler.metrics.max_batches_peeked = ps_m.max_batches_peeked
+        }
+        if ps_m.max_mem_used > exec.sampler.metrics.max_mem_used {
+            exec.sampler.metrics.max_mem_used = ps_m.max_mem_used
+        }
+        exec.sampler.metrics.bytes_ready += ps_m.bytes_ready
+        receivers.push(move info)
+        idx += 1u64
+    }
+    SamplerGate { kicked_off: false, receivers: move receivers }
+}
+
+priv fn sampler_exec_fmt_as(exec: SamplerExec) -> str {
+    "SamplerExec: partitions=${exec.sampler.partitions.len()}"
+}
+
+priv fn sampler_exec_name(_exec: SamplerExec) -> str {
+    "SamplerExec"
+}
+
+priv fn sampler_exec_properties(exec: SamplerExec) -> view PlanProperties from { exec } {
+    exec.properties
+}
+
+priv fn sampler_exec_children(exec: SamplerExec) -> Vec<str> {
+    [exec.input_name.clone()]
+}
+
+priv fn sampler_exec_apply_expressions(
+    exec: SamplerExec,
+    visit: Filter -> TreeNodeRecursion fails E
+) -> TreeNodeRecursion fails E {
+    let status: TreeNodeRecursion = .Continue
+    for f in exec.filters {
+        status = visit(f)?
+        if status == .Stop { break }
+    }
+    status
+}
+
+priv fn sampler_exec_with_new_children(
+    exec: SamplerExec,
+    new_child_name: str,
+    new_properties: PlanProperties
+) -> SamplerExec fails { QueryError } {
+    sampler_exec_new(new_properties, new_child_name, exec.filters, exec.sampler.config)?
+}
+
+/// Replay the sampled + remaining batches for `partition`, failing if out of
+/// range or not kicked off (upstream `<SamplerExec as ExecutionPlan>::execute`).
+priv fn sampler_exec_execute(mut exec: SamplerExec, partition: u64)
+    -> Vec<arrow.RecordBatch> fails { QueryError } {
+    exec.sampler.execution_started = true
+    samp_validate_partition(partition, exec.sampler.partitions.len())?
+    let .Some(stream) = partition_sampler_start_stream(mut exec.sampler.partitions[partition]) else {
+        fail QueryError { message: "SamplerExec[$partition] was not kicked off" }
+    }
+    move stream
+}
+
+priv fn sampler_exec_metrics(exec: SamplerExec) -> SamplerExecMetrics {
+    exec.sampler.metrics
+}

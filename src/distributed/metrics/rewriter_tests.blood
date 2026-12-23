@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tests for TaskMetricsRewriter, aggregate_metrics_by_name, and plan traversal re-attachment
+// (task_metrics_rewriter.rs, aggregate_by_name.rs, task_metrics_collector.rs).
+namespace datatransfusion
+
+priv fn rewriter_count_metric(name: str, count: u64, partition: Option<u64> = .None) -> NamedDistributedMetric {
+    NamedDistributedMetric.new(name, .Count(count), partition)
+}
+
+priv fn rewriter_time_metric(name: str, nanos: u64, partition: Option<u64> = .None) -> NamedDistributedMetric {
+    NamedDistributedMetric.new(name, .Time(nanos), partition)
+}
+
+test "annotate metrics with task_id preserves metric value, partition, and original labels" {
+    let base: Vec<NamedDistributedMetric> = [
+        NamedDistributedMetric.new(
+            "output_rows",
+            .Count(1234),
+            .Some(0),
+            [MetricLabel { name: "operator", value: "scan" }],
+        ),
+    ]
+    let annotated: Vec<NamedDistributedMetric> = []
+    extend_with_task_id_label(mut annotated, base, task_id_label(42))
+
+    assert annotated.len() == 1
+    let metric = annotated[0]
+    assert metric.name == "output_rows"
+    assert metric.value == .Count(1234)
+    assert metric.partition == .Some(0)
+    assert metric.labels.len() == 2
+    assert metric.labels[0] == MetricLabel { name: "operator", value: "scan" }
+    assert metric.labels[1] == MetricLabel { name: DISTRIBUTED_DATAFUSION_TASK_ID_LABEL, value: "42" }
+}
+
+test "aggregate_metrics_by_name keeps only labels shared by all instances and drops differing labels" {
+    let metrics: Vec<NamedDistributedMetric> = [
+        NamedDistributedMetric.new("output_rows", .Count(1), .Some(0), [
+            MetricLabel { name: "task_id", value: "0" },
+            MetricLabel { name: "file", value: "a.parquet" },
+        ]),
+        NamedDistributedMetric.new("output_rows", .Count(2), .Some(1), [
+            MetricLabel { name: "task_id", value: "0" },
+            MetricLabel { name: "file", value: "b.parquet" },
+        ]),
+        NamedDistributedMetric.new("output_rows", .Count(3), .Some(2), [
+            MetricLabel { name: "file", value: "c.parquet" },
+            MetricLabel { name: "task_id", value: "0" },
+        ]),
+    ]
+    let agg = aggregate_metrics_by_name(metrics)
+    assert agg.len() == 1
+    assert agg[0].display() == "output_rows{task_id=0}=6"
+    assert agg[0].partition == .None
+
+    let partial_labels: Vec<NamedDistributedMetric> = [
+        NamedDistributedMetric.new("output_rows", .Count(1), .Some(0), [
+            MetricLabel { name: "task_id", value: "0" },
+        ]),
+        NamedDistributedMetric.new("output_rows", .Count(2), .Some(1), []),
+    ]
+    let agg2 = aggregate_metrics_by_name(partial_labels)
+    assert agg2.len() == 1
+    assert agg2[0].display() == "output_rows=3"
+}
+
+test "rewrite_local_plan_with_metrics stops at network boundary and errors when insufficient" {
+    let remote_child = OperatorNode.leaf(99, "RemoteScan")
+    let boundary = OperatorNode.network_boundary(2, "NetworkShuffleExec", [move remote_child])
+    let proj = OperatorNode.with_children(1, "ProjectionExec", [move boundary])
+    let root = OperatorNode.with_children(0, "AggregateExec", [move proj])
+
+    assert count_plan_nodes_up_to_network_boundary(root) == 3
+
+    let pre_order: Vec<Vec<NamedDistributedMetric>> = [
+        [rewriter_count_metric("output_rows", 1), rewriter_time_metric("elapsed_compute", 100)],
+        [rewriter_count_metric("output_rows", 2), rewriter_time_metric("elapsed_compute", 200)],
+        [NamedDistributedMetric.bytes("bytes_transferred", 4096), NamedDistributedMetric.max_gauge("max_mem_used", 512)],
+    ]
+    let rewritten = rewrite_local_plan_with_metrics(RewriteCtx.from_task_id(0), root, pre_order)?
+    let collected = collect_plan_metrics(rewritten)
+    assert collected.len() == 3
+    assert collected[0][0].display() == "output_rows{task_id=0}=1"
+    assert collected[1][1].display() == "elapsed_compute{task_id=0}=200ns"
+    assert collected[2][0].display() == "bytes_transferred{task_id=0}=4.0 KB"
+    // Child below the network boundary is left untouched (empty metrics).
+    assert rewritten.children[0].children[0].children[0].metrics.is_empty()
+
+    // Fewer metric sets than nodes fails with InsufficientOperatorMetrics.
+    let too_few: Vec<Vec<NamedDistributedMetric>> = [[rewriter_count_metric("output_rows", 1)]]
+    let err = try rewrite_local_plan_with_metrics(RewriteCtx.default(), root, too_few)
+    assert err is .Err(RewriterError.InsufficientOperatorMetrics { expected: 2, provided: 1, .. })
+}
+
+test "task metrics rewriter aggregates by operator_index and task_id across formats" {
+    let per_task = TaskMetricsRewriter.new(.PerTask)
+    let agg_mode = TaskMetricsRewriter.new(.Aggregated)
+
+    let t0_metrics = TaskDataMetrics.new_at(1_000, 1_100)
+    t0_metrics.mark_execution_started_once(1_250)
+    t0_metrics.mark_execution_finished(1_900)
+
+    let c0 = TaskMetricsCollection {
+        task_id: 0,
+        operator_metrics: [
+            OperatorMetricsRecord {
+                operator_index: 0,
+                task_id: 0,
+                metrics: [
+                    rewriter_count_metric("output_rows", 10, .Some(0)),
+                    rewriter_count_metric("output_rows", 15, .Some(1)),
+                    NamedDistributedMetric.bytes("bytes_transferred", 2048),
+                ],
+            },
+            OperatorMetricsRecord {
+                operator_index: 2,
+                task_id: 0,
+                metrics: [NamedDistributedMetric.max_gauge("peak_mem", 500)],
+            },
+        ],
+        task_data_metrics: .Some(t0_metrics.to_snapshot()),
+    }
+    let c1 = TaskMetricsCollection {
+        task_id: 1,
+        operator_metrics: [
+            OperatorMetricsRecord {
+                operator_index: 0,
+                task_id: 1,
+                metrics: [
+                    rewriter_count_metric("output_rows", 30, .Some(0)),
+                    NamedDistributedMetric.bytes("bytes_transferred", 4096),
+                ],
+            },
+            OperatorMetricsRecord {
+                operator_index: 2,
+                task_id: 1,
+                metrics: [NamedDistributedMetric.max_gauge("peak_mem", 900)],
+            },
+        ],
+        task_data_metrics: .None,
+    }
+
+    per_task.record_task_metrics(c1)
+    per_task.record_task_metrics(c0)
+    agg_mode.record_task_metrics(c1)
+    agg_mode.record_task_metrics(c0)
+
+    // Operator 1 was never recorded out of 3 expected operators (0, 1, 2).
+    assert per_task.missing_operator_count(3) == 1
+    assert per_task.missing_operator_count(4) == 2
+
+    // PerTask rewrite preserves task_id labels in ascending task order.
+    let raw_op0 = per_task.rewrite_metrics_for_node(0)
+    assert raw_op0.len() == 5
+    assert raw_op0[0].display() == "output_rows{task_id=0}=10"
+    assert raw_op0[1].display() == "output_rows{task_id=0}=15"
+    assert raw_op0[2].display() == "bytes_transferred{task_id=0}=2.0 KB"
+    assert raw_op0[3].display() == "output_rows{task_id=1}=30"
+    assert raw_op0[4].display() == "bytes_transferred{task_id=1}=4.0 KB"
+
+    // PerTask aggregation combines partitions within each (operator_index, task_id).
+    let per_task_agg = per_task.aggregated_node_metrics(0)
+    assert per_task_agg.len() == 4
+    assert per_task_agg[0].display() == "output_rows{task_id=0}=25"
+    assert per_task_agg[1].display() == "bytes_transferred{task_id=0}=2.0 KB"
+    assert per_task_agg[2].display() == "output_rows{task_id=1}=30"
+    assert per_task_agg[3].display() == "bytes_transferred{task_id=1}=4.0 KB"
+
+    // Aggregated mode combines across all tasks per operator_index.
+    let cross_task_agg = agg_mode.aggregated_node_metrics(0)
+    assert cross_task_agg.len() == 2
+    assert cross_task_agg[0].display() == "output_rows=55"
+    assert cross_task_agg[1].display() == "bytes_transferred=6.0 KB"
+
+    let op2_agg = agg_mode.aggregated_node_metrics(2)
+    assert op2_agg.len() == 1
+    assert op2_agg[0].display() == "peak_mem=900"
+
+    // Stage-level task_data_metrics preserve task_id labels.
+    let stage_tdm = per_task.stage_task_metrics(2)?
+    assert stage_tdm.len() == 3
+    assert stage_tdm[0].display() == "plan_added_at{task_id=0}=100ns"
+    assert stage_tdm[1].display() == "plan_executed_at{task_id=0}=250ns"
+    assert stage_tdm[2].display() == "plan_finished_at{task_id=0}=900ns"
+}
+
+test "stage metrics rewriter traverses arbitrary trees with per-task branch isolation and empty tasks" {
+    // Union root (op 0) with 3 children:
+    //   task 0 visits child 0 (op 1 -> leaf op 2)
+    //   task 1 visits child 1 (op 3)
+    //   child 2 (op 4) is inactive across all tasks -> receives empty metrics
+    //   task 2 was never executed (empty operator_metrics) -> skipped cleanly
+    let active: Map<u64, Vec<u64>> = Map.new()
+    active.insert(0, [0])
+    active.insert(1, [1])
+    active.insert(2, [0])
+
+    let leaf_a = OperatorNode.leaf(2, "ParquetExecA")
+    let filter_a = OperatorNode.with_children(1, "FilterExecA", [move leaf_a])
+    let leaf_b = OperatorNode.leaf(3, "ParquetExecB")
+    let inactive_c = OperatorNode.leaf(4, "UnusedBranch")
+    let root = OperatorNode {
+        operator_index: 0,
+        name: "ChildrenIsolatorUnionExec",
+        is_network_boundary: false,
+        active_children_by_task: move active,
+        metrics: [],
+        children: [move filter_a, move leaf_b, move inactive_c],
+    }
+
+    let rewriter = TaskMetricsRewriter.new(.PerTask)
+    rewriter.record_task_metrics(TaskMetricsCollection {
+        task_id: 0,
+        operator_metrics: [
+            OperatorMetricsRecord { operator_index: 0, task_id: 0, metrics: [rewriter_count_metric("output_rows", 100)] },
+            OperatorMetricsRecord { operator_index: 1, task_id: 0, metrics: [rewriter_count_metric("output_rows", 100)] },
+            OperatorMetricsRecord { operator_index: 2, task_id: 0, metrics: [rewriter_count_metric("output_rows", 250)] },
+        ],
+    })
+    rewriter.record_task_metrics(TaskMetricsCollection {
+        task_id: 1,
+        operator_metrics: [
+            OperatorMetricsRecord { operator_index: 0, task_id: 1, metrics: [rewriter_count_metric("output_rows", 40)] },
+            OperatorMetricsRecord { operator_index: 3, task_id: 1, metrics: [rewriter_count_metric("output_rows", 40)] },
+        ],
+    })
+    rewriter.record_task_metrics(TaskMetricsCollection {
+        task_id: 2,
+        operator_metrics: [],
+    })
+
+    assert rewriter.missing_operators_for_tree(root) == 1
+
+    let rewritten = rewriter.rewrite_stage_plan(root, 3)?
+    // Root has metrics from both task 0 and task 1.
+    assert rewritten.metrics.len() == 2
+    assert rewritten.metrics[0].display() == "output_rows{task_id=0}=100"
+    assert rewritten.metrics[1].display() == "output_rows{task_id=1}=40"
+
+    // Branch A has metrics only from task 0.
+    assert rewritten.children[0].metrics.len() == 1
+    assert rewritten.children[0].metrics[0].display() == "output_rows{task_id=0}=100"
+    assert rewritten.children[0].children[0].metrics[0].display() == "output_rows{task_id=0}=250"
+
+    // Branch B has metrics only from task 1.
+    assert rewritten.children[1].metrics.len() == 1
+    assert rewritten.children[1].metrics[0].display() == "output_rows{task_id=1}=40"
+
+    // Inactive branch C receives empty metrics.
+    assert rewritten.children[2].metrics.is_empty()
+
+    // Requesting metrics for an unrecorded task fails with MissingTaskMetrics.
+    let missing = try rewriter.rewrite_stage_plan(root, 4)
+    assert missing is .Err(RewriterError.MissingTaskMetrics { task_id: 3 })
+}
+
+test "rewrite_plan and stage_metrics_rewriter preserve preorder alignment across binary join trees" {
+    // Tree (5 nodes up to network boundary):
+    //   0: HashJoinExec
+    //     ├── 1: FilterExec -> 2: ParquetExec
+    //     └── 3: AggregateExec -> 4: NetworkShuffleExec -> (99: RemoteStageScan)
+    let left = OperatorNode.with_children(1, "FilterExec", [OperatorNode.leaf(2, "ParquetExec")])
+    let right_boundary = OperatorNode.network_boundary(
+        4,
+        "NetworkShuffleExec",
+        [OperatorNode.leaf(99, "RemoteStageScan")],
+    )
+    let right = OperatorNode.with_children(3, "AggregateExec", [move right_boundary])
+    let join = OperatorNode.with_children(0, "HashJoinExec", [move left, move right])
+    assert count_plan_nodes_up_to_network_boundary(join) == 5
+
+    for fmt in [DistributedMetricsFormat.Aggregated, DistributedMetricsFormat.PerTask] {
+        let rw = TaskMetricsRewriter.new(fmt)
+        for task_id in 0..3u64 {
+            let records: Vec<OperatorMetricsRecord> = []
+            for op in 0..5u64 {
+                records.push(OperatorMetricsRecord {
+                    operator_index: op,
+                    task_id,
+                    metrics: [
+                        rewriter_count_metric("output_rows", (op + 1) * (task_id + 1)),
+                        rewriter_time_metric("elapsed_compute", (op + 1) * 100 + task_id),
+                    ],
+                })
+            }
+            rw.record_task_metrics(TaskMetricsCollection {
+                task_id,
+                operator_metrics: move records,
+            })
+        }
+        assert rw.missing_operator_count(5) == 0
+
+        let stage_tree = rw.rewrite_stage_plan(join, 3)?
+        let collected = collect_plan_metrics(stage_tree)
+        assert collected.len() == 5
+        for op in 0..5u64 {
+            assert collected[op].len() == 6
+            for task_id in 0..3u64 {
+                let expected_rows = (op + 1) * (task_id + 1)
+                let metric = collected[op][task_id * 2]
+                assert metric.value == .Count(expected_rows)
+                if fmt == .PerTask {
+                    assert metric.labels == [task_id_label(task_id)]
+                } else {
+                    assert metric.labels.is_empty()
+                }
+            }
+        }
+
+        // Direct index-based rewrite_plan produces identical node metrics.
+        let direct_tree = rw.rewrite_plan(join)
+        assert collect_plan_metrics(direct_tree) == collected
+    }
+}

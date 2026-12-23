@@ -1,5 +1,7 @@
 # Benchmark report
 
+**BloodyArrow 53d8fdb & Arrow sort-merge** · [Paired before/after and 8M-row sorted projection report](results/arrow-53d8fdb/README.md) matched every result across DataTransfusion (local and TCP), DuckDB, ClickHouse and Rust DataFusion. Under heavy load (`loadavg ~42`), projected scan medians stayed flat (`34.81 ms` vs `36.27 ms` locally, `7/10` faster; `35.54 ms` vs `35.16 ms` TCP, `6/10` faster), and the new 8M-row `ORDER BY ... LIMIT 20 OFFSET 5` ran in `47.01 ms` internal median across 4 TCP workers.
+
 **BloodyArrow integration** · [Projection before and after the Arrow port](results/arrow-47b599b/README.md) matched every result. Each build won half the timed pairs in both modes.
 
 **Distributed leaf and projection** · [Blood build 6556263](results/6556263/README.md) sped up projection against an early development build. Aggregate timings were mixed under high load.

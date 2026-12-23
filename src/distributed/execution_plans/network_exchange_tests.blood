@@ -1,0 +1,520 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unit and seeded tests for src/distributed/execution_plans/network_exchange.blood.
+namespace datatransfusion
+
+priv fn netex_test_schema() -> arrow.Schema {
+    arrow.Schema.new([
+        arrow.Field.new("k", .Int64, false),
+        arrow.Field.new("v", .Float64, true),
+        arrow.Field.new("tag", .Utf8, true)
+    ])
+}
+
+priv fn netex_test_props(partitions: u64, ordering: Vec<SortKey> = []) -> PlanProperties {
+    PlanProperties {
+        schema: netex_test_schema(),
+        partition_count: partitions,
+        output_ordering: ordering.clone()
+    }
+}
+
+priv fn netex_test_scan(name: str, partitions: u64, tasks: TaskCountAnnotation) -> ExecNode {
+    ExecNode.ParquetScan {
+        name: name.clone(),
+        properties: netex_test_props(partitions),
+        desired_tasks: tasks
+    }
+}
+
+priv fn netex_test_assert_coalesce_case(input_tasks: u64, consumer_tasks: u64, child_partitions: u64)
+    needs { std.r#test.Asserts } fails { QueryError } {
+    let child = netex_test_scan("t", child_partitions, TaskCountAnnotation.soft(input_tasks.to_f64()))
+    let nc = NetworkCoalesceExec.try_new(move child, input_tasks, consumer_tasks)?
+    let max_group_size = std.num.max(1u64, netex_div_ceil(input_tasks, consumer_tasks))
+    assert nc.properties().partition_count == child_partitions * max_group_size
+    assert nc.input_tasks() == input_tasks
+
+    let seen: Vec<bool> = Vec.filled(input_tasks, false)
+    let expected_start: u64 = 0
+    let padding_slots: u64 = 0
+    for task_index in 0..consumer_tasks {
+        let g = coalesce_task_group(input_tasks, task_index, consumer_tasks)
+        assert g.start_task == expected_start
+        assert g.max_len == max_group_size
+        assert g.start_task + g.len <= input_tasks
+        for offset in 0..g.len {
+            let t = g.start_task + offset
+            assert !seen[t]
+            seen[t] = true
+        }
+        expected_start = g.start_task + g.len
+        padding_slots += max_group_size - g.len
+    }
+    assert expected_start == input_tasks
+    assert !seen.contains(false)
+    let total_slots = consumer_tasks * max_group_size
+    assert padding_slots == total_slots - input_tasks
+}
+
+test "NetworkCoalesceExec validates partition coverage across 1-to-n, n-to-1, n-to-m, m-to-n" {
+    netex_test_assert_coalesce_case(1, 3, 2)?
+    netex_test_assert_coalesce_case(4, 1, 3)?
+    netex_test_assert_coalesce_case(5, 2, 4)?
+    netex_test_assert_coalesce_case(2, 5, 3)?
+    assert (try NetworkCoalesceExec.try_new(netex_test_scan("a", 2, TaskCountAnnotation.soft(2.0)), 2, 0)).is_err()
+    assert (try NetworkCoalesceExec.try_new(netex_test_scan("a", 2, TaskCountAnnotation.soft(2.0)), 0, 1)).is_err()
+    assert (try NetworkCoalesceExec.try_new(netex_test_scan("a", 0, TaskCountAnnotation.soft(2.0)), 2, 1)).is_err()
+    let empty_g = coalesce_task_group(4, 0, 0)
+    assert empty_g.len == 0 && empty_g.max_len == 0
+}
+
+test "coalesce_task_group covers every input task exactly once" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..50 {
+        let input_tasks = rng.range_u64(1, 20)
+        let consumer_tasks = rng.range_u64(1, 20)
+        let child_parts = rng.range_u64(1, 5)
+        netex_test_assert_coalesce_case(input_tasks, consumer_tasks, child_parts)?
+    }
+}
+
+test "NetworkCoalesceExec with_fetch pushes through Projection and avoids redundant LocalLimit" {
+    // Aggregate input wraps in LocalLimit.
+    let agg = ExecNode.Aggregate {
+        mode: .FinalPartitioned,
+        input: Box.new(netex_test_scan("a", 4, TaskCountAnnotation.soft(2.0))),
+        properties: netex_test_props(4)
+    }
+    let nc = NetworkCoalesceExec.try_new(move agg, 2, 1)?
+    let limited = nc.with_fetch(10)?
+    assert limited.properties().partition_count == 8
+    match limited.input_stage().plan.view() {
+        .LocalLimit { fetch, input } => {
+            assert fetch == 10
+            assert input.view() is .Aggregate { .. }
+        }
+        _ => assert false
+    }
+
+    // Sort input sets Sort.fetch directly (no LocalLimit wrapper).
+    let sort = ExecNode.Sort {
+        input: Box.new(netex_test_scan("s", 3, TaskCountAnnotation.soft(3.0))),
+        fetch: .None,
+        preserve_partitioning: true,
+        ordering: [SortKey { index: 0, descending: true }]
+    }
+    let nc_sort = NetworkCoalesceExec.try_new(move sort, 3, 1)?.with_fetch(25)?
+    match nc_sort.input_stage().plan.view() {
+        .Sort { fetch, .. } => assert fetch == .Some(25)
+        _ => assert false
+    }
+
+    // Projection over already-bounded CoalescePartitions(fetch=7) does not add LocalLimit.
+    let inner = ExecNode.CoalescePartitions {
+        input: Box.new(netex_test_scan("p", 2, TaskCountAnnotation.soft(2.0))),
+        fetch: .Some(7)
+    }
+    let proj = ExecNode.Projection { input: Box.new(move inner), properties: netex_test_props(1) }
+    let nc_proj = NetworkCoalesceExec.try_new(move proj, 2, 1)?.with_fetch(7)?
+    match nc_proj.input_stage().plan.view() {
+        .Projection { input, .. } => {
+            match input.view() {
+                .CoalescePartitions { fetch, .. } => assert fetch == .Some(7)
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Projection over unbounded Aggregate wraps inner Aggregate in LocalLimit.
+    let proj2 = ExecNode.Projection {
+        input: Box.new(ExecNode.Aggregate {
+            mode: .FinalPartitioned,
+            input: Box.new(netex_test_scan("p2", 2, TaskCountAnnotation.soft(2.0))),
+            properties: netex_test_props(2)
+        }),
+        properties: netex_test_props(2)
+    }
+    let nc_proj2 = NetworkCoalesceExec.try_new(move proj2, 2, 1)?.with_fetch(12)?
+    match nc_proj2.input_stage().plan.view() {
+        .Projection { input, .. } => {
+            match input.view() {
+                .LocalLimit { fetch, .. } => assert fetch == 12
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "NetworkShuffleExec validates hash input, preserves shared partitions, and scales tasks" {
+    let scan = netex_test_scan("items", 3, TaskCountAnnotation.soft(3.0))
+    let rr = ExecNode.Repartition { input: Box.new(scan.clone()), partition_count: 4, hash_keys: [] }
+    assert (try NetworkShuffleExec.try_new(scan.clone(), 3)).is_err()
+    assert (try NetworkShuffleExec.try_new(move rr, 3)).is_err()
+
+    let hash_rep = ExecNode.Repartition {
+        input: Box.new(move scan),
+        partition_count: 4,
+        hash_keys: ["k"]
+    }
+    let ns = NetworkShuffleExec.try_new(move hash_rep, 3)?
+    assert ns.input_tasks() == 3
+    assert ns.output_partitions() == 4
+    assert ns.properties().partition_count == 4
+    assert ns.mode == .Direct
+
+    // Scaling input tasks keeps Direct output_partitions shared at 4.
+    let scaled_in = ns.scale_up_input_tasks(5)?
+    assert scaled_in.input_tasks() == 5
+    assert scaled_in.output_partitions() == 4
+    assert scaled_in.properties().partition_count == 4
+    assert (try scaled_in.clone().scale_up_input_tasks(0)).is_err()
+
+    // Scaling producer partitions for 2 consumer tasks sets Repartition to 4 * 2 = 8.
+    let scaled_prod = scaled_in.scale_producer_partitions(2)?
+    match scaled_prod.input_stage().plan.view() {
+        .Repartition { partition_count, .. } => assert partition_count == 8
+        _ => assert false
+    }
+    assert scaled_prod.properties().partition_count == 4
+
+    // TwoPhase salted mode advertises input_tasks partitions and scales producer to consumer_tasks.
+    let two_phase = scaled_prod.to_two_phase_salted(PRODUCER_SALT_DEFAULT)
+    assert two_phase.mode == .TwoPhase { salt: PRODUCER_SALT_DEFAULT }
+    assert two_phase.properties().partition_count == 5
+    assert two_phase.output_partitions() == 4
+    let two_phase_scaled = two_phase.scale_producer_partitions(6)?
+    match two_phase_scaled.input_stage().plan.view() {
+        .Repartition { partition_count, .. } => assert partition_count == 6
+        _ => assert false
+    }
+}
+
+test "BroadcastExec and NetworkBroadcastExec preserve consumer stream count and modulo mapping" {
+    let build_single = netex_test_scan("small_dim", 1, TaskCountAnnotation.exact(1, 1.0)?)
+    assert (try BroadcastExec.try_new(build_single.clone(), 0)).is_err()
+    assert (try NetworkBroadcastExec.try_new(build_single.clone(), 1)).is_err()
+
+    // Single-partition build side broadcast to 4 consumer tasks -> 1 stream per consumer, 4 virtual partitions.
+    let b1 = BroadcastExec.try_new(move build_single, 4)?
+    assert b1.input_partition_count() == 1
+    assert b1.consumer_task_count() == 4
+    assert b1.properties().partition_count == 4
+    for p in 0..4u64 {
+        let (task, real_p) = b1.map_partition(p)?
+        assert task == p && real_p == 0
+    }
+    assert (try b1.map_partition(4)).is_err()
+
+    let nb1 = NetworkBroadcastExec.try_new(ExecNode.Broadcast(move b1), 1)?
+    assert nb1.input_tasks() == 1
+    assert nb1.properties().partition_count == 1
+
+    // Multi-partition build side (3 partitions, 2 producer tasks) broadcast to 5 consumer tasks.
+    let build_multi = netex_test_scan("dim", 3, TaskCountAnnotation.soft(2.0))
+    let b3 = BroadcastExec.try_new(move build_multi, 1)?
+    let nb3 = NetworkBroadcastExec.try_new(ExecNode.Broadcast(move b3), 2)?.scale_producer_broadcast(5)?
+    assert nb3.input_tasks() == 2
+    assert nb3.properties().partition_count == 3
+    match nb3.input_stage().plan.view() {
+        .Broadcast(b) => {
+            assert b.consumer_task_count() == 5
+            assert b.properties().partition_count == 15
+            assert b.map_partition(0)? == (0, 0)
+            assert b.map_partition(5)? == (1, 2)
+            assert b.map_partition(14)? == (4, 2)
+        }
+        _ => assert false
+    }
+}
+
+test "ExecutionStage.display_tree renders multi-stage ASCII plan boxes matching stage.rs" {
+    let scan = netex_test_scan("orders", 3, TaskCountAnnotation.soft(3.0))
+    let rep = ExecNode.Repartition { input: Box.new(move scan), partition_count: 8, hash_keys: ["k"] }
+    let s1 = ExecutionStage {
+        query_id: 7,
+        num: 1,
+        plan: Box.new(move rep),
+        task_count: 3,
+        workers: [],
+        input_stages: []
+    }
+    let ns = NetworkShuffleExec.from_stage(move s1)?
+    let agg = ExecNode.Aggregate {
+        mode: .FinalPartitioned,
+        input: Box.new(ExecNode.NetworkShuffle(move ns)),
+        properties: netex_test_props(4)
+    }
+    let s2 = ExecutionStage {
+        query_id: 7,
+        num: 2,
+        plan: Box.new(move agg),
+        task_count: 2,
+        workers: [],
+        input_stages: [1]
+    }
+    let nc = NetworkCoalesceExec.try_from_stage(move s2, 1)?
+    let root_plan = ExecNode.CoalescePartitions {
+        input: Box.new(ExecNode.NetworkCoalesce(move nc)),
+        fetch: .Some(10)
+    }
+    let root = ExecutionStage {
+        query_id: 7,
+        num: 3,
+        plan: Box.new(move root_plan),
+        task_count: 1,
+        workers: [],
+        input_stages: [2]
+    }
+    let ascii = root.display_tree()
+    assert ascii.contains("┌───── Stage 3 ── tasks=1, partitions=1")
+    assert ascii.contains("CoalescePartitionsExec: fetch=10")
+    assert ascii.contains("[Stage 2] => NetworkCoalesceExec: output_partitions=8, input_tasks=2")
+    assert ascii.contains("  ┌───── Stage 2 ── tasks=2, partitions=4")
+    assert ascii.contains("[Stage 1] => NetworkShuffleExec: output_partitions=8, input_tasks=3")
+    assert ascii.contains("    ┌───── Stage 1 ── tasks=3, partitions=8")
+    assert ascii.contains("RepartitionExec: partitioning=Hash([k], 8), input_partitions=3")
+    assert ascii.contains("└──────────────────────────────────────────────────")
+}
+
+test "binary codec round-trips every ExecNode variant, nested Arrow schemas, and CustomExtension hooks" {
+    let nested_schema = arrow.Schema.with_metadata(
+        [
+            arrow.Field.new("id", .Int64, false),
+            arrow.Field.new("items", .List { item: Box.new(arrow.Field.new("item", .Utf8, true)) }, true),
+            arrow.Field.new_dict(
+                "code",
+                .Dictionary { key_type: .Int32, value_type: Box.new(.Utf8), ordered: false },
+                true,
+                42i64
+            )
+        ],
+        [arrow.MetadataEntry { key: "origin", value: "test" }]
+    )
+    let rich_props = PlanProperties {
+        schema: move nested_schema,
+        partition_count: 4,
+        output_ordering: [SortKey { index: 0, descending: true }]
+    }
+
+    let scan_a = ExecNode.ParquetScan {
+        name: "left_src",
+        properties: rich_props.clone(),
+        desired_tasks: TaskCountAnnotation.try_range(2, 5, 3.5)?
+    }
+    let scan_b = ExecNode.ParquetScan {
+        name: "right_src",
+        properties: netex_test_props(2),
+        desired_tasks: TaskCountAnnotation.exact(2, 2.0)?
+    }
+    let custom_leaf = ExecNode.CustomExtension {
+        tag: "custom.passthrough.v1",
+        payload: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+        children: [move scan_a],
+        properties: rich_props.clone()
+    }
+    let filtered = ExecNode.Filter { input: Box.new(move custom_leaf), predicate_desc: "id > 0" }
+    let partial = ExecNode.Aggregate { mode: .Partial, input: Box.new(move filtered), properties: rich_props.clone() }
+    let rep = ExecNode.Repartition { input: Box.new(move partial), partition_count: 8, hash_keys: ["id", "code"] }
+    let shuffle_stage = ExecutionStage {
+        query_id: 99,
+        num: 1,
+        plan: Box.new(move rep),
+        task_count: 3,
+        workers: ["http://w0:9000", "http://w1:9000", "http://w2:9000"],
+        input_stages: []
+    }
+    let ns = NetworkShuffleExec.from_stage(move shuffle_stage)?.to_two_phase_salted(PRODUCER_SALT_DEFAULT)
+    let proj = ExecNode.Projection { input: Box.new(ExecNode.NetworkShuffle(move ns)), properties: rich_props.clone() }
+
+    let bcast = BroadcastExec.try_new(move scan_b, 3)?
+    let bcast_stage = ExecutionStage {
+        query_id: 99,
+        num: 2,
+        plan: Box.new(ExecNode.Broadcast(move bcast)),
+        task_count: 2,
+        workers: [],
+        input_stages: []
+    }
+    let nb = NetworkBroadcastExec.from_stage(move bcast_stage)?
+    let join = ExecNode.HashJoin {
+        left: Box.new(ExecNode.CoalescePartitions { input: Box.new(ExecNode.NetworkBroadcast(move nb)), fetch: .None }),
+        right: Box.new(move proj),
+        mode: .CollectLeft,
+        properties: rich_props.clone(),
+        join_type: .RightSemi,
+        null_aware: false
+    }
+    let union_node = ExecNode.Union {
+        inputs: [
+            move join,
+            ExecNode.LocalLimit {
+                input: Box.new(netex_test_scan("extra", 1, TaskCountAnnotation.min(1, 0.5)?)),
+                fetch: 50
+            }
+        ],
+        properties: rich_props.clone(),
+        task_idx_map: [
+            [ChildTask { child_index: 0, context: DistributedTaskContext { task_index: 0, task_count: 1 } }],
+            [ChildTask { child_index: 1, context: DistributedTaskContext { task_index: 0, task_count: 1 } }]
+        ]
+    }
+    let sorted = ExecNode.Sort {
+        input: Box.new(move union_node),
+        fetch: .Some(20),
+        preserve_partitioning: true,
+        ordering: [SortKey { index: 0, descending: false }]
+    }
+    let coal_stage = ExecutionStage {
+        query_id: 99,
+        num: 3,
+        plan: Box.new(move sorted),
+        task_count: 2,
+        workers: [],
+        input_stages: [1, 2]
+    }
+    let nc = NetworkCoalesceExec.try_from_stage(move coal_stage, 1)?
+    let spm = ExecNode.SortPreservingMerge {
+        input: Box.new(ExecNode.NetworkCoalesce(move nc)),
+        fetch: .Some(15),
+        ordering: [SortKey { index: 0, descending: false }]
+    }
+    let root_node = ExecNode.GlobalLimit { input: Box.new(move spm), skip: 5, fetch: .Some(10) }
+
+    // Default codec round-trip
+    let encoded = encode_exec_node(root_node)?
+    let decoded = decode_exec_node(encoded.view_of())?
+    assert exec_node_eq(root_node, decoded)
+
+    // Custom hook XOR transform round-trip and tag rejection
+    let hook_encoded = encode_exec_node_with_hook(root_node) { tag, payload =>
+        if tag != "custom.passthrough.v1" { fail QueryError { message: "unexpected tag $tag" } }
+        let out = Vec.with_capacity<u8>(payload.len())
+        for b in payload { out.push(b ^ 0x5au8) }
+        out
+    }?
+    // Raw decode sees XORed payload, hook decode restores original payload identically.
+    let raw_decoded = decode_exec_node(hook_encoded.view_of())?
+    assert !exec_node_eq(root_node, raw_decoded)
+    let hook_decoded = decode_exec_node_with_hook(hook_encoded.view_of()) { tag, payload =>
+        if tag != "custom.passthrough.v1" { fail QueryError { message: "unexpected tag $tag" } }
+        let out = Vec.with_capacity<u8>(payload.len())
+        for b in payload { out.push(b ^ 0x5au8) }
+        out
+    }?
+    assert exec_node_eq(root_node, hook_decoded)
+
+    // Hook error propagates cleanly.
+    let bad_hook = try decode_exec_node_with_hook(encoded.view_of()) { tag, _ =>
+        fail QueryError { message: "rejected $tag" }
+    }
+    assert bad_hook.is_err()
+
+    // ExecutionStage + StageGraph codec round-trip.
+    let root_stage = ExecutionStage {
+        query_id: 99,
+        num: 4,
+        plan: Box.new(move root_node),
+        task_count: 1,
+        workers: [],
+        input_stages: [3]
+    }
+    let stage_bytes = encode_execution_stage(root_stage)?
+    let stage_back = decode_execution_stage(stage_bytes.view_of())?
+    assert execution_stage_eq(root_stage, stage_back)
+
+    let graph = StageGraph.from_root(move root_stage)?
+    assert graph.stages.len() == 4
+    let graph_bytes = encode_stage_graph(graph)?
+    let graph_back = decode_stage_graph(graph_bytes.view_of())?
+    assert graph_back.query_id == 99 && graph_back.root_stage == 4 && graph_back.stages.len() == 4
+    for i in 0..4u64 {
+        assert execution_stage_eq(graph.stages[i], graph_back.stages[i])
+    }
+
+    // Corrupt header, truncation, and trailing bytes fail cleanly.
+    assert (try decode_exec_node(std.bytes.of_str("BAD!\x01").view_of())).is_err()
+    assert (try decode_exec_node(encoded.view_of()[0..encoded.len() - 1])).is_err()
+    let extra = encoded.clone()
+    extra.push_byte(0u8)
+    assert (try decode_exec_node(extra.view_of())).is_err()
+}
+
+priv fn netex_test_random_node(mut rng: std.rand.Rng, depth: u64) -> ExecNode fails { QueryError } {
+    let parts = rng.range_u64(1, 5)
+    if depth == 0 {
+        let soft = rng.range_u64(1, 10).to_f64() / 2.0
+        let ann = match rng.range_u64(0, 5) {
+            0 => TaskCountAnnotation.soft(soft)
+            1 => TaskCountAnnotation.exact(rng.range_u64(1, 5), soft)?
+            2 => TaskCountAnnotation.min(rng.range_u64(1, 4), soft)?
+            3 => TaskCountAnnotation.max(rng.range_u64(1, 6), soft)?
+            _ => {
+                let lo = rng.range_u64(1, 4)
+                TaskCountAnnotation.try_range(lo, lo + rng.range_u64(0, 4), soft)?
+            }
+        }
+        return netex_test_scan("leaf_${rng.range_u64(0, 100)}", parts, ann)
+    }
+    match rng.range_u64(0, 8) {
+        0 => ExecNode.Filter {
+            input: Box.new(netex_test_random_node(mut rng, depth - 1)?),
+            predicate_desc: "k > ${rng.range_u64(0, 50)}"
+        }
+        1 => ExecNode.Projection {
+            input: Box.new(netex_test_random_node(mut rng, depth - 1)?),
+            properties: netex_test_props(parts)
+        }
+        2 => ExecNode.Aggregate {
+            mode: if rng.range_u64(0, 2) == 0 { .Partial } else { .FinalPartitioned },
+            input: Box.new(netex_test_random_node(mut rng, depth - 1)?),
+            properties: netex_test_props(parts)
+        }
+        3 => ExecNode.Sort {
+            input: Box.new(netex_test_random_node(mut rng, depth - 1)?),
+            fetch: if rng.range_u64(0, 2) == 0 { .None } else { .Some(rng.range_u64(1, 100)) },
+            preserve_partitioning: rng.range_u64(0, 2) == 0,
+            ordering: [SortKey { index: 0, descending: rng.range_u64(0, 2) == 0 }]
+        }
+        4 => ExecNode.Repartition {
+            input: Box.new(netex_test_random_node(mut rng, depth - 1)?),
+            partition_count: parts,
+            hash_keys: ["k"]
+        }
+        5 => ExecNode.HashJoin {
+            left: Box.new(netex_test_random_node(mut rng, depth - 1)?),
+            right: Box.new(netex_test_random_node(mut rng, depth - 1)?),
+            mode: if rng.range_u64(0, 2) == 0 { .Partitioned } else { .CollectLeft },
+            properties: netex_test_props(parts)
+        }
+        6 => {
+            let payload_len = rng.range_u64(0, 12)
+            let payload = Vec.with_capacity<u8>(payload_len)
+            for _ in 0..payload_len { payload.push(rng.range_u64(0, 256).to_u8()) }
+            ExecNode.CustomExtension {
+                tag: "ext_${rng.range_u64(0, 5)}",
+                payload: move payload,
+                children: [netex_test_random_node(mut rng, depth - 1)?],
+                properties: netex_test_props(parts)
+            }
+        }
+        _ => ExecNode.Union {
+            inputs: [
+                netex_test_random_node(mut rng, depth - 1)?,
+                netex_test_random_node(mut rng, depth - 1)?
+            ],
+            properties: netex_test_props(parts)
+        }
+    }
+}
+
+test "random ExecNode trees round-trip losslessly through binary codec" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..25 {
+        let tree = netex_test_random_node(mut rng, 3)?
+        let encoded = encode_exec_node(tree)?
+        let decoded = decode_exec_node(encoded.view_of())?
+        assert exec_node_eq(tree, decoded)
+    }
+}

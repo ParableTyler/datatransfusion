@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tests for worker TaskKey, TaskOutcomeTracker, TaskDataMetrics, and TaskRegistry lifecycle
+// (task_data.rs, worker_service.rs, impl_coordinator_channel.rs, stateful_data_cleanup.rs, error_propagation.rs).
+namespace datatransfusion
+
+priv const TASKDATA_TIMEOUT_NS: u64 = 1_000_000_000
+priv const TASKDATA_SHORT_TIMEOUT_NS: u64 = 40_000_000
+
+priv fn taskdata_send_reg(ch: std.sync.Channel<TaskRegistry>, move reg: TaskRegistry) -> bool {
+    match ch.send(move reg) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => { item.release(); false }
+    }
+}
+
+priv fn taskdata_wait_task(
+    ch: std.sync.Channel<TaskRegistry>,
+    started: std.sync.Latch,
+    key: TaskKey,
+    timeout_ns: u64,
+    now_ns: u64,
+) -> WorkerTaskEntry fails { TaskRegistryError } {
+    let reg = ch.recv() catch {
+        std.sync.ChannelClosed { .. } => fail TaskRegistryError.TaskNotFound
+    }
+    defer reg.release()
+    started.count_down()
+    reg.get_or_wait_task(key, timeout_ns, now_ns)?
+}
+
+priv fn taskdata_wait_until_parked(reg: TaskRegistry, key: TaskKey, expected: u64) {
+    while taskdata_waiting_readers(reg, key) < expected {}
+}
+
+test "task key equality, hashing, and display" {
+    let k1 = TaskKey { query_id: 7, stage_id: 2, task_number: 1 }
+    let k2 = TaskKey { query_id: 7, stage_id: 2, task_number: 1 }
+    let k3 = TaskKey { query_id: 7, stage_id: 2, task_number: 2 }
+    assert k1 == k2
+    assert k1 != k3
+    assert std.text.show(k1) == "TaskKey(query=7, stage=2, task=1)"
+
+    let map: Map<TaskKey, u64> = Map.new()
+    map.insert(k1, 100)
+    map.insert(k3, 200)
+    assert map.lookup(k2) == .Some(100)
+    assert map.lookup(k3) == .Some(200)
+}
+
+test "task outcome tracker keeps only first error and tracks partition completion" {
+    let tracker = TaskOutcomeTracker.new()
+    assert tracker.finished_partitions() == 0
+    assert tracker.outcome(3) == .Incomplete
+
+    assert tracker.mark_partition_finished() == 1
+    assert tracker.outcome(3) == .Incomplete
+    assert tracker.mark_partition_finished() == 2
+    assert tracker.outcome(3) == .Incomplete
+    assert tracker.mark_partition_finished() == 3
+    assert tracker.outcome(3) == .Succeeded
+
+    // Error overrides partition completion and preserves only the first error message.
+    let failing = TaskOutcomeTracker.new()
+    assert failing.record_error("first failure")
+    assert !failing.record_error("second failure")
+    assert failing.first_error() == .Some("first failure")
+    let _ = failing.mark_partition_finished()
+    assert failing.outcome(1) == .Failed { message: "first failure" }
+    assert failing.outcome(4) == .Failed { message: "first failure" }
+}
+
+test "task data metrics records lifecycle timestamps and marks start only once" {
+    let metrics = TaskDataMetrics.new_at(1_000_000, 1_500_000)
+    assert metrics.plan_added_at().value() == 500_000
+    assert metrics.plan_executed_at().value() == 0
+    assert metrics.plan_finished_at().value() == 0
+
+    // First call sets plan_executed_at; subsequent calls do not overwrite it.
+    metrics.mark_execution_started_once(2_200_000)
+    assert metrics.plan_executed_at().value() == 1_200_000
+    metrics.mark_execution_started_once(5_000_000)
+    assert metrics.plan_executed_at().value() == 1_200_000
+
+    // mark_execution_finished keeps maximum elapsed finish latency.
+    metrics.mark_execution_finished(3_000_000)
+    metrics.mark_execution_finished(4_500_000)
+    metrics.mark_execution_finished(2_800_000)
+    assert metrics.plan_finished_at().value() == 3_500_000
+
+    let snap = metrics.to_snapshot()
+    assert snap.query_start_time_ns == 1_000_000
+    assert snap.plan_added_at.value() == 500_000
+    assert snap.plan_executed_at.value() == 1_200_000
+    assert snap.plan_finished_at.value() == 3_500_000
+
+    let set = metrics.to_metrics_set()
+    assert set.len() == 3
+    assert set[0].name == PLAN_ADDED_AT_METRIC && set[0].value.as_u64() == 500_000
+    assert set[1].name == PLAN_EXECUTED_AT_METRIC && set[1].value.as_u64() == 1_200_000
+    assert set[2].name == PLAN_FINISHED_AT_METRIC && set[2].value.as_u64() == 3_500_000
+}
+
+test "task registry shares plan across concurrent partition waiters and cleans up on completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let reg = TaskRegistry.new()
+        defer reg.release()
+        let key = TaskKey { query_id: 10, stage_id: 1, task_number: 0 }
+        let ch = std.sync.Channel.new<TaskRegistry>(4)
+        defer std.sync.Channel.close_drain(move ch) { move r => r.release() }
+
+        let started = std.sync.Latch.new(4)
+        scope {
+            let waiters = Vec.new_linear<std.tasks.Task<WorkerTaskEntry, TaskRegistryError>>()
+            for p in 0..4u64 {
+                assert taskdata_send_reg(ch, reg.share())
+                let ts = 2_000_000 + p * 100_000
+                waiters.push_linear(fork { taskdata_wait_task(ch, started, key, TASKDATA_TIMEOUT_NS, ts)? })
+            }
+            started.wait()
+            taskdata_wait_until_parked(reg, key, 4)
+            let registered = try reg.register_task(key, "stage1_plan", 2, 4, 1_000_000, 1_500_000)
+
+            Vec.drain_with(move waiters) { move handle =>
+                let got = std.tasks.Task.join(move handle)
+                assert got is .Ok(_)
+                if got is .Ok(entry) {
+                    assert entry.key == key
+                    assert entry.plan_payload == "stage1_plan"
+                    assert entry.partition_count == 4
+                    assert entry.metrics.plan_executed_at().value() > 0
+                }
+            }
+            assert registered is .Ok(_)
+        }
+
+        // Re-registering after readers consumed must fail with AlreadyRegistered.
+        let dup = try reg.register_task(key, "replacement", 2, 4, 1_000_000, 1_600_000)
+        assert dup == .Err(TaskRegistryError.AlreadyRegistered)
+        assert reg.active_task_count() == 1
+
+        // Complete all 4 partitions: entry stays live until the final partition finishes.
+        assert reg.complete_partition(key, .None, 3_000_000)? == .Incomplete
+        assert reg.active_task_count() == 1
+        assert reg.complete_partition(key, .None, 3_100_000)? == .Incomplete
+        assert reg.complete_partition(key, .None, 3_200_000)? == .Incomplete
+        assert reg.complete_partition(key, .None, 3_300_000)? == .Succeeded
+        assert reg.active_task_count() == 0
+    }
+}
+
+test "task registry error propagation cleans up task state immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let reg = TaskRegistry.new()
+            defer reg.release()
+            let key = TaskKey { query_id: 20, stage_id: 0, task_number: 1 }
+            let _ = reg.register_task(key, "scan_plan", 2, 3, 100, 200)?
+            let _ = reg.get_or_wait_task(key, TASKDATA_TIMEOUT_NS, 300)?
+            assert reg.active_task_count() == 1
+
+            let outcome = reg.complete_partition(key, .Some("something failed"), 400)?
+            assert outcome == .Failed { message: "something failed" }
+            assert reg.active_task_count() == 0
+
+            // Failing a task while a partition waiter is blocked propagates the exact error.
+            let key2 = TaskKey { query_id: 20, stage_id: 1, task_number: 0 }
+            let ch = std.sync.Channel.new<TaskRegistry>(1)
+            defer std.sync.Channel.close_drain(move ch) { move r => r.release() }
+            assert taskdata_send_reg(ch, reg.share())
+            let started = std.sync.Latch.new(1)
+            let waiter = fork { taskdata_wait_task(ch, started, key2, TASKDATA_TIMEOUT_NS, 500)? }
+            started.wait()
+            taskdata_wait_until_parked(reg, key2, 1)
+            assert reg.fail_task(key2, "injected worker channel error", 600)
+            let res = std.tasks.Task.join(move waiter)
+            assert res == .Err(TaskRegistryError.TaskFailed { message: "injected worker channel error" })
+            assert reg.active_task_count() == 0
+        }
+    }
+}
+
+test "cancel_query wakes pending waiters and cleans up only target query tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let reg = TaskRegistry.new()
+        defer reg.release()
+        let q1_t0 = TaskKey { query_id: 100, stage_id: 0, task_number: 0 }
+        let q1_t1 = TaskKey { query_id: 100, stage_id: 1, task_number: 0 }
+        let q1_pending = TaskKey { query_id: 100, stage_id: 2, task_number: 0 }
+        let q2_t0 = TaskKey { query_id: 200, stage_id: 0, task_number: 0 }
+
+        let _ = reg.register_task(q1_t0, "q1_s0", 1, 2, 10, 20)?
+        let _ = reg.register_task(q1_t1, "q1_s1", 1, 2, 10, 25)?
+        let _ = reg.register_task(q2_t0, "q2_s0", 1, 1, 10, 30)?
+
+        let ch = std.sync.Channel.new<TaskRegistry>(1)
+        defer std.sync.Channel.close_drain(move ch) { move r => r.release() }
+        assert taskdata_send_reg(ch, reg.share())
+
+        let started = std.sync.Latch.new(1)
+        let pending_outcome: Result<WorkerTaskEntry, TaskRegistryError> = scope {
+            let waiter = fork { taskdata_wait_task(ch, started, q1_pending, TASKDATA_TIMEOUT_NS, 40)? }
+            started.wait()
+            taskdata_wait_until_parked(reg, q1_pending, 1)
+            assert reg.active_query_task_count(100) == 3
+            assert reg.active_query_task_count(200) == 1
+            let cleaned = reg.cancel_query(100)
+            assert cleaned == 3
+            std.tasks.Task.join(move waiter)
+        }
+        assert pending_outcome == .Err(TaskRegistryError.Cancelled { query_id: 100 })
+        assert reg.active_query_task_count(100) == 0
+        assert reg.active_query_task_count(200) == 1
+        assert reg.active_task_count() == 1
+
+        // Complete query 200 cleanly -> zero tasks remain.
+        assert reg.complete_partition(q2_t0, .None, 50)? == .Succeeded
+        assert reg.active_task_count() == 0
+    }
+}
+
+test "coordinator EOS releases unexecuted task and ignores stale generations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let reg = TaskRegistry.new()
+            defer reg.release()
+            let key = TaskKey { query_id: 300, stage_id: 0, task_number: 0 }
+
+            let first = reg.register_task(key, "plan_v1", 1, 2, 100, 150)?
+            // Unconsumed plan can be replaced before any reader consumes it.
+            let second = reg.register_task(key, "plan_v2", 1, 2, 100, 180)?
+            assert second.generation > first.generation
+
+            // Older channel EOS must NOT evict the newer generation.
+            assert reg.finish_coordinator_channel(key, first.generation, 200) == .None
+            assert reg.active_task_count() == 1
+
+            // Matching generation EOS releases the unexecuted task and returns final metrics.
+            let snap = reg.finish_coordinator_channel(key, second.generation, 250)
+            assert snap is .Some(_)
+            if snap is .Some(s) {
+                assert s.plan_added_at.value() == 80
+                assert s.plan_executed_at.value() == 0
+                assert s.plan_finished_at.value() == 150
+            }
+            assert reg.active_task_count() == 0
+
+            // Timed-out speculative lookup does not leak an entry.
+            let missing_key = TaskKey { query_id: 999, stage_id: 0, task_number: 0 }
+            let timed_out = try reg.get_or_wait_task(missing_key, TASKDATA_SHORT_TIMEOUT_NS, 300)
+            assert timed_out == .Err(TaskRegistryError.Timeout)
+            assert reg.active_task_count() == 0
+        }
+    }
+}

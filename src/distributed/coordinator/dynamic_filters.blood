@@ -1,0 +1,1062 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0,
+// src/coordinator/dynamic_filter_registry.rs.
+// Implements cross-boundary dynamic filter bounds algebra, per-filter state
+// and generation tracking, merge policies (UnionWhenAllComplete,
+// ForwardFirstComplete, IntersectOnUpdate), stage sealing, remote consumer
+// channel dispatch, and blocking wait/poll notifications.
+namespace datatransfusion
+
+priv const DYNF_MAX_EXACT_SET_LEN: u64 = 4096u64
+
+/// Identifier for a dynamic filter expression across stage boundaries.
+@derive(Copy, Eq, Hash, Show)
+pub struct DynamicFilterId {
+    pub value: u64
+}
+
+priv fn dynamic_filter_id_new(value: u64) -> DynamicFilterId {
+    DynamicFilterId { value }
+}
+
+/// Unique identifier for a task instance within a distributed stage.
+@derive(Copy, Eq, Hash, Show)
+pub struct StageTaskKey {
+    pub stage_id: u64
+    pub task_number: u64
+}
+
+priv fn task_key_new(stage_id: u64, task_number: u64) -> StageTaskKey {
+    StageTaskKey { stage_id, task_number }
+}
+
+/// Upstream merge policy governing how coordinator aggregates producer updates.
+@derive(Copy, Eq, Show)
+pub enum DynamicFilterMergePolicy {
+    /// Wait for every planned producer task (in sealed stages) to report a
+    /// complete dynamic filter, then union (OR) and forward. Used for
+    /// partitioned joins.
+    UnionWhenAllComplete
+    /// Forward the first completed dynamic filter immediately. Used for
+    /// CollectLeft broadcast joins.
+    ForwardFirstComplete
+    /// Intersect (AND) incremental updates from producers and immediately
+    /// forward them. Used for TopK and Min/Max aggregate dynamic filters.
+    IntersectOnUpdate
+}
+
+/// Algebraic domain for integer/scalar dynamic filter predicates.
+///
+/// Supports unbounded (`TRUE`), contradiction/empty (`FALSE`), null-only,
+/// closed/half-open `[min, max]` ranges with null inclusion flag, and sorted
+/// deduplicated exact value sets (e.g. `IN (...)` join build-side keys).
+@derive(Eq, Show)
+pub enum DynamicFilterBounds {
+    /// Matches every value including NULL (identity for AND, absorbing for OR).
+    Unbounded
+    /// Contradiction matching no rows (absorbing for AND, identity for OR).
+    Empty
+    /// Matches NULL values only (empty non-null domain with null flag set).
+    NullOnly
+    /// Closed or half-open integer interval `[min, max]` plus null flag.
+    Range {
+        min: Option<i64>
+        max: Option<i64>
+        include_nulls: bool
+    }
+    /// Sorted deduplicated exact integer set plus null flag.
+    ExactSet {
+        values: Vec<i64>
+        include_nulls: bool
+    }
+}
+
+/// Construct a normalized Range bound. Collapses inverted intervals to Empty
+/// or NullOnly, and collapses fully unbounded + nulls to Unbounded.
+priv fn dynf_bounds_range(min: Option<i64>, max: Option<i64>, include_nulls: bool) -> DynamicFilterBounds {
+    if min is .Some(lo) {
+        if max is .Some(hi) {
+            if lo > hi {
+                return if include_nulls { .NullOnly } else { .Empty }
+            }
+        }
+    }
+    if min.is_none() && max.is_none() && include_nulls {
+        return .Unbounded
+    }
+    .Range { min, max, include_nulls }
+}
+
+/// Construct a normalized sorted, deduplicated ExactSet bound.
+priv fn dynf_bounds_exact_set(move raw_values: Vec<i64>, include_nulls: bool) -> DynamicFilterBounds {
+    if raw_values.is_empty() {
+        return if include_nulls { .NullOnly } else { .Empty }
+    }
+    raw_values.sort()
+    let dedup = Vec.with_capacity<i64>(raw_values.len())
+    for v in raw_values {
+        if dedup.is_empty() || dedup[dedup.len() - 1u64] != v {
+            dedup.push(v)
+        }
+    }
+    if dedup.len() > DYNF_MAX_EXACT_SET_LEN {
+        return dynf_bounds_range(.Some(dedup[0u64]), .Some(dedup[dedup.len() - 1u64]), include_nulls)
+    }
+    .ExactSet { values: move dedup, include_nulls }
+}
+
+priv fn dynf_bounds_allows_nulls(b: DynamicFilterBounds) -> bool {
+    match b {
+        .Unbounded | .NullOnly => true
+        .Empty => false
+        .Range { include_nulls, .. } => include_nulls
+        .ExactSet { include_nulls, .. } => include_nulls
+    }
+}
+
+priv fn dynf_bounds_is_contradiction(b: DynamicFilterBounds) -> bool {
+    b is .Empty
+}
+
+priv fn dynf_bounds_min(b: DynamicFilterBounds) -> Option<i64> {
+    match b {
+        .Range { min, .. } => min
+        .ExactSet { values, .. } => if values.is_empty() { .None } else { .Some(values[0u64]) }
+        _ => .None
+    }
+}
+
+priv fn dynf_bounds_max(b: DynamicFilterBounds) -> Option<i64> {
+    match b {
+        .Range { max, .. } => max
+        .ExactSet { values, .. } => if values.is_empty() { .None } else { .Some(values[values.len() - 1u64]) }
+        _ => .None
+    }
+}
+
+/// Test whether a candidate nullable integer value satisfies the dynamic filter bounds.
+priv fn dynf_bounds_matches(b: DynamicFilterBounds, val: Option<i64>) -> bool {
+    match val {
+        .None => dynf_bounds_allows_nulls(b)
+        .Some(v) => match b {
+            .Unbounded => true
+            .Empty | .NullOnly => false
+            .Range { min, max, .. } => {
+                if min is .Some(lo) {
+                    if v < lo { return false }
+                }
+                if max is .Some(hi) {
+                    if v > hi { return false }
+                }
+                true
+            }
+            .ExactSet { values, .. } => dynf_sorted_contains(values.view_of(), v)
+        }
+    }
+}
+
+priv fn dynf_sorted_contains(xs: [i64], target: i64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target { return true }
+        if v < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+priv fn dynf_max_lower(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.max(x, y))
+        (.Some(x), .None) | (.None, .Some(x)) => .Some(x)
+        (.None, .None) => .None
+    }
+}
+
+priv fn dynf_min_upper(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) | (.None, .Some(x)) => .Some(x)
+        (.None, .None) => .None
+    }
+}
+
+priv fn dynf_min_lower(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        _ => .None
+    }
+}
+
+priv fn dynf_max_upper(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.max(x, y))
+        _ => .None
+    }
+}
+
+priv fn dynf_intersect_sorted(a: [i64], b: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out.push(a[i])
+            i += 1u64
+            j += 1u64
+        } else if a[i] < b[j] {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    out
+}
+
+priv fn dynf_union_sorted(a: [i64], b: [i64]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(a.len() + b.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            out.push(a[i])
+            i += 1u64
+            j += 1u64
+        } else if a[i] < b[j] {
+            out.push(a[i])
+            i += 1u64
+        } else {
+            out.push(b[j])
+            j += 1u64
+        }
+    }
+    while i < a.len() {
+        out.push(a[i])
+        i += 1u64
+    }
+    while j < b.len() {
+        out.push(b[j])
+        j += 1u64
+    }
+    out
+}
+
+priv fn dynf_filter_set_by_range(values: [i64], lo: Option<i64>, hi: Option<i64>, include_nulls: bool)
+    -> DynamicFilterBounds {
+    let out: Vec<i64> = []
+    for i in 0u64..values.len() {
+        let v = values[i]
+        if lo is .Some(mn) {
+            if v < mn { continue }
+        }
+        if hi is .Some(mx) {
+            if v > mx { break }
+        }
+        out.push(v)
+    }
+    if out.is_empty() {
+        return if include_nulls { .NullOnly } else { .Empty }
+    }
+    .ExactSet { values: move out, include_nulls }
+}
+
+priv fn dynf_add_null_allowance(b: DynamicFilterBounds) -> DynamicFilterBounds {
+    match b {
+        .Unbounded => .Unbounded
+        .Empty | .NullOnly => .NullOnly
+        .Range { min, max, .. } => dynf_bounds_range(min, max, true)
+        .ExactSet { values, .. } => .ExactSet { values: values.clone(), include_nulls: true }
+    }
+}
+
+/// Logical conjunction (AND) of two dynamic filter bounds.
+priv fn dynf_bounds_intersect(a: DynamicFilterBounds, b: DynamicFilterBounds) -> DynamicFilterBounds {
+    match (a, b) {
+        (.Unbounded, other) | (other, .Unbounded) => other.clone()
+        (.Empty, _) | (_, .Empty) => .Empty
+        (.NullOnly, other) | (other, .NullOnly) => {
+            if dynf_bounds_allows_nulls(other) { .NullOnly } else { .Empty }
+        }
+        (.Range { min: lo1, max: hi1, include_nulls: n1 }, .Range { min: lo2, max: hi2, include_nulls: n2 }) => {
+            dynf_bounds_range(dynf_max_lower(lo1, lo2), dynf_min_upper(hi1, hi2), n1 && n2)
+        }
+        (.ExactSet { values: s1, include_nulls: n1 }, .ExactSet { values: s2, include_nulls: n2 }) => {
+            let inter = dynf_intersect_sorted(s1.view_of(), s2.view_of())
+            if inter.is_empty() {
+                if n1 && n2 { .NullOnly } else { .Empty }
+            } else {
+                .ExactSet { values: move inter, include_nulls: n1 && n2 }
+            }
+        }
+        (.ExactSet { values: s, include_nulls: n1 }, .Range { min: lo, max: hi, include_nulls: n2 })
+        | (.Range { min: lo, max: hi, include_nulls: n2 }, .ExactSet { values: s, include_nulls: n1 }) => {
+            dynf_filter_set_by_range(s.view_of(), lo, hi, n1 && n2)
+        }
+    }
+}
+
+/// Logical disjunction (OR) of two dynamic filter bounds.
+/// Exact for sets up to `DYNF_MAX_EXACT_SET_LEN`; uses sound interval hull
+/// when unioning ranges or oversized sets.
+priv fn dynf_bounds_union(a: DynamicFilterBounds, b: DynamicFilterBounds) -> DynamicFilterBounds {
+    match (a, b) {
+        (.Unbounded, _) | (_, .Unbounded) => .Unbounded
+        (.Empty, other) | (other, .Empty) => other.clone()
+        (.NullOnly, other) | (other, .NullOnly) => dynf_add_null_allowance(other)
+        (.Range { min: lo1, max: hi1, include_nulls: n1 }, .Range { min: lo2, max: hi2, include_nulls: n2 }) => {
+            dynf_bounds_range(dynf_min_lower(lo1, lo2), dynf_max_upper(hi1, hi2), n1 || n2)
+        }
+        (.ExactSet { values: s1, include_nulls: n1 }, .ExactSet { values: s2, include_nulls: n2 }) => {
+            let merged = dynf_union_sorted(s1.view_of(), s2.view_of())
+            if merged.is_empty() {
+                if n1 || n2 { .NullOnly } else { .Empty }
+            } else if merged.len() > DYNF_MAX_EXACT_SET_LEN {
+                dynf_bounds_range(.Some(merged[0u64]), .Some(merged[merged.len() - 1u64]), n1 || n2)
+            } else {
+                .ExactSet { values: move merged, include_nulls: n1 || n2 }
+            }
+        }
+        (.ExactSet { values: s, include_nulls: n1 }, .Range { min: lo, max: hi, include_nulls: n2 })
+        | (.Range { min: lo, max: hi, include_nulls: n2 }, .ExactSet { values: s, include_nulls: n1 }) => {
+            if s.is_empty() {
+                dynf_bounds_range(lo, hi, n1 || n2)
+            } else {
+                dynf_bounds_range(
+                    dynf_min_lower(lo, .Some(s[0u64])),
+                    dynf_max_upper(hi, .Some(s[s.len() - 1u64])),
+                    n1 || n2,
+                )
+            }
+        }
+    }
+}
+
+/// Merge two bounds according to `policy` (AND for IntersectOnUpdate, OR otherwise).
+priv fn dynamic_filter_merge_bounds(
+    a: DynamicFilterBounds,
+    b: DynamicFilterBounds,
+    policy: DynamicFilterMergePolicy
+) -> DynamicFilterBounds {
+    match policy {
+        .IntersectOnUpdate => dynf_bounds_intersect(a, b)
+        .UnionWhenAllComplete | .ForwardFirstComplete => dynf_bounds_union(a, b)
+    }
+}
+
+/// Upstream `merge_predicates`: merges a list of producer predicates using AND
+/// for `IntersectOnUpdate` and OR otherwise.
+priv fn merge_predicates(
+    predicates: Vec<DynamicFilterBounds>,
+    mode: DynamicFilterMergePolicy
+) -> Option<DynamicFilterBounds> {
+    if predicates.is_empty() { return .None }
+    let acc = predicates[0u64].clone()
+    for i in 1u64..predicates.len() {
+        acc = dynamic_filter_merge_bounds(acc, predicates[i], mode)
+    }
+    .Some(move acc)
+}
+
+// ---------------------------------------------------------------------------
+// Per-filter state, producer reports, and remote consumer delivery messages
+// ---------------------------------------------------------------------------
+
+/// A single producer's or merged filter's snapshot.
+@derive(Eq, Show)
+pub struct DynamicFilterSnapshot {
+    pub bounds: DynamicFilterBounds
+    pub is_complete: bool
+    pub generation: u64 = 0u64
+}
+
+/// Registration descriptor for a dynamic filter producer discovered in a task plan.
+@derive(Eq, Show)
+pub struct DynamicFilterProducerSpec {
+    pub id: DynamicFilterId
+    pub merge_mode: DynamicFilterMergePolicy
+    pub producer_schema: str
+}
+
+/// Message dispatched from coordinator to a remote consumer task's channel.
+@derive(Eq, Show)
+pub struct AppliedDynamicFilter {
+    pub id: DynamicFilterId
+    pub generation: u64
+    pub bounds: DynamicFilterBounds
+    pub is_complete: bool
+    pub producer_schema: str
+}
+
+/// Per-filter tracking state stored inside DynamicFilterRegistry (upstream
+/// `PlannedDynamicFilter` + generation counter and completion tracking).
+pub struct DynamicFilterState {
+    pub id: DynamicFilterId
+    pub producers: Map<StageTaskKey, Option<DynamicFilterSnapshot>> = Map.new()
+    pub consumer_tasks: Set<StageTaskKey> = Set.new()
+    pub merge_mode: Option<DynamicFilterMergePolicy> = .None
+    pub producer_schema: Option<str> = .None
+    pub merged: Option<DynamicFilterSnapshot> = .None
+    pub generation: u64 = 0u64
+    pub has_merged: bool = false
+}
+
+/// Read-only summary returned by poll/wait operations.
+@derive(Eq, Show)
+pub struct DynamicFilterUpdate {
+    pub id: DynamicFilterId
+    pub generation: u64
+    pub bounds: DynamicFilterBounds
+    pub is_complete: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DynfDeliveryKey {
+    filter_id: u64
+    task_key: StageTaskKey
+}
+
+priv linear struct DynfTaskSender {
+    task_key: StageTaskKey
+    sink: std.sync.Sink<AppliedDynamicFilter>
+}
+
+priv linear enum DynfWaitOrUpdate {
+    Ready(DynamicFilterUpdate)
+    Stopped
+    Wait(std.sync.Shared<std.sync.WaitFlag>)
+}
+
+/// Query-scoped coordinator hub for distributed dynamic filtering.
+///
+/// Tracks producer and consumer task locations, merge policies, sealed stages,
+/// synthetic merged generations, and remote consumer delivery channels.
+/// Wrap in `dynamic_filter_registry_new_shared` for multi-threaded sharing
+/// across producer and consumer tasks.
+pub linear struct DynamicFilterRegistry {
+    priv filters: Map<u64, DynamicFilterState>
+    priv sealed_stages: Set<u64>
+    priv task_senders: Vec<DynfTaskSender>
+    priv delivered: Set<DynfDeliveryKey>
+    priv updates_received: u64 = 0u64
+    priv query_finished: bool = false
+    priv waiters: Vec<std.sync.Shared<std.sync.WaitFlag>>
+}
+
+priv fn dynf_notify_all_waiters(mut reg: DynamicFilterRegistry) {
+    while !reg.waiters.is_empty() {
+        let popped = try reg.waiters.pop_linear()
+        match move popped {
+            .Ok(wf) => {
+                wf.with { f => f.notify_all() }
+                std.sync.Shared.release(move wf)
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn dynf_clear_senders(mut reg: DynamicFilterRegistry) {
+    while !reg.task_senders.is_empty() {
+        let popped = try reg.task_senders.pop_linear()
+        match move popped {
+            .Ok(entry) => {
+                let DynfTaskSender { sink, .. } = move entry
+                std.sync.Sink.release(move sink)
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn dynf_drop_registry(move reg: DynamicFilterRegistry) {
+    let DynamicFilterRegistry { task_senders, waiters, .. } = move reg
+    std.Vec.drain_with(move task_senders) { move entry =>
+        let DynfTaskSender { sink, .. } = move entry
+        std.sync.Sink.release(move sink)
+    }
+    std.Vec.drain_with(move waiters) { move wf =>
+        wf.with { f => f.notify_all() }
+        std.sync.Shared.release(move wf)
+    }
+}
+
+priv fn dynf_get_or_insert_filter(mut reg: DynamicFilterRegistry, id: DynamicFilterId) -> DynamicFilterState {
+    if reg.filters.remove(id.value) is .Some(existing) {
+        return move existing
+    }
+    DynamicFilterState { id }
+}
+
+priv fn dynf_put_filter(mut reg: DynamicFilterRegistry, move st: DynamicFilterState) {
+    let key = st.id.value
+    reg.filters.insert(key, move st)
+}
+
+priv fn dynf_retain_delivered_except_filter(mut delivered: Set<DynfDeliveryKey>, filter_id: u64) {
+    let keep: Vec<DynfDeliveryKey> = []
+    let items = delivered.items_view()
+    for i in 0u64..items.len() {
+        if items[i].filter_id != filter_id {
+            keep.push(items[i])
+        }
+    }
+    delivered.clear()
+    for k in keep {
+        let _ = delivered.insert(k)
+    }
+}
+
+priv fn dynf_retain_delivered_except_task(mut delivered: Set<DynfDeliveryKey>, task_key: StageTaskKey) {
+    let keep: Vec<DynfDeliveryKey> = []
+    let items = delivered.items_view()
+    for i in 0u64..items.len() {
+        if items[i].task_key != task_key {
+            keep.push(items[i])
+        }
+    }
+    delivered.clear()
+    for k in keep {
+        let _ = delivered.insert(k)
+    }
+}
+
+priv fn dynf_all_filter_ids(reg: DynamicFilterRegistry) -> Vec<u64> {
+    let keys = reg.filters.keys_view()
+    let out = Vec.with_capacity<u64>(keys.len())
+    for i in 0u64..keys.len() {
+        out.push(keys[i])
+    }
+    out
+}
+
+priv fn dynf_find_sender_index(reg: DynamicFilterRegistry, task_key: StageTaskKey) -> Option<u64> {
+    for i in 0u64..reg.task_senders.len() {
+        if reg.task_senders[i].task_key == task_key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Core DynamicFilterRegistry operations matching upstream + prompt API
+// ---------------------------------------------------------------------------
+
+/// Construct an empty DynamicFilterRegistry (upstream `DynamicFilterRegistry::new`).
+priv fn dynamic_filter_registry_new() -> DynamicFilterRegistry {
+    DynamicFilterRegistry {
+        filters: Map.new(),
+        sealed_stages: Set.new(),
+        task_senders: Vec.new_linear<DynfTaskSender>(),
+        delivered: Set.new(),
+        updates_received: 0u64,
+        query_finished: false,
+        waiters: Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>(),
+    }
+}
+
+/// Construct a thread-safe shared DynamicFilterRegistry.
+priv fn dynamic_filter_registry_new_shared()
+    -> std.sync.Shared<std.sync.Mutex<DynamicFilterRegistry>> {
+    std.sync.Shared.new_mutex(dynamic_filter_registry_new())
+}
+
+/// Release a standalone DynamicFilterRegistry.
+priv fn dynamic_filter_registry_release(move reg: DynamicFilterRegistry) {
+    dynf_drop_registry(move reg)
+}
+
+/// Release a shared DynamicFilterRegistry handle.
+priv fn dynamic_filter_registry_release_shared(move reg: std.sync.Shared<std.sync.Mutex<DynamicFilterRegistry>>) {
+    std.sync.Shared.release_mutex_with(move reg) { move st => dynf_drop_registry(move st) }
+}
+
+/// Increment the received-updates metric counter
+/// (upstream `DynamicFilterRegistry::record_update_received`).
+priv fn dynamic_filter_record_update_received(mut reg: DynamicFilterRegistry) {
+    reg.updates_received += 1u64
+}
+
+priv fn dynamic_filter_updates_received(reg: DynamicFilterRegistry) -> u64 {
+    reg.updates_received
+}
+
+/// Register a task's dynamic filter producers and consumers
+/// (upstream `DynamicFilterRegistry::register_task`).
+/// Rejects conflicting producer schemas or conflicting merge modes for the same filter ID.
+priv fn dynamic_filter_register_task(
+    mut reg: DynamicFilterRegistry,
+    task_key: StageTaskKey,
+    producers: [DynamicFilterProducerSpec],
+    consumers: [DynamicFilterId]
+) fails { QueryError } {
+    for i in 0u64..producers.len() {
+        let spec = producers[i]
+        let filter = dynf_get_or_insert_filter(mut reg, spec.id)
+        if filter.producer_schema is .Some(existing) {
+            if existing != spec.producer_schema {
+                dynf_put_filter(mut reg, move filter)
+                fail QueryError { message: "Dynamic filter ${spec.id.value} has conflicting producer schemas" }
+            }
+        } else {
+            filter.producer_schema = .Some(spec.producer_schema.clone())
+        }
+        if filter.merge_mode is .Some(existing_mode) {
+            if existing_mode != spec.merge_mode {
+                dynf_put_filter(mut reg, move filter)
+                fail QueryError {
+                    message: "Dynamic filter ${spec.id.value} has conflicting merge modes: $existing_mode and ${spec.merge_mode}"
+                }
+            }
+        } else {
+            filter.merge_mode = .Some(spec.merge_mode)
+        }
+        if !filter.producers.contains(task_key) {
+            filter.producers.insert(task_key, .None)
+        }
+        dynf_put_filter(mut reg, move filter)
+    }
+    for i in 0u64..consumers.len() {
+        let cid = consumers[i]
+        let filter = dynf_get_or_insert_filter(mut reg, cid)
+        let _ = filter.consumer_tasks.insert(task_key)
+        dynf_put_filter(mut reg, move filter)
+    }
+}
+
+/// Convenience registration declaring a dynamic filter with its policy, schema,
+/// producer tasks, and consumer tasks.
+priv fn dynamic_filter_register(
+    mut reg: DynamicFilterRegistry,
+    id: DynamicFilterId,
+    policy: DynamicFilterMergePolicy,
+    producer_schema: str,
+    producer_tasks: [StageTaskKey],
+    consumer_tasks: [StageTaskKey]
+) fails { QueryError } {
+    for i in 0u64..producer_tasks.len() {
+        let spec = DynamicFilterProducerSpec {
+            id,
+            merge_mode: policy,
+            producer_schema: producer_schema.clone(),
+        }
+        dynamic_filter_register_task(mut reg, producer_tasks[i], [move spec], [])?
+    }
+    for i in 0u64..consumer_tasks.len() {
+        dynamic_filter_register_task(mut reg, consumer_tasks[i], [], [id])?
+    }
+}
+
+/// Register a remote consumer task's delivery channel sink and immediately
+/// dispatch any already-merged filters targeting it
+/// (upstream `DynamicFilterRegistry::register_sender`).
+priv fn dynamic_filter_register_sender(
+    mut reg: DynamicFilterRegistry,
+    task_key: StageTaskKey,
+    move sink: std.sync.Sink<AppliedDynamicFilter>
+) fails { QueryError } {
+    // Replace any existing sender for task_key without leaking linear handles.
+    let rebuilt = Vec.new_linear<DynfTaskSender>()
+    while !reg.task_senders.is_empty() {
+        let popped = try reg.task_senders.pop_linear()
+        match move popped {
+            .Ok(entry) => {
+                if entry.task_key == task_key {
+                    let DynfTaskSender { sink: old_sink, .. } = move entry
+                    std.sync.Sink.release(move old_sink)
+                } else {
+                    rebuilt.push_linear(move entry)
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    rebuilt.push_linear(DynfTaskSender { task_key, sink: move sink })
+    let old_empty = std.mem.replace(mut reg.task_senders, move rebuilt)
+    std.Vec.drain_with(move old_empty) { move entry =>
+        let DynfTaskSender { sink: s, .. } = move entry
+        std.sync.Sink.release(move s)
+    }
+
+    dynf_retain_delivered_except_task(mut reg.delivered, task_key)
+    let ids = dynf_all_filter_ids(reg)
+    for id_val in ids {
+        dynamic_filter_dispatch(mut reg, dynamic_filter_id_new(id_val))?
+    }
+}
+
+/// Mark a stage as having registered all of its tasks, re-evaluating merges and
+/// dispatching newly ready filters (upstream `DynamicFilterRegistry::seal_stage`).
+priv fn dynamic_filter_seal_stage(mut reg: DynamicFilterRegistry, stage_id: u64) fails { QueryError } {
+    let _ = reg.sealed_stages.insert(stage_id)
+    let ids = dynf_all_filter_ids(reg)
+    let changed = false
+    for id_val in ids {
+        let id = dynamic_filter_id_new(id_val)
+        if dynamic_filter_merge(mut reg, id) {
+            changed = true
+            dynamic_filter_dispatch(mut reg, id)?
+        }
+    }
+    if changed {
+        dynf_notify_all_waiters(mut reg)
+    }
+}
+
+/// Record a producer task's latest dynamic-filter snapshot, recompute the merged
+/// filter if eligible, dispatch to remote consumers, and wake waiters
+/// (upstream `DynamicFilterRegistry::record_dynamic_filter_update`).
+priv fn dynamic_filter_record_update(
+    mut reg: DynamicFilterRegistry,
+    task_key: StageTaskKey,
+    id: DynamicFilterId,
+    bounds: DynamicFilterBounds,
+    is_complete: bool
+) fails { QueryError } {
+    dynamic_filter_record_update_received(mut reg)
+    let .Some(filter) = reg.filters.remove(id.value) else {
+        fail QueryError {
+            message: "Received update for unregistered dynamic filter ${id.value} from task $task_key"
+        }
+    }
+    if !filter.producers.contains(task_key) {
+        dynf_put_filter(mut reg, move filter)
+        fail QueryError {
+            message: "Task $task_key is not a registered producer of dynamic filter ${id.value}"
+        }
+    }
+    let incoming = DynamicFilterSnapshot { bounds: bounds.clone(), is_complete, generation: 0u64 }
+    let skip_incomplete = filter.merge_mode != .Some(.IntersectOnUpdate) && !is_complete
+    let skip_prev = match filter.producers.get_view(task_key) {
+        .Some(.Some(prev)) => prev.is_complete || (prev.bounds == incoming.bounds && prev.is_complete == incoming.is_complete)
+        _ => false
+    }
+    if skip_incomplete || skip_prev {
+        dynf_put_filter(mut reg, move filter)
+        return
+    }
+    filter.producers.insert(task_key, .Some(move incoming))
+    dynf_put_filter(mut reg, move filter)
+    if dynamic_filter_merge(mut reg, id) {
+        dynamic_filter_dispatch(mut reg, id)?
+        dynf_notify_all_waiters(mut reg)
+    }
+}
+
+/// Prompt-facing alias for recording a producer task's bounds update.
+priv fn dynamic_filter_update_from_task(
+    mut reg: DynamicFilterRegistry,
+    id: DynamicFilterId,
+    task_key: StageTaskKey,
+    bounds: DynamicFilterBounds,
+    is_complete: bool
+) fails { QueryError } {
+    dynamic_filter_record_update(mut reg, task_key, id, bounds, is_complete)?
+}
+
+/// Mark a producer task completed, preserving its last reported bounds or
+/// defaulting to `Empty` (no build rows produced) if none was reported yet.
+priv fn dynamic_filter_mark_task_completed(
+    mut reg: DynamicFilterRegistry,
+    id: DynamicFilterId,
+    task_key: StageTaskKey
+) fails { QueryError } {
+    let bounds: DynamicFilterBounds = match reg.filters.get_view(id.value) {
+        .Some(f) => match f.producers.get_view(task_key) {
+            .Some(.Some(snap)) => snap.bounds.clone()
+            _ => .Empty
+        }
+        .None => fail QueryError {
+            message: "Received completion for unregistered dynamic filter ${id.value} from task $task_key"
+        }
+    }
+    dynamic_filter_record_update(mut reg, task_key, id, bounds, true)?
+}
+
+priv struct DynfSortableReport {
+    stage_id: u64
+    task_number: u64
+    bounds: DynamicFilterBounds
+}
+
+/// Merge partial dynamic filters for `id` if policy conditions are satisfied
+/// (upstream `DynamicFilterRegistry::merge`). Returns `true` iff merged state changed.
+priv fn dynamic_filter_merge(mut reg: DynamicFilterRegistry, id: DynamicFilterId) -> bool {
+    let .Some(filter) = reg.filters.remove(id.value) else {
+        return false
+    }
+    if filter.merged is .Some(prev) {
+        if prev.is_complete {
+            dynf_put_filter(mut reg, move filter)
+            return false
+        }
+    }
+    let .Some(mode) = filter.merge_mode else {
+        dynf_put_filter(mut reg, move filter)
+        return false
+    }
+
+    let prod_keys = filter.producers.keys_view()
+    let all_complete = !prod_keys.is_empty()
+    let reports: Vec<DynfSortableReport> = []
+    for i in 0u64..prod_keys.len() {
+        let tk = prod_keys[i]
+        let stage_sealed = reg.sealed_stages.contains(tk.stage_id)
+        match filter.producers.get_view(tk) {
+            .Some(.Some(snap)) => {
+                if !stage_sealed || !snap.is_complete {
+                    all_complete = false
+                }
+                reports.push(DynfSortableReport {
+                    stage_id: tk.stage_id,
+                    task_number: tk.task_number,
+                    bounds: snap.bounds.clone(),
+                })
+            }
+            _ => {
+                all_complete = false
+            }
+        }
+    }
+
+    if mode == .UnionWhenAllComplete && !all_complete {
+        dynf_put_filter(mut reg, move filter)
+        return false
+    }
+    if reports.is_empty() {
+        dynf_put_filter(mut reg, move filter)
+        return false
+    }
+
+    reports.sort_by { a, b =>
+        if a.stage_id != b.stage_id { a.stage_id.cmp(b.stage_id) }
+        else { a.task_number.cmp(b.task_number) }
+    }
+    if mode == .ForwardFirstComplete {
+        reports.truncate(1u64)
+    }
+
+    let preds = Vec.with_capacity<DynamicFilterBounds>(reports.len())
+    for r in move reports {
+        preds.push(move r.bounds)
+    }
+    let .Some(merged_bounds) = merge_predicates(preds, mode) else {
+        dynf_put_filter(mut reg, move filter)
+        return false
+    }
+    let is_complete = mode == .ForwardFirstComplete || all_complete
+
+    if filter.merged is .Some(prev) {
+        if prev.bounds == merged_bounds && prev.is_complete == is_complete {
+            dynf_put_filter(mut reg, move filter)
+            return false
+        }
+    }
+
+    let next_gen = if filter.has_merged { filter.generation + 1u64 } else { 0u64 }
+    filter.generation = next_gen
+    filter.has_merged = true
+    filter.merged = .Some(DynamicFilterSnapshot {
+        bounds: move merged_bounds,
+        is_complete,
+        generation: next_gen,
+    })
+    dynf_put_filter(mut reg, move filter)
+    dynf_retain_delivered_except_filter(mut reg.delivered, id.value)
+    true
+}
+
+/// Enqueue the latest merged dynamic filter snapshot to all remote consumer tasks
+/// that have not yet received it (upstream `DynamicFilterRegistry::dispatch`).
+priv fn dynamic_filter_dispatch(mut reg: DynamicFilterRegistry, id: DynamicFilterId) fails { QueryError } {
+    if reg.query_finished { return }
+    let .Some(filter) = reg.filters.get_view(id.value) else { return }
+    let .Some(merged) = filter.merged else { return }
+    let .Some(schema) = filter.producer_schema else {
+        fail QueryError { message: "Dynamic filter ${id.value} has a merged predicate but no producer schema" }
+    }
+
+    // Collect eligible remote targets while borrowing `filter` before mutating `reg.delivered`.
+    let targets: Vec<StageTaskKey> = []
+    let consumers = filter.consumer_tasks.items_view()
+    for i in 0u64..consumers.len() {
+        let tk = consumers[i]
+        // A task-local consumer is already updated directly by its producer.
+        if filter.producers.contains(tk) || reg.delivered.contains(DynfDeliveryKey { filter_id: id.value, task_key: tk }) {
+            continue
+        }
+        targets.push(tk)
+    }
+    let msg_bounds = merged.bounds.clone()
+    let msg_gen = merged.generation
+    let msg_complete = merged.is_complete
+    let msg_schema = schema.clone()
+
+    for tk in targets {
+        let .Some(idx) = dynf_find_sender_index(reg, tk) else { continue }
+        let msg = AppliedDynamicFilter {
+            id,
+            generation: msg_gen,
+            bounds: msg_bounds.clone(),
+            is_complete: msg_complete,
+            producer_schema: msg_schema.clone(),
+        }
+        match std.sync.Sink.try_send(reg.task_senders[idx].sink, move msg) {
+            .Ok(()) => {
+                let _ = reg.delivered.insert(DynfDeliveryKey { filter_id: id.value, task_key: tk })
+            }
+            .Err(_) => {
+                if !reg.query_finished {
+                    fail QueryError {
+                        message: "Failed to send dynamic filter ${id.value} to task $tk: channel closed"
+                    }
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Inspect the current merged bounds for `id`, if published.
+priv fn dynamic_filter_current_bounds(reg: DynamicFilterRegistry, id: DynamicFilterId)
+    -> Option<DynamicFilterBounds> {
+    match reg.filters.get_view(id.value) {
+        .Some(f) => match f.merged {
+            .Some(m) => .Some(m.bounds.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Return true if `id` has a merged snapshot marked complete.
+priv fn dynamic_filter_is_complete(reg: DynamicFilterRegistry, id: DynamicFilterId) -> bool {
+    match reg.filters.get_view(id.value) {
+        .Some(f) => match f.merged {
+            .Some(m) => m.is_complete
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Inspect the current merged update snapshot (bounds, generation, completion) for `id`.
+priv fn dynamic_filter_current_update(reg: DynamicFilterRegistry, id: DynamicFilterId)
+    -> Option<DynamicFilterUpdate> {
+    match reg.filters.get_view(id.value) {
+        .Some(f) => match f.merged {
+            .Some(m) => .Some(DynamicFilterUpdate {
+                id,
+                generation: m.generation,
+                bounds: m.bounds.clone(),
+                is_complete: m.is_complete,
+            })
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Mark the active query finished/cancelled (upstream `query_finished` token) and
+/// wake any waiting consumers.
+priv fn dynamic_filter_finish_query(mut reg: DynamicFilterRegistry) {
+    reg.query_finished = true
+    dynf_notify_all_waiters(mut reg)
+}
+
+/// Reset all query-scoped state (filters, sealed stages, senders, delivery marks,
+/// counters) for reuse across queries and wake any parked waiters.
+priv fn dynamic_filter_reset_query(mut reg: DynamicFilterRegistry) {
+    reg.filters.clear()
+    reg.sealed_stages.clear()
+    dynf_clear_senders(mut reg)
+    reg.delivered.clear()
+    reg.updates_received = 0u64
+    reg.query_finished = false
+    dynf_notify_all_waiters(mut reg)
+}
+
+priv fn dynf_satisfies_wait(
+    reg: DynamicFilterRegistry,
+    id: DynamicFilterId,
+    min_generation: Option<u64>,
+    require_complete: bool
+) -> Option<DynamicFilterUpdate> {
+    let .Some(upd) = dynamic_filter_current_update(reg, id) else { return .None }
+    if require_complete && !upd.is_complete { return .None }
+    if min_generation is .Some(g) {
+        if upd.generation < g { return .None }
+    }
+    .Some(move upd)
+}
+
+priv fn dynf_poll_or_register_waiter(
+    mut reg: DynamicFilterRegistry,
+    id: DynamicFilterId,
+    min_generation: Option<u64>,
+    require_complete: bool
+) -> DynfWaitOrUpdate {
+    if dynf_satisfies_wait(reg, id, min_generation, require_complete) is .Some(upd) {
+        return .Ready(move upd)
+    }
+    if reg.query_finished {
+        return .Stopped
+    }
+    let wf = std.sync.Shared.new(std.sync.WaitFlag.new())
+    reg.waiters.push_linear(wf.share())
+    .Wait(move wf)
+}
+
+/// Wait on a shared DynamicFilterRegistry until filter `id` satisfies
+/// `min_generation` and/or `require_complete`, or poll immediately when
+/// `timeout_ns == .Some(0)`. Returns `.None` on timeout or query shutdown.
+priv fn dynamic_filter_wait_or_poll(
+    reg: std.sync.Shared<std.sync.Mutex<DynamicFilterRegistry>>,
+    id: DynamicFilterId,
+    min_generation: Option<u64>,
+    require_complete: bool,
+    timeout_ns: Option<u64>
+) -> Option<DynamicFilterUpdate> {
+    if timeout_ns == .Some(0u64) {
+        return std.sync.Shared.with_mutex(reg) { mut st =>
+            dynf_satisfies_wait(st, id, min_generation, require_complete)
+        }
+    }
+    let deadline: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(std.sync.wait_clock_ns().saturating_add(ns))
+        .None => .None
+    }
+    loop {
+        let step = std.sync.Shared.with_mutex(reg) { mut st =>
+            dynf_poll_or_register_waiter(mut st, id, min_generation, require_complete)
+        }
+        match move step {
+            .Ready(upd) => return .Some(move upd)
+            .Stopped => return .None
+            .Wait(wf) => {
+                defer std.sync.Shared.release(move wf)
+                match deadline {
+                    .None => {
+                        let _ = wf.with { f => f.wait_cancel(.None) }
+                    }
+                    .Some(dl) => {
+                        let now = std.sync.wait_clock_ns()
+                        if now >= dl {
+                            return std.sync.Shared.with_mutex(reg) { mut st =>
+                                dynf_satisfies_wait(st, id, min_generation, require_complete)
+                            }
+                        }
+                        let signalled = wf.with { f => f.wait_timeout(dl - now) }
+                        if !signalled {
+                            return std.sync.Shared.with_mutex(reg) { mut st =>
+                                dynf_satisfies_wait(st, id, min_generation, require_complete)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tests for custom distributed metrics (bytes_metric.rs, max_gauge_metric.rs, latency_metric.rs).
+namespace datatransfusion
+
+priv fn dmetric_ms(ms: u64) -> u64 { ms * 1_000_000 }
+
+test "bytes counter default is zero and add_bytes accumulates" {
+    let m = BytesCounterMetric.default()
+    assert m.value() == 0
+    assert m.add_bytes(1024) == 0
+    assert m.add_bytes(2048) == 1024
+    assert m.value() == 3072
+}
+
+test "bytes counter from_value and aggregate sum values" {
+    let m = BytesCounterMetric.from_value(1_000_000)
+    assert m.value() == 1_000_000
+
+    let a = BytesCounterMetric.from_value(500)
+    let b = BytesCounterMetric.from_value(300)
+    a.aggregate(b)
+    assert a.value() == 800
+    assert a.new_empty().value() == 0
+}
+
+test "bytes counter display uses exact DataFusion human_readable_size units" {
+    assert BytesCounterMetric.from_value(0).display() == "0.0 B"
+    assert BytesCounterMetric.from_value(2047).display() == "2047.0 B"
+    assert BytesCounterMetric.from_value(2048).display() == "2.0 KB"
+    assert BytesCounterMetric.from_value(4 * 1024 * 1024).display() == "4.0 MB"
+    assert BytesCounterMetric.from_value(4 * 1024 * 1024 * 1024).display() == "4.0 GB"
+    assert BytesCounterMetric.from_value(4u64 * (1u64 << 40)).display() == "4.0 TB"
+    assert std.text.show(BytesCounterMetric.from_value(4 * 1024 * 1024)) == "4.0 MB"
+}
+
+test "max gauge default is zero and set_max tracks highest value" {
+    let m = MaxGaugeMetric.default()
+    assert m.value() == 0
+    m.set_max(1024)
+    assert m.value() == 1024
+    m.set_max(512)
+    assert m.value() == 1024
+    m.set_max(2048)
+    assert m.value() == 2048
+    assert m.display() == "2048"
+}
+
+test "max gauge from_value and aggregate take max" {
+    let m = MaxGaugeMetric.from_value(1_000_000)
+    assert m.value() == 1_000_000
+
+    let a = MaxGaugeMetric.from_value(500)
+    let b = MaxGaugeMetric.from_value(300)
+    a.aggregate(b)
+    assert a.value() == 500
+
+    let c = MaxGaugeMetric.from_value(300)
+    let d = MaxGaugeMetric.from_value(500)
+    c.aggregate(d)
+    assert c.value() == 500
+}
+
+test "min latency tracks minimum and aggregates" {
+    let m = MinLatencyMetric.default()
+    assert m.value() == std.u64.MAX
+    assert m.display() == "0ns"
+    m.add_duration_ns(dmetric_ms(100))
+    m.add_duration_ns(dmetric_ms(50))
+    m.add_duration_ns(dmetric_ms(200))
+    assert m.value() == dmetric_ms(50)
+    assert m.display() == "50.00ms"
+
+    let other = MinLatencyMetric.default()
+    other.add_duration_ns(dmetric_ms(10))
+    m.aggregate(other)
+    assert m.value() == dmetric_ms(10)
+}
+
+test "max latency tracks maximum, aggregates, and formats ns/us/ms/s" {
+    let m = MaxLatencyMetric.default()
+    assert m.value() == 0
+    assert m.display() == "0ns"
+    m.add_duration_ns(dmetric_ms(100))
+    m.add_duration_ns(dmetric_ms(200))
+    m.add_duration_ns(dmetric_ms(50))
+    assert m.value() == dmetric_ms(200)
+
+    let other = MaxLatencyMetric.default()
+    other.add_duration_ns(dmetric_ms(500))
+    m.aggregate(other)
+    assert m.value() == dmetric_ms(500)
+
+    assert MaxLatencyMetric.from_nanos(42).display() == "42ns"
+    assert MaxLatencyMetric.from_nanos(1_500).display() == "1.50µs"
+    assert MaxLatencyMetric.from_nanos(2_500_000).display() == "2.50ms"
+    assert MaxLatencyMetric.from_nanos(1_250_000_000).display() == "1.25s"
+}
+
+test "avg latency computes average and aggregates" {
+    let m = AvgLatencyMetric.default()
+    assert m.value() == 0
+    assert m.count() == 0
+    m.add_duration_ns(dmetric_ms(100))
+    m.add_duration_ns(dmetric_ms(200))
+    assert m.value() == dmetric_ms(150)
+
+    let other = AvgLatencyMetric.default()
+    other.add_duration_ns(dmetric_ms(300))
+    m.aggregate(other)
+    assert m.count() == 3
+    assert m.nanos_sum() == dmetric_ms(600)
+    assert m.value() == dmetric_ms(200)
+    assert m.display() == "200.00ms"
+}
+
+test "first latency sets only when unset and aggregates by minimum non-zero" {
+    let m = FirstLatencyMetric.default()
+    assert m.value() == 0
+    assert m.display() == "0ns"
+    m.set_if_unset(dmetric_ms(100))
+    m.set_if_unset(dmetric_ms(200))
+    assert m.value() == dmetric_ms(100)
+
+    // Aggregating with a smaller non-zero latency picks the minimum non-zero.
+    let smaller = FirstLatencyMetric.from_nanos(dmetric_ms(50))
+    m.aggregate(smaller)
+    assert m.value() == dmetric_ms(50)
+
+    // Aggregating with a larger or zero latency preserves the smaller non-zero.
+    let larger = FirstLatencyMetric.from_nanos(dmetric_ms(250))
+    m.aggregate(larger)
+    assert m.value() == dmetric_ms(50)
+    m.aggregate(FirstLatencyMetric.default())
+    assert m.value() == dmetric_ms(50)
+
+    // Aggregating into an unset metric takes the other's non-zero value.
+    let unset = FirstLatencyMetric.default()
+    unset.aggregate(FirstLatencyMetric.from_nanos(dmetric_ms(77)))
+    assert unset.value() == dmetric_ms(77)
+    assert unset.display() == "77.00ms"
+}
+
+test "zero durations are clamped to one nanosecond across latency metrics" {
+    let min_m = MinLatencyMetric.default()
+    min_m.add_duration_ns(0)
+    assert min_m.value() == 1
+
+    let max_m = MaxLatencyMetric.default()
+    max_m.add_duration_ns(0)
+    assert max_m.value() == 1
+
+    let avg_m = AvgLatencyMetric.default()
+    avg_m.add_duration_ns(0)
+    assert avg_m.value() == 1
+
+    let first_m = FirstLatencyMetric.default()
+    first_m.set_if_unset(0)
+    assert first_m.value() == 1
+
+    let pct_m = PercentileLatencyMetric.new()
+    pct_m.record_ns(0)
+    assert pct_m.percentile(0.50) == 1
+}
+
+test "percentile latency computes p50, p75, p90, p95, p99 and aggregates" {
+    let empty = PercentileLatencyMetric.new()
+    assert empty.count() == 0
+    assert empty.percentile(0.50) == 0
+    assert empty.percentile(0.99) == 0
+
+    // Upstream p50_latency_returns_median: 50 at 1ms, 50 at 100ms
+    let p50 = PercentileLatencyMetric.p50()
+    for _ in 0..50 { p50.record_ns(dmetric_ms(1)) }
+    for _ in 0..50 { p50.record_ns(dmetric_ms(100)) }
+    assert p50.count() == 100
+    assert p50.value() < dmetric_ms(2)
+    assert p50.display() == "1.00ms"
+
+    // Upstream p99_latency_returns_high_value: 98 at 1ms, 2 at 100ms
+    let p99 = PercentileLatencyMetric.p99()
+    for _ in 0..98 { p99.record_ns(dmetric_ms(1)) }
+    p99.record_ns(dmetric_ms(100))
+    p99.record_ns(dmetric_ms(100))
+    assert p99.value() >= dmetric_ms(50)
+    assert p99.display() == "100.00ms"
+
+    // Upstream percentile_latency_aggregates: 75 at 1ms + 25 at 100ms -> p75 near 1ms
+    let m1 = PercentileLatencyMetric.p75()
+    let m2 = PercentileLatencyMetric.p75()
+    for _ in 0..75 { m1.record_ns(dmetric_ms(1)) }
+    for _ in 0..25 { m2.record_ns(dmetric_ms(100)) }
+    m1.aggregate(m2)
+    assert m1.count() == 100
+    assert m1.value() < dmetric_ms(2)
+
+    // Exact nearest-rank quantiles on 1..=100 ms
+    let full = PercentileLatencyMetric.new()
+    for i in 1..=100 { full.record_ns(dmetric_ms(i)) }
+    let snap = full.percentiles()
+    assert snap.count == 100
+    assert snap.p50_ns == dmetric_ms(50)
+    assert snap.p75_ns == dmetric_ms(75)
+    assert snap.p90_ns == dmetric_ms(90)
+    assert snap.p95_ns == dmetric_ms(95)
+    assert snap.p99_ns == dmetric_ms(99)
+    assert full.percentile(0.90) == dmetric_ms(90)
+    assert full.percentile(0.95) == dmetric_ms(95)
+    assert full.display() == "p50=50.00ms, p90=90.00ms, p95=95.00ms, p99=99.00ms"
+}
+
+test "distributed metric value aggregates matching variants, ignores mismatches, and displays" {
+    let count = DistributedMetricValue.Count(1_200)
+    count.aggregate(.Count(300))
+    assert count == .Count(1_500)
+    assert count.display() == "1.50 K"
+
+    let time = DistributedMetricValue.Time(500_000)
+    time.aggregate(.Time(750_000))
+    assert time == .Time(1_250_000)
+    assert time.display() == "1.25ms"
+
+    let bytes = DistributedMetricValue.Bytes(BytesCounterMetric.from_value(2 * 1024 * 1024))
+    bytes.aggregate(.Bytes(BytesCounterMetric.from_value(2 * 1024 * 1024)))
+    assert bytes.display() == "4.0 MB"
+
+    let gauge = DistributedMetricValue.MaxGauge(MaxGaugeMetric.from_value(40))
+    gauge.aggregate(.MaxGauge(MaxGaugeMetric.from_value(95)))
+    assert gauge.display() == "95"
+
+    let max_lat = DistributedMetricValue.MaxLatency(MaxLatencyMetric.from_nanos(dmetric_ms(12)))
+    max_lat.aggregate(.MaxLatency(MaxLatencyMetric.from_nanos(dmetric_ms(34))))
+    assert max_lat.display() == "34.00ms"
+
+    let first_lat = DistributedMetricValue.FirstLatency(FirstLatencyMetric.from_nanos(dmetric_ms(40)))
+    first_lat.aggregate(.FirstLatency(FirstLatencyMetric.from_nanos(dmetric_ms(15))))
+    assert first_lat.display() == "15.00ms"
+
+    let p_a = PercentileLatencyMetric.p95()
+    p_a.record_ns(dmetric_ms(10))
+    let p_b = PercentileLatencyMetric.p95()
+    p_b.record_ns(dmetric_ms(80))
+    let pct = DistributedMetricValue.PercentileLatency(move p_a)
+    pct.aggregate(.PercentileLatency(move p_b))
+    assert pct.display() == "80.00ms"
+
+    // Mismatched variants are a no-op
+    count.aggregate(.Bytes(BytesCounterMetric.from_value(999)))
+    assert count == .Count(1_500)
+
+    let named = NamedDistributedMetric.bytes("bytes_transferred", 4 * 1024 * 1024)
+        .with_label("task_id", "2")
+    assert named.display() == "bytes_transferred{task_id=2}=4.0 MB"
+}

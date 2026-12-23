@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0, src/work_unit_feed/work_unit_feed.rs.
+// Provides both the local/remote WorkUnitFeed wrapper (including proto ID
+// round-tripping and provider accessors) and the thread-safe dynamic
+// WorkUnitQueue distributor with FIFO, deterministic round-robin, and
+// partition work-stealing modes.
+namespace datatransfusion
+
+/// 128-bit unique identifier for a WorkUnitFeed, matching upstream Uuid.
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkUnitId {
+    pub hi: u64
+    pub lo: u64
+}
+
+priv fn work_unit_id_new(hi: u64, lo: u64) -> WorkUnitId {
+    WorkUnitId { hi, lo }
+}
+
+/// Generate a fresh unique 128-bit WorkUnitId without requiring a Random effect.
+priv fn work_unit_id_generate() -> WorkUnitId {
+    let seq = std.sync.next_unique_id()
+    let hi = std.rand.splitmix_mix(seq ^ 0x9e37_79b9_7f4a_7c15u64)
+    let lo = std.rand.splitmix_mix(seq.wrapping_add(1u64) ^ 0xbf58_476d_1ce4_e5b9u64)
+    WorkUnitId { hi, lo }
+}
+
+/// Encode as 16 big-endian bytes, matching upstream serialize_uuid.
+priv fn work_unit_id_to_bytes(id: WorkUnitId) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u64_be(id.hi)
+    out.push_u64_be(id.lo)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode from 16 big-endian bytes, matching upstream deserialize_uuid.
+priv fn work_unit_id_from_bytes(bytes: [u8]) -> WorkUnitId fails { QueryError } {
+    if bytes.len() != 16u64 {
+        fail QueryError { message: "Invalid WorkUnitId byte length ${bytes.len()}: expected 16 bytes" }
+    }
+    WorkUnitId {
+        hi: std.bytes.load_u64_be(bytes, 0u64),
+        lo: std.bytes.load_u64_be(bytes, 8u64),
+    }
+}
+
+/// Serialized wire representation carrying only the feed's 16-byte UUID.
+@derive(Eq)
+pub struct WorkUnitFeedProto {
+    pub id: Vec<u8>
+}
+
+/// Concrete unit of dynamically discovered work (e.g. file address, split spec,
+/// or serialized worker task payload).
+@derive(Eq, Show)
+pub struct WorkUnit {
+    pub id: u64
+    pub tag: str = ""
+    pub payload: Vec<u8> = []
+}
+
+priv fn work_unit_from_id(id: u64) -> WorkUnit {
+    WorkUnit { id, tag: "", payload: [] }
+}
+
+priv fn work_unit_new(id: u64, tag: str, move payload: Vec<u8>) -> WorkUnit {
+    WorkUnit { id, tag: tag.clone(), payload: move payload }
+}
+
+/// Scheduling strategy used by WorkUnitQueue and LocalWorkUnitProvider.
+@derive(Copy, Eq, Show)
+pub enum WorkUnitDistributionMode {
+    /// Single global FIFO queue; any worker claims the oldest unit.
+    Fifo
+    /// Deterministic round-robin assignment across partitions; each partition
+    /// consumes only its assigned FIFO queue without cross-partition stealing.
+    RoundRobin
+    /// Per-partition FIFO queues with dynamic work-stealing from the busiest
+    /// sibling partition when a worker's own partition queue is empty.
+    PartitionStealing
+}
+
+/// Outcome of claiming a work unit from a WorkUnitQueue.
+@derive(Eq, Show)
+pub enum WorkUnitClaim {
+    Unit(WorkUnit)
+    Empty
+    Closed
+    Cancelled
+}
+
+/// Runtime metrics collected for a WorkUnitFeed or WorkUnitQueue.
+@derive(Copy, Eq, Show)
+pub struct WorkUnitFeedMetrics {
+    pub units_enqueued: u64 = 0u64
+    pub units_claimed: u64 = 0u64
+    pub units_stolen: u64 = 0u64
+    pub units_completed: u64 = 0u64
+    pub bytes_transferred: u64 = 0u64
+    pub in_memory_count: u64 = 0u64
+    pub active_partitions: u64 = 0u64
+    pub closed: bool = false
+    pub cancelled: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Zero-clone amortized O(1) two-stack deque for local FIFO and tail stealing
+// ---------------------------------------------------------------------------
+
+priv struct WufDeque {
+    front: Vec<WorkUnit> = []
+    back: Vec<WorkUnit> = []
+}
+
+priv fn wuf_deque_new() -> WufDeque {
+    WufDeque { front: [], back: [] }
+}
+
+priv fn wuf_deque_len(d: WufDeque) -> u64 {
+    d.front.len() + d.back.len()
+}
+
+priv fn wuf_deque_push_back(mut d: WufDeque, move item: WorkUnit) {
+    d.back.push(move item)
+}
+
+priv fn wuf_deque_pop_front(mut d: WufDeque) -> Option<WorkUnit> {
+    if d.front.is_empty() {
+        while !d.back.is_empty() {
+            let popped = d.back.try_pop()
+            if move popped is .Some(item) {
+                d.front.push(move item)
+            }
+        }
+    }
+    d.front.try_pop()
+}
+
+priv fn wuf_deque_pop_back(mut d: WufDeque) -> Option<WorkUnit> {
+    if d.back.is_empty() {
+        while !d.front.is_empty() {
+            let popped = d.front.try_pop()
+            if move popped is .Some(item) {
+                d.back.push(move item)
+            }
+        }
+    }
+    d.back.try_pop()
+}
+
+priv fn wuf_deque_clear(mut d: WufDeque) {
+    d.front.clear()
+    d.back.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe dynamic work-unit distributor (WorkUnitQueue)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum WufPushOutcome {
+    Pushed(u64)
+    Closed
+    Cancelled
+    BadPartition(u64)
+}
+
+priv linear enum WufClaimOrWait {
+    Claimed(WorkUnitClaim)
+    Wait(std.sync.Shared<std.sync.WaitFlag>)
+}
+
+/// Thread-safe work-unit distributor state supporting FIFO, deterministic
+/// round-robin, and dynamic partition work-stealing.
+///
+/// Use directly on a single thread, or wrap via `work_unit_queue_new_shared`
+/// (`std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>`) for lock-safe sharing
+/// across `scope` / `fork` / `all` tasks and blocking wait notifications.
+pub linear struct WorkUnitQueue {
+    priv id: WorkUnitId
+    priv mode: WorkUnitDistributionMode
+    priv partition_count: u64
+    priv partitions: Vec<WufDeque>
+    priv global_queue: WufDeque
+    priv next_push_partition: u64 = 0u64
+    priv next_pull_partition: u64 = 0u64
+    priv remaining: u64 = 0u64
+    priv closed: bool = false
+    priv cancelled: bool = false
+    priv waiters: Vec<std.sync.Shared<std.sync.WaitFlag>>
+    priv metrics: WorkUnitFeedMetrics
+}
+
+priv fn wuf_validate_partition(partition: u64, partition_count: u64) fails { QueryError } {
+    if partition >= partition_count {
+        fail QueryError { message: "WorkUnit partition $partition out of range for $partition_count partitions" }
+    }
+}
+
+priv fn wuf_notify_all_waiters(mut st: WorkUnitQueue) {
+    while !st.waiters.is_empty() {
+        let popped = try st.waiters.pop_linear()
+        match move popped {
+            .Ok(wf) => {
+                wf.with { f => f.notify_all() }
+                std.sync.Shared.release(move wf)
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn wuf_drop_state(move st: WorkUnitQueue) {
+    let WorkUnitQueue { waiters, .. } = move st
+    std.Vec.drain_with(move waiters) { move wf =>
+        wf.with { f => f.notify_all() }
+        std.sync.Shared.release(move wf)
+    }
+}
+
+priv fn wuf_finish_push(outcome: WufPushOutcome, partition: u64) fails { QueryError } {
+    match outcome {
+        .Pushed(_) => ()
+        .Cancelled => fail QueryError { message: "Cannot push to a cancelled WorkUnitQueue" }
+        .Closed => fail QueryError { message: "Cannot push to a closed WorkUnitQueue" }
+        .BadPartition(count) => fail QueryError {
+            message: "WorkUnit partition $partition out of range for $count partitions"
+        }
+    }
+}
+
+// Pick the busiest non-empty sibling partition, breaking ties deterministically
+// by smallest cyclic distance after `partition`.
+priv fn wuf_find_steal_victim(st: WorkUnitQueue, partition: u64) -> Option<u64> {
+    let p = st.partition_count
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0u64
+    for offset in 1u64..p {
+        let candidate = (partition + offset) % p
+        let n = wuf_deque_len(st.partitions[candidate])
+        if n > best_len {
+            best_len = n
+            best_idx = .Some(candidate)
+        }
+    }
+    best_idx
+}
+
+priv fn wuf_try_claim_locked(mut st: WorkUnitQueue, partition: u64) -> WorkUnitClaim {
+    if st.cancelled {
+        return .Cancelled
+    }
+    match st.mode {
+        .Fifo => {
+            let popped = wuf_deque_pop_front(mut st.global_queue)
+            if move popped is .Some(item) {
+                st.remaining -= 1u64
+                st.metrics.units_claimed += 1u64
+                return .Unit(move item)
+            }
+            if st.closed { .Closed } else { .Empty }
+        }
+        .RoundRobin => {
+            let popped = wuf_deque_pop_front(mut st.partitions[partition])
+            if move popped is .Some(item) {
+                st.remaining -= 1u64
+                st.metrics.units_claimed += 1u64
+                return .Unit(move item)
+            }
+            if st.closed { .Closed } else { .Empty }
+        }
+        .PartitionStealing => {
+            let local = wuf_deque_pop_front(mut st.partitions[partition])
+            if move local is .Some(item) {
+                st.remaining -= 1u64
+                st.metrics.units_claimed += 1u64
+                return .Unit(move item)
+            }
+            let global = wuf_deque_pop_front(mut st.global_queue)
+            if move global is .Some(item) {
+                st.remaining -= 1u64
+                st.metrics.units_claimed += 1u64
+                return .Unit(move item)
+            }
+            if wuf_find_steal_victim(st, partition) is .Some(victim) {
+                let stolen = wuf_deque_pop_back(mut st.partitions[victim])
+                if move stolen is .Some(item) {
+                    st.remaining -= 1u64
+                    st.metrics.units_claimed += 1u64
+                    st.metrics.units_stolen += 1u64
+                    return .Unit(move item)
+                }
+            }
+            if st.closed { .Closed } else { .Empty }
+        }
+    }
+}
+
+priv fn wuf_try_claim_rr_locked(mut st: WorkUnitQueue) -> WorkUnitClaim {
+    if st.cancelled { return .Cancelled }
+    if st.mode == .Fifo {
+        return wuf_try_claim_locked(mut st, 0u64)
+    }
+    let p = st.partition_count
+    let start = st.next_pull_partition
+    for step in 0u64..p {
+        let idx = (start + step) % p
+        let popped = wuf_deque_pop_front(mut st.partitions[idx])
+        if move popped is .Some(item) {
+            st.next_pull_partition = (idx + 1u64) % p
+            st.remaining -= 1u64
+            st.metrics.units_claimed += 1u64
+            return .Unit(move item)
+        }
+    }
+    let gpop = wuf_deque_pop_front(mut st.global_queue)
+    if move gpop is .Some(item) {
+        st.remaining -= 1u64
+        st.metrics.units_claimed += 1u64
+        return .Unit(move item)
+    }
+    if st.closed { .Closed } else { .Empty }
+}
+
+priv fn wuf_push_locked(mut st: WorkUnitQueue, item: WorkUnit) -> WufPushOutcome {
+    if st.cancelled { return .Cancelled }
+    if st.closed { return .Closed }
+    match st.mode {
+        .Fifo => wuf_deque_push_back(mut st.global_queue, item.clone())
+        .RoundRobin | .PartitionStealing => {
+            let target = st.next_push_partition
+            wuf_deque_push_back(mut st.partitions[target], item.clone())
+            st.next_push_partition = (target + 1u64) % st.partition_count
+        }
+    }
+    st.remaining += 1u64
+    st.metrics.units_enqueued += 1u64
+    st.metrics.in_memory_count += 1u64
+    wuf_notify_all_waiters(mut st)
+    .Pushed(1u64)
+}
+
+priv fn wuf_push_for_partition_locked(mut st: WorkUnitQueue, partition: u64, item: WorkUnit) -> WufPushOutcome {
+    if partition >= st.partition_count { return .BadPartition(st.partition_count) }
+    if st.cancelled { return .Cancelled }
+    if st.closed { return .Closed }
+    if st.mode == .Fifo {
+        wuf_deque_push_back(mut st.global_queue, item.clone())
+    } else {
+        wuf_deque_push_back(mut st.partitions[partition], item.clone())
+    }
+    st.remaining += 1u64
+    st.metrics.units_enqueued += 1u64
+    st.metrics.in_memory_count += 1u64
+    wuf_notify_all_waiters(mut st)
+    .Pushed(1u64)
+}
+
+priv fn wuf_push_batch_locked(mut st: WorkUnitQueue, items: [WorkUnit]) -> WufPushOutcome {
+    if st.cancelled { return .Cancelled }
+    if st.closed { return .Closed }
+    for i in 0u64..items.len() {
+        match st.mode {
+            .Fifo => wuf_deque_push_back(mut st.global_queue, items[i].clone())
+            .RoundRobin | .PartitionStealing => {
+                let target = st.next_push_partition
+                wuf_deque_push_back(mut st.partitions[target], items[i].clone())
+                st.next_push_partition = (target + 1u64) % st.partition_count
+            }
+        }
+        st.remaining += 1u64
+        st.metrics.units_enqueued += 1u64
+        st.metrics.in_memory_count += 1u64
+    }
+    wuf_notify_all_waiters(mut st)
+    .Pushed(items.len())
+}
+
+priv fn wuf_claim_or_register_waiter(mut st: WorkUnitQueue, partition: u64) -> WufClaimOrWait {
+    let claimed = wuf_try_claim_locked(mut st, partition)
+    if claimed is .Empty {
+        let wf = std.sync.Shared.new(std.sync.WaitFlag.new())
+        st.waiters.push_linear(wf.share())
+        return .Wait(move wf)
+    }
+    .Claimed(move claimed)
+}
+
+/// Create a new WorkUnitQueue with a freshly generated WorkUnitId.
+priv fn work_unit_queue_new(partition_count: u64, mode: WorkUnitDistributionMode)
+    -> WorkUnitQueue fails { QueryError } {
+    work_unit_queue_with_id(work_unit_id_generate(), partition_count, mode)?
+}
+
+/// Create a new WorkUnitQueue with an explicit WorkUnitId.
+priv fn work_unit_queue_with_id(id: WorkUnitId, partition_count: u64, mode: WorkUnitDistributionMode)
+    -> WorkUnitQueue fails { QueryError } {
+    if partition_count == 0u64 {
+        fail QueryError { message: "WorkUnitQueue requires at least one partition" }
+    }
+    let partitions = Vec.with_capacity<WufDeque>(partition_count)
+    for _ in 0u64..partition_count {
+        partitions.push(wuf_deque_new())
+    }
+    WorkUnitQueue {
+        id,
+        mode,
+        partition_count,
+        partitions: move partitions,
+        global_queue: wuf_deque_new(),
+        waiters: Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>(),
+        metrics: WorkUnitFeedMetrics { active_partitions: partition_count },
+    }
+}
+
+/// Create a thread-safe `Shared<Mutex<WorkUnitQueue>>` ready to share across worker tasks.
+priv fn work_unit_queue_new_shared(partition_count: u64, mode: WorkUnitDistributionMode)
+    -> std.sync.Shared<std.sync.Mutex<WorkUnitQueue>> fails { QueryError } {
+    std.sync.Shared.new_mutex(work_unit_queue_new(partition_count, mode)?)
+}
+
+/// Create a thread-safe `Shared<Mutex<WorkUnitQueue>>` with an explicit WorkUnitId.
+priv fn work_unit_queue_with_id_shared(id: WorkUnitId, partition_count: u64, mode: WorkUnitDistributionMode)
+    -> std.sync.Shared<std.sync.Mutex<WorkUnitQueue>> fails { QueryError } {
+    std.sync.Shared.new_mutex(work_unit_queue_with_id(id, partition_count, mode)?)
+}
+
+/// Release a standalone WorkUnitQueue, waking any parked waiters.
+priv fn work_unit_queue_release(move q: WorkUnitQueue) {
+    wuf_drop_state(move q)
+}
+
+/// Release a shared WorkUnitQueue handle, waking any parked waiters when the last handle drops.
+priv fn work_unit_queue_release_shared(move q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) {
+    std.sync.Shared.release_mutex_with(move q) { move st => wuf_drop_state(move st) }
+}
+
+priv fn work_unit_queue_id(q: WorkUnitQueue) -> WorkUnitId { q.id }
+priv fn work_unit_queue_partition_count(q: WorkUnitQueue) -> u64 { q.partition_count }
+priv fn work_unit_queue_mode(q: WorkUnitQueue) -> WorkUnitDistributionMode { q.mode }
+priv fn work_unit_queue_remaining(q: WorkUnitQueue) -> u64 { q.remaining }
+priv fn work_unit_queue_is_closed(q: WorkUnitQueue) -> bool { q.closed }
+priv fn work_unit_queue_is_cancelled(q: WorkUnitQueue) -> bool { q.cancelled }
+priv fn work_unit_queue_is_drained(q: WorkUnitQueue) -> bool { q.remaining == 0u64 && (q.closed || q.cancelled) }
+priv fn work_unit_queue_metrics(q: WorkUnitQueue) -> WorkUnitFeedMetrics { q.metrics }
+
+priv fn work_unit_queue_remaining_for_partition(q: WorkUnitQueue, partition: u64) -> u64 fails { QueryError } {
+    wuf_validate_partition(partition, q.partition_count)?
+    if q.mode == .Fifo { wuf_deque_len(q.global_queue) } else { wuf_deque_len(q.partitions[partition]) }
+}
+
+priv fn work_unit_queue_push(mut q: WorkUnitQueue, item: WorkUnit) fails { QueryError } {
+    wuf_finish_push(wuf_push_locked(mut q, item), 0u64)?
+}
+
+priv fn work_unit_queue_push_for_partition(mut q: WorkUnitQueue, partition: u64, item: WorkUnit) fails { QueryError } {
+    wuf_finish_push(wuf_push_for_partition_locked(mut q, partition, item), partition)?
+}
+
+priv fn work_unit_queue_push_batch(mut q: WorkUnitQueue, items: [WorkUnit]) fails { QueryError } {
+    if items.len() == 0u64 { return }
+    wuf_finish_push(wuf_push_batch_locked(mut q, items), 0u64)?
+}
+
+priv fn work_unit_queue_try_claim(mut q: WorkUnitQueue, partition: u64) -> WorkUnitClaim fails { QueryError } {
+    wuf_validate_partition(partition, q.partition_count)?
+    wuf_try_claim_locked(mut q, partition)
+}
+
+priv fn work_unit_queue_try_claim_round_robin(mut q: WorkUnitQueue) -> WorkUnitClaim {
+    wuf_try_claim_rr_locked(mut q)
+}
+
+priv fn work_unit_queue_mark_completed(mut q: WorkUnitQueue, count: u64 = 1u64) {
+    q.metrics.units_completed += count
+}
+
+priv fn work_unit_queue_close(mut q: WorkUnitQueue) {
+    q.closed = true
+    q.metrics.closed = true
+    wuf_notify_all_waiters(mut q)
+}
+
+priv fn work_unit_queue_cancel(mut q: WorkUnitQueue) {
+    q.cancelled = true
+    q.closed = true
+    q.metrics.cancelled = true
+    q.metrics.closed = true
+    wuf_deque_clear(mut q.global_queue)
+    for part in mut q.partitions {
+        wuf_deque_clear(mut part)
+    }
+    q.remaining = 0u64
+    wuf_notify_all_waiters(mut q)
+}
+
+// --- Thread-safe shared-queue operations (Shareable across fork/all/scope) ---
+
+priv fn wuf_shared_id(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) -> WorkUnitId {
+    std.sync.Shared.with_mutex(q) { mut st => st.id }
+}
+
+priv fn wuf_shared_partition_count(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) -> u64 {
+    std.sync.Shared.with_mutex(q) { mut st => st.partition_count }
+}
+
+priv fn wuf_shared_push(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>, item: WorkUnit) fails { QueryError } {
+    let outcome = std.sync.Shared.with_mutex(q) { mut st => wuf_push_locked(mut st, item) }
+    wuf_finish_push(outcome, 0u64)?
+}
+
+priv fn wuf_shared_push_for_partition(
+    q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>,
+    partition: u64,
+    item: WorkUnit
+) fails { QueryError } {
+    let outcome = std.sync.Shared.with_mutex(q) { mut st =>
+        wuf_push_for_partition_locked(mut st, partition, item)
+    }
+    wuf_finish_push(outcome, partition)?
+}
+
+priv fn wuf_shared_push_batch(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>, items: [WorkUnit])
+    fails { QueryError } {
+    if items.len() == 0u64 { return }
+    let outcome = std.sync.Shared.with_mutex(q) { mut st => wuf_push_batch_locked(mut st, items) }
+    wuf_finish_push(outcome, 0u64)?
+}
+
+priv fn wuf_shared_try_claim(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>, partition: u64)
+    -> WorkUnitClaim fails { QueryError } {
+    let p_count = wuf_shared_partition_count(q)
+    wuf_validate_partition(partition, p_count)?
+    std.sync.Shared.with_mutex(q) { mut st => wuf_try_claim_locked(mut st, partition) }
+}
+
+priv fn wuf_shared_try_claim_round_robin(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) -> WorkUnitClaim {
+    std.sync.Shared.with_mutex(q) { mut st => wuf_try_claim_rr_locked(mut st) }
+}
+
+/// Blocking exact-once claim for `partition`, waking immediately on push, close,
+/// or cancel, or returning `.Empty` if `timeout_ns` expires.
+priv fn wuf_shared_claim_blocking(
+    q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>,
+    partition: u64,
+    timeout_ns: Option<u64>
+) -> WorkUnitClaim fails { QueryError } {
+    let p_count = wuf_shared_partition_count(q)
+    wuf_validate_partition(partition, p_count)?
+    let deadline: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(std.sync.wait_clock_ns().saturating_add(ns))
+        .None => .None
+    }
+    loop {
+        let step = std.sync.Shared.with_mutex(q) { mut st =>
+            wuf_claim_or_register_waiter(mut st, partition)
+        }
+        match move step {
+            .Claimed(c) => return move c
+            .Wait(wf) => {
+                defer std.sync.Shared.release(move wf)
+                match deadline {
+                    .None => {
+                        let _ = wf.with { f => f.wait_cancel(.None) }
+                    }
+                    .Some(dl) => {
+                        let now = std.sync.wait_clock_ns()
+                        if now >= dl {
+                            return std.sync.Shared.with_mutex(q) { mut st =>
+                                wuf_try_claim_locked(mut st, partition)
+                            }
+                        }
+                        let signalled = wf.with { f => f.wait_timeout(dl - now) }
+                        if !signalled {
+                            return std.sync.Shared.with_mutex(q) { mut st =>
+                                wuf_try_claim_locked(mut st, partition)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn wuf_shared_mark_completed(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>, count: u64 = 1u64) {
+    std.sync.Shared.with_mutex(q) { mut st => st.metrics.units_completed += count }
+}
+
+priv fn wuf_shared_close(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) {
+    std.sync.Shared.with_mutex(q) { mut st => work_unit_queue_close(mut st) }
+}
+
+priv fn wuf_shared_cancel(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) {
+    std.sync.Shared.with_mutex(q) { mut st => work_unit_queue_cancel(mut st) }
+}
+
+priv fn wuf_shared_remaining(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) -> u64 {
+    std.sync.Shared.with_mutex(q) { mut st => st.remaining }
+}
+
+priv fn wuf_shared_remaining_for_partition(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>, partition: u64)
+    -> u64 fails { QueryError } {
+    let p_count = wuf_shared_partition_count(q)
+    wuf_validate_partition(partition, p_count)?
+    std.sync.Shared.with_mutex(q) { mut st =>
+        if st.mode == .Fifo { wuf_deque_len(st.global_queue) } else { wuf_deque_len(st.partitions[partition]) }
+    }
+}
+
+priv fn wuf_shared_is_closed(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) -> bool {
+    std.sync.Shared.with_mutex(q) { mut st => st.closed }
+}
+
+priv fn wuf_shared_is_cancelled(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) -> bool {
+    std.sync.Shared.with_mutex(q) { mut st => st.cancelled }
+}
+
+priv fn wuf_shared_is_drained(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) -> bool {
+    std.sync.Shared.with_mutex(q) { mut st => work_unit_queue_is_drained(st) }
+}
+
+priv fn wuf_shared_metrics(q: std.sync.Shared<std.sync.Mutex<WorkUnitQueue>>) -> WorkUnitFeedMetrics {
+    std.sync.Shared.with_mutex(q) { mut st => st.metrics }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream WorkUnitFeed<T> / RemoteOrLocalProvider<T> / Local & Remote feeds
+// ---------------------------------------------------------------------------
+
+/// Local coordinator-side provider storing per-partition work units.
+pub struct LocalWorkUnitProvider<T> {
+    pub partitions: Vec<Vec<T>>
+    pub mode: WorkUnitDistributionMode = .RoundRobin
+    pub fan_out_tasks: u64 = 1u64
+    pub metrics: WorkUnitFeedMetrics = WorkUnitFeedMetrics {}
+}
+
+priv fn local_work_unit_provider_new<T>(partition_count: u64, mode: WorkUnitDistributionMode = .RoundRobin)
+    -> LocalWorkUnitProvider<T> fails { QueryError } {
+    if partition_count == 0u64 {
+        fail QueryError { message: "LocalWorkUnitProvider requires at least one partition" }
+    }
+    let parts = Vec.with_capacity<Vec<T>>(partition_count)
+    for _ in 0u64..partition_count {
+        parts.push([])
+    }
+    LocalWorkUnitProvider {
+        partitions: move parts,
+        mode,
+        fan_out_tasks: 1u64,
+        metrics: WorkUnitFeedMetrics { active_partitions: partition_count },
+    }
+}
+
+/// Distribute items deterministically round-robin across partitions.
+priv fn local_work_unit_provider_from_items<T>(partition_count: u64, move items: Vec<T>,
+                                               mode: WorkUnitDistributionMode = .RoundRobin)
+    -> LocalWorkUnitProvider<T> fails { QueryError } {
+    let provider = local_work_unit_provider_new<T>(partition_count, mode)?
+    let next: u64 = 0u64
+    for item in move items {
+        let idx = if mode == .Fifo { 0u64 } else { next }
+        provider.partitions[idx].push(move item)
+        provider.metrics.units_enqueued += 1u64
+        provider.metrics.in_memory_count += 1u64
+        next = (next + 1u64) % partition_count
+    }
+    provider
+}
+
+priv fn local_work_unit_provider_push<T>(mut p: LocalWorkUnitProvider<T>, partition: u64, move item: T)
+    fails { QueryError } {
+    wuf_validate_partition(partition, p.partitions.len())?
+    p.partitions[partition].push(move item)
+    p.metrics.units_enqueued += 1u64
+    p.metrics.in_memory_count += 1u64
+}
+
+priv fn local_work_unit_provider_feed<T: std.Clone>(p: LocalWorkUnitProvider<T>, partition: u64)
+    -> Vec<T> fails { QueryError } {
+    wuf_validate_partition(partition, p.partitions.len())?
+    p.partitions[partition].clone()
+}
+
+/// Worker-side remote provider holding encoded work-unit payloads received from
+/// the coordinator keyed by partition.
+pub struct RemoteFeedProvider {
+    pub id: WorkUnitId
+    pub metrics: WorkUnitFeedMetrics = WorkUnitFeedMetrics {}
+    priv partition_payloads: Map<u64, Vec<Vec<u8>>> = Map.new()
+}
+
+priv fn wuf_remote_provider_new(id: WorkUnitId) -> RemoteFeedProvider {
+    RemoteFeedProvider { id, metrics: WorkUnitFeedMetrics {}, partition_payloads: Map.new() }
+}
+
+priv fn wuf_remote_provider_register(mut remote: RemoteFeedProvider, partition: u64, move payloads: Vec<Vec<u8>>) {
+    let bytes: u64 = 0u64
+    for payload in payloads {
+        bytes += payload.len()
+    }
+    remote.metrics.units_enqueued += payloads.len()
+    remote.metrics.bytes_transferred += bytes
+    remote.partition_payloads.insert(partition, move payloads)
+    remote.metrics.active_partitions = remote.partition_payloads.len()
+}
+
+priv fn wuf_remote_provider_feed<T>(
+    remote: RemoteFeedProvider,
+    partition: u64,
+    decode: |[u8]| -> Result<T, QueryError> from { decode }
+) -> Vec<T> fails { QueryError } {
+    let .Some(payloads) = remote.partition_payloads.get_view(partition) else {
+        fail QueryError { message: "Missing WorkUnit feed for id ${remote.id} and partition $partition" }
+    }
+    let out = Vec.with_capacity<T>(payloads.len())
+    for i in 0u64..payloads.len() {
+        match decode(payloads[i].view_of()) {
+            .Ok(v) => out.push(move v)
+            .Err(e) => fail e
+        }
+    }
+    out
+}
+
+/// Local coordinator provider or deserialized remote worker provider.
+pub enum RemoteOrLocalProvider<T> {
+    Local(LocalWorkUnitProvider<T>)
+    Remote(RemoteFeedProvider)
+}
+
+/// Dispatch `feed(partition)` to either the local provider or remote decoder.
+priv fn remote_or_local_provider_feed<T: std.Clone>(
+    provider: RemoteOrLocalProvider<T>,
+    partition: u64,
+    decode: |[u8]| -> Result<T, QueryError> from { decode }
+) -> Vec<T> fails { QueryError } {
+    match provider {
+        .Local(local) => local_work_unit_provider_feed(local, partition)?
+        .Remote(remote) => wuf_remote_provider_feed(remote, partition, decode)?
+    }
+}
+
+/// Return runtime metrics from whichever provider variant is active.
+priv fn remote_or_local_provider_metrics<T>(provider: RemoteOrLocalProvider<T>) -> WorkUnitFeedMetrics {
+    match provider {
+        .Local(local) => local.metrics
+        .Remote(remote) => remote.metrics
+    }
+}
+
+/// Port of upstream `WorkUnitFeed<T>` supporting local coordinator execution,
+/// wire proto round-trip to remote workers, inner provider inspection/mutation,
+/// per-partition feeding, and materialization into a concurrent `WorkUnitQueue`.
+pub struct WorkUnitFeed<T> {
+    pub id: WorkUnitId
+    pub provider: RemoteOrLocalProvider<T>
+}
+
+/// Build a new local WorkUnitFeed backed by `provider`.
+priv fn work_unit_feed_new<T>(move provider: LocalWorkUnitProvider<T>) -> WorkUnitFeed<T> {
+    WorkUnitFeed {
+        id: work_unit_id_generate(),
+        provider: .Local(move provider),
+    }
+}
+
+/// Reconstruct a remote-variant WorkUnitFeed from its serialized proto ID.
+priv fn work_unit_feed_from_proto<T>(proto: WorkUnitFeedProto) -> WorkUnitFeed<T> fails { QueryError } {
+    let id = work_unit_id_from_bytes(proto.id.view_of())?
+    WorkUnitFeed {
+        id,
+        provider: .Remote(wuf_remote_provider_new(id)),
+    }
+}
+
+/// Serialize only the feed's 16-byte identifier; the concrete local provider
+/// stays on the coordinator.
+priv fn work_unit_feed_to_proto<T>(feed: WorkUnitFeed<T>) -> WorkUnitFeedProto {
+    WorkUnitFeedProto { id: work_unit_id_to_bytes(feed.id) }
+}
+
+/// Consume the feed and return the local provider, failing if remote.
+priv fn work_unit_feed_try_into_inner<T>(move feed: WorkUnitFeed<T>)
+    -> LocalWorkUnitProvider<T> fails { QueryError } {
+    match feed.provider {
+        .Local(local) => move local
+        .Remote(_) => fail QueryError {
+            message: "Cannot get the inner local provider, as the remote variant was already set"
+        }
+    }
+}
+
+/// Consume the feed and return `.Some(local)` if local, or `.None` if remote.
+priv fn work_unit_feed_into_inner<T>(move feed: WorkUnitFeed<T>) -> Option<LocalWorkUnitProvider<T>> {
+    match feed.provider {
+        .Local(local) => .Some(move local)
+        .Remote(_) => .None
+    }
+}
+
+/// Borrow the local provider if this feed is local.
+priv fn work_unit_feed_inner<T>(feed: WorkUnitFeed<T>) -> Option<view LocalWorkUnitProvider<T>> from { feed } {
+    match feed.provider {
+        .Local(local) => .Some(local)
+        .Remote(_) => .None
+    }
+}
+
+/// Mutably visit the local provider if this feed is local.
+priv fn work_unit_feed_inner_mut<T: std.Storable, R>(
+    mut feed: WorkUnitFeed<T>,
+    f: |mut LocalWorkUnitProvider<T>| -> R from { f }
+) -> Option<R> {
+    let dummy: RemoteOrLocalProvider<T> = .Remote(wuf_remote_provider_new(feed.id))
+    let current = std.mem.replace(mut feed.provider, move dummy)
+    match move current {
+        .Local(local) => {
+            let res = f(mut local)
+            feed.provider = .Local(move local)
+            .Some(move res)
+        }
+        .Remote(remote) => {
+            feed.provider = .Remote(move remote)
+            .None
+        }
+    }
+}
+
+/// Borrow the local provider, failing if this feed is remote.
+priv fn work_unit_feed_try_inner<T>(feed: WorkUnitFeed<T>)
+    -> view LocalWorkUnitProvider<T> from { feed } fails { QueryError } {
+    match feed.provider {
+        .Local(local) => local
+        .Remote(_) => fail QueryError {
+            message: "Cannot get the inner local provider, as the remote variant was already set"
+        }
+    }
+}
+
+/// Mutably visit the local provider, failing if this feed is remote.
+priv fn work_unit_feed_try_inner_mut<T: std.Storable, R>(
+    mut feed: WorkUnitFeed<T>,
+    f: |mut LocalWorkUnitProvider<T>| -> R from { f }
+) -> R fails { QueryError } {
+    let dummy: RemoteOrLocalProvider<T> = .Remote(wuf_remote_provider_new(feed.id))
+    let current = std.mem.replace(mut feed.provider, move dummy)
+    match move current {
+        .Local(local) => {
+            let res = f(mut local)
+            feed.provider = .Local(move local)
+            move res
+        }
+        .Remote(remote) => {
+            feed.provider = .Remote(move remote)
+            fail QueryError {
+                message: "Cannot get the inner local provider, as the remote variant was already set"
+            }
+        }
+    }
+}
+
+/// Register coordinator-delivered payloads on a remote-variant WorkUnitFeed.
+priv fn work_unit_feed_register_remote_partition<T: std.Storable>(
+    mut feed: WorkUnitFeed<T>,
+    partition: u64,
+    move payloads: Vec<Vec<u8>>
+) fails { QueryError } {
+    let dummy: RemoteOrLocalProvider<T> = .Remote(wuf_remote_provider_new(feed.id))
+    let current = std.mem.replace(mut feed.provider, move dummy)
+    match move current {
+        .Remote(remote) => {
+            wuf_remote_provider_register(mut remote, partition, move payloads)
+            feed.provider = .Remote(move remote)
+        }
+        .Local(local) => {
+            feed.provider = .Local(move local)
+            fail QueryError {
+                message: "Cannot register remote payloads on a local WorkUnitFeed"
+            }
+        }
+    }
+}
+
+/// Return the work units for `partition`, decoding payloads when in remote mode.
+priv fn work_unit_feed_pull<T: std.Clone>(
+    feed: WorkUnitFeed<T>,
+    partition: u64,
+    decode: |[u8]| -> Result<T, QueryError> from { decode }
+) -> Vec<T> fails { QueryError } {
+    remote_or_local_provider_feed(feed.provider, partition, decode)?
+}
+
+/// Return the runtime metrics for this feed.
+priv fn work_unit_feed_metrics<T>(feed: WorkUnitFeed<T>) -> WorkUnitFeedMetrics {
+    remote_or_local_provider_metrics(feed.provider)
+}
+
+/// Materialize a local WorkUnitFeed<WorkUnit> into a closed, thread-safe
+/// `Shared<Mutex<WorkUnitQueue>>` ready for concurrent partition claiming or work stealing.
+priv fn work_unit_feed_to_queue(feed: WorkUnitFeed<WorkUnit>)
+    -> std.sync.Shared<std.sync.Mutex<WorkUnitQueue>> fails { QueryError } {
+    let local = work_unit_feed_try_inner(feed)?
+    let p_count = local.partitions.len()
+    let q = work_unit_queue_with_id_shared(feed.id, p_count, local.mode)?
+    errdefer work_unit_queue_release_shared(move q)
+    for p in 0u64..p_count {
+        for item in local.partitions[p] {
+            wuf_shared_push_for_partition(q, p, item.clone())?
+        }
+    }
+    wuf_shared_close(q)
+    q
+}

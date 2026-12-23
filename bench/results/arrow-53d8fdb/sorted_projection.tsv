@@ -1,0 +1,36 @@
+engine	run	internal_ms	wall_ms
+DataTransfusion local:4	1	71.134	89.631
+DataTransfusion local:4	2	159.342	410.855
+DataTransfusion local:4	3	79.181	491.622
+DataTransfusion local:4	4	263.818	615.348
+DataTransfusion local:4	5	133.189	146.857
+DataTransfusion local:4	6	148.247	230.397
+DataTransfusion local:4	7	75.407	163.654
+DataTransfusion TCP 4	1	49.571	146.744
+DataTransfusion TCP 4	2	37.771	146.521
+DataTransfusion TCP 4	3	65.258	259.566
+DataTransfusion TCP 4	4	37.696	105.118
+DataTransfusion TCP 4	5	53.028	94.661
+DataTransfusion TCP 4	6	40.510	67.763
+DataTransfusion TCP 4	7	47.013	85.388
+DuckDB	1	-	45.435
+DuckDB	2	-	51.036
+DuckDB	3	-	56.927
+DuckDB	4	-	52.867
+DuckDB	5	-	68.551
+DuckDB	6	-	139.776
+DuckDB	7	-	115.471
+ClickHouse	1	-	214.563
+ClickHouse	2	-	98.905
+ClickHouse	3	-	104.555
+ClickHouse	4	-	143.944
+ClickHouse	5	-	86.780
+ClickHouse	6	-	90.702
+ClickHouse	7	-	98.037
+DataFusion	1	-	39.828
+DataFusion	2	-	34.913
+DataFusion	3	-	26.793
+DataFusion	4	-	31.181
+DataFusion	5	-	33.122
+DataFusion	6	-	25.474
+DataFusion	7	-	25.878

@@ -199,8 +199,29 @@ priv fn parse_projection(mut p: SqlParser, move first: ProjectionInput) -> Logic
         }
         inputs.push(move child)
     }
+    let order: Vec<SortKey> = []
+    if p.consume("order") {
+        p.expect("by")?
+        loop {
+            let name = p.identifier()?
+            let found: Option<u64> = .None
+            for i in 0..inputs[0].columns.len() {
+                if inputs[0].columns[i] == name {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(index) = found else {
+                fail SqlError { message: "unknown ORDER BY name '$name'" }
+            }
+            let descending = p.consume("desc")
+            if !descending { p.consume("asc") }
+            order.push(SortKey { index, descending })
+            if !p.consume(",") { break }
+        }
+    }
     let (limit, offset) = p.finish()?
-    .Projection(ProjectionPlan { inputs, limit, offset })
+    .Projection(ProjectionPlan { inputs, order, limit, offset })
 }
 
 /// Parse projected or aggregate SELECTs over the caller's directory.

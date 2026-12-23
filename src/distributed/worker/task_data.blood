@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0:
+//   src/worker/task_data.rs
+//   src/worker/worker_service.rs (TaskKey & task registry lifecycle)
+//   src/worker/impl_coordinator_channel.rs & impl_execute_task.rs (SWMR publication & cleanup)
+namespace datatransfusion
+
+/// Metric name for when the coordinator registered a task plan on a worker.
+pub const PLAN_ADDED_AT_METRIC: str = "plan_added_at"
+/// Metric name for when the first partition began executing a task plan.
+pub const PLAN_EXECUTED_AT_METRIC: str = "plan_executed_at"
+/// Metric name for when task execution finished on the worker.
+pub const PLAN_FINISHED_AT_METRIC: str = "plan_finished_at"
+
+/// Uniquely identifies a distributed task on a worker.
+@derive(Copy, Eq, Hash)
+pub struct TaskKey {
+    pub query_id: u64
+    pub stage_id: u64
+    pub task_number: u64
+}
+
+impl std.Show for TaskKey {
+    fn show(k: TaskKey, mut out: str) {
+        out.push("TaskKey(query=${k.query_id}, stage=${k.stage_id}, task=${k.task_number})")
+    }
+}
+
+/// Final or intermediate execution outcome of a worker task.
+@derive(Eq)
+pub enum TaskOutcome {
+    Succeeded,
+    Failed { message: str },
+    Incomplete,
+}
+
+impl std.Show for TaskOutcome {
+    fn show(o: TaskOutcome, mut out: str) {
+        match o {
+            .Succeeded => out.push("Succeeded"),
+            .Failed { message } => out.push("Failed($message)"),
+            .Incomplete => out.push("Incomplete"),
+        }
+    }
+}
+
+/// Records the first error observed and the number of completed partition streams for a task.
+@derive(Eq)
+pub struct TaskOutcomeTracker {
+    priv first_error_msg: Option<str> = .None
+    priv finished_count: u64 = 0
+}
+
+pub fn TaskOutcomeTracker.new() -> TaskOutcomeTracker {
+    TaskOutcomeTracker { first_error_msg: .None, finished_count: 0 }
+}
+
+/// Records an error, keeping only the first error ever recorded.
+/// Returns `true` if this error became the recorded first error.
+pub fn TaskOutcomeTracker.record_error(mut t: TaskOutcomeTracker, message: str) -> bool {
+    if t.first_error_msg.is_some() { return false }
+    t.first_error_msg = .Some(message.clone())
+    true
+}
+
+/// Returns the first recorded error message, if any.
+pub fn TaskOutcomeTracker.first_error(t: TaskOutcomeTracker) -> Option<str> {
+    t.first_error_msg.clone()
+}
+
+/// Marks one partition stream finished and returns the updated finished count.
+pub fn TaskOutcomeTracker.mark_partition_finished(mut t: TaskOutcomeTracker) -> u64 {
+    t.finished_count = t.finished_count.wrapping_add(1)
+    t.finished_count
+}
+
+/// Returns how many partition streams have finished.
+pub fn TaskOutcomeTracker.finished_partitions(t: TaskOutcomeTracker) -> u64 {
+    t.finished_count
+}
+
+/// Computes the task outcome given the plan's total `partition_count`.
+pub fn TaskOutcomeTracker.outcome(t: TaskOutcomeTracker, partition_count: u64) -> TaskOutcome {
+    if t.first_error_msg is .Some(msg) {
+        TaskOutcome.Failed { message: msg.clone() }
+    } else if t.finished_count == partition_count {
+        TaskOutcome.Succeeded
+    } else {
+        TaskOutcome.Incomplete
+    }
+}
+
+/// Immutable snapshot of task-level lifecycle latency metrics.
+@derive(Copy, Eq)
+pub struct TaskDataMetricsSnapshot {
+    pub query_start_time_ns: u64
+    pub plan_added_at: MaxLatencyMetric
+    pub plan_executed_at: MaxLatencyMetric
+    pub plan_finished_at: MaxLatencyMetric
+}
+
+pub fn TaskDataMetricsSnapshot.to_metrics(s: TaskDataMetricsSnapshot) -> Vec<NamedDistributedMetric> {
+    [
+        NamedDistributedMetric.max_latency(PLAN_ADDED_AT_METRIC, s.plan_added_at.value()),
+        NamedDistributedMetric.max_latency(PLAN_EXECUTED_AT_METRIC, s.plan_executed_at.value()),
+        NamedDistributedMetric.max_latency(PLAN_FINISHED_AT_METRIC, s.plan_finished_at.value()),
+    ]
+}
+
+/// Tracks task-level timestamps relative to `query_start_time_ns`:
+/// when the plan was added, when execution first started, and when execution finished.
+@derive(Copy, Eq)
+pub struct TaskDataMetrics {
+    pub query_start_time_ns: u64
+    priv added_at: MaxLatencyMetric
+    priv executed_at: MaxLatencyMetric
+    priv finished_at: MaxLatencyMetric
+}
+
+pub fn TaskDataMetrics.new(query_start_time_ns: u64, added_at_ns: Option<u64> = .None) -> TaskDataMetrics {
+    let added = MaxLatencyMetric.default()
+    if added_at_ns is .Some(now_ns) {
+        added.add_duration_ns(now_ns.saturating_sub(query_start_time_ns))
+    }
+    TaskDataMetrics {
+        query_start_time_ns,
+        added_at: added,
+        executed_at: MaxLatencyMetric.default(),
+        finished_at: MaxLatencyMetric.default(),
+    }
+}
+
+pub fn TaskDataMetrics.new_at(query_start_time_ns: u64, added_at_ns: u64) -> TaskDataMetrics {
+    TaskDataMetrics.new(query_start_time_ns, .Some(added_at_ns))
+}
+
+pub fn TaskDataMetrics.mark_plan_added(mut m: TaskDataMetrics, now_ns: u64) {
+    m.added_at.add_duration_ns(now_ns.saturating_sub(m.query_start_time_ns))
+}
+
+/// Records `plan_executed_at` only on the first call (preserving the earliest start time).
+pub fn TaskDataMetrics.mark_execution_started_once(mut m: TaskDataMetrics, now_ns: u64) {
+    if m.executed_at.value() == 0 {
+        m.executed_at.add_duration_ns(now_ns.saturating_sub(m.query_start_time_ns))
+    }
+}
+
+/// Records `plan_finished_at` as the max elapsed time since `query_start_time_ns`.
+pub fn TaskDataMetrics.mark_execution_finished(mut m: TaskDataMetrics, now_ns: u64) {
+    m.finished_at.add_duration_ns(now_ns.saturating_sub(m.query_start_time_ns))
+}
+
+pub fn TaskDataMetrics.plan_added_at(m: TaskDataMetrics) -> MaxLatencyMetric {
+    m.added_at
+}
+
+pub fn TaskDataMetrics.plan_executed_at(m: TaskDataMetrics) -> MaxLatencyMetric {
+    m.executed_at
+}
+
+pub fn TaskDataMetrics.plan_finished_at(m: TaskDataMetrics) -> MaxLatencyMetric {
+    m.finished_at
+}
+
+pub fn TaskDataMetrics.to_snapshot(m: TaskDataMetrics) -> TaskDataMetricsSnapshot {
+    TaskDataMetricsSnapshot {
+        query_start_time_ns: m.query_start_time_ns,
+        plan_added_at: m.added_at,
+        plan_executed_at: m.executed_at,
+        plan_finished_at: m.finished_at,
+    }
+}
+
+pub fn TaskDataMetrics.to_metrics_set(m: TaskDataMetrics) -> Vec<NamedDistributedMetric> {
+    m.to_snapshot().to_metrics()
+}
+
+/// Errors produced by [[TaskRegistry]] lifecycle operations.
+@derive(Eq)
+pub enum TaskRegistryError {
+    AlreadyRegistered,
+    Timeout,
+    TaskFailed { message: str },
+    Cancelled { query_id: u64 },
+    TaskNotFound,
+}
+
+impl std.Show for TaskRegistryError {
+    fn show(e: TaskRegistryError, mut out: str) {
+        match e {
+            .AlreadyRegistered => out.push("task already registered and consumed"),
+            .Timeout => out.push("timed out waiting for task plan"),
+            .TaskFailed { message } => out.push("task failed: $message"),
+            .Cancelled { query_id } => out.push("query $query_id cancelled"),
+            .TaskNotFound => out.push("task not found"),
+        }
+    }
+}
+
+/// Published worker task state shared across concurrent partition requests for one [[TaskKey]].
+@derive(Eq)
+pub struct WorkerTaskEntry {
+    pub key: TaskKey
+    pub generation: u64
+    pub plan_payload: str
+    pub task_count: u64
+    pub partition_count: u64
+    pub metrics: TaskDataMetrics
+    pub outcome_tracker: TaskOutcomeTracker
+}
+
+@derive(Eq)
+priv enum TaskdataSlotState {
+    Ready { entry: WorkerTaskEntry },
+    Failed { generation: u64, message: str },
+    Cancelled { query_id: u64 },
+}
+
+priv struct TaskdataMeta {
+    key: TaskKey
+    generation: u64
+    partition_count: u64
+    metrics: TaskDataMetrics
+    outcome_tracker: TaskOutcomeTracker
+    registered: bool
+}
+
+priv linear struct TaskdataRegistryState {
+    next_generation: u64
+    index: Map<TaskKey, u64>
+    metas: Vec<TaskdataMeta>
+    slots: Vec<SingleWriteMultiRead<TaskdataSlotState>>
+}
+
+priv linear struct TaskdataCompleteResult {
+    outcome: TaskOutcome
+    removed_slot: Option<SingleWriteMultiRead<TaskdataSlotState>>
+    generation: u64
+}
+
+priv fn taskdata_remove_at(
+    mut st: TaskdataRegistryState,
+    idx: u64,
+) -> (TaskdataMeta, SingleWriteMultiRead<TaskdataSlotState>) {
+    let last = st.metas.len() - 1
+    let meta = st.metas.swap_remove(idx) catch { std.NotFound { .. } => st.metas[idx].clone() }
+    let _ = st.index.remove(meta.key)
+    if idx < last {
+        let moved_key = st.metas[idx].key
+        st.index.insert(moved_key, idx)
+    }
+    let slot = st.slots.swap_remove(idx) catch {
+        std.NotFound { .. } => SingleWriteMultiRead.new<TaskdataSlotState>()
+    }
+    (move meta, move slot)
+}
+
+priv fn taskdata_slot_matches_generation(state: TaskdataSlotState, gen: u64) -> bool {
+    match state {
+        .Ready { entry } => entry.generation == gen,
+        .Failed { generation, .. } => generation == gen,
+        .Cancelled { .. } => false,
+    }
+}
+
+priv fn taskdata_seal_and_release_slot(
+    move slot: SingleWriteMultiRead<TaskdataSlotState>,
+    gen: u64,
+    terminal: TaskdataSlotState,
+) {
+    let sealed = slot.seal_with_value_if(
+        { current => taskdata_slot_matches_generation(current, gen) },
+        terminal.clone(),
+    )
+    if !sealed {
+        // If the slot was unwritten (pending waiter), publish the terminal state so waiters
+        // observe the exact error; if already consumed/sealed concurrently, close it.
+        let write_res = try slot.write(terminal)
+        let wrote = match write_res {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !wrote {
+            slot.close()
+        }
+    }
+    slot.release()
+}
+
+/// Thread-safe worker task registry mapping [[TaskKey]] -> [[WorkerTaskEntry]] via
+/// [[SingleWriteMultiRead]] plan publication, guaranteeing full cleanup on completion,
+/// partition failure, coordinator channel EOS, or query cancellation.
+pub linear struct TaskRegistry {
+    priv inner: std.sync.Shared<std.sync.Mutex<TaskdataRegistryState>>
+}
+
+pub fn TaskRegistry.new() -> TaskRegistry {
+    TaskRegistry {
+        inner: std.sync.Shared.new_mutex<TaskdataRegistryState>(TaskdataRegistryState {
+            next_generation: 1,
+            index: Map.new(),
+            metas: [],
+            slots: Vec.new_linear<SingleWriteMultiRead<TaskdataSlotState>>(),
+        }),
+    }
+}
+
+/// Produces another shared handle to the same registry.
+pub fn TaskRegistry.share(r: TaskRegistry) -> TaskRegistry {
+    TaskRegistry { inner: r.inner.share() }
+}
+
+/// Releases this handle, cleaning up all remaining slots on the last reference.
+pub fn TaskRegistry.release(move r: TaskRegistry) {
+    let TaskRegistry { inner } = move r
+    std.sync.Shared.release_mutex_with<TaskdataRegistryState>(move inner) { move st =>
+        let TaskdataRegistryState { slots, .. } = move st
+        Vec.drain_with(move slots) { move slot =>
+            slot.close()
+            slot.release()
+        }
+    }
+}
+
+/// Publishes a task plan for `key`, waking any concurrent `get_or_wait_task` callers waiting on
+/// that task. An unconsumed registration may be replaced; once a partition reader starts reading,
+/// re-registering fails with [[TaskRegistryError.AlreadyRegistered]].
+pub fn TaskRegistry.register_task(
+    r: TaskRegistry,
+    key: TaskKey,
+    plan_payload: str,
+    task_count: u64,
+    partition_count: u64,
+    query_start_time_ns: u64,
+    now_ns: u64,
+) -> WorkerTaskEntry fails { TaskRegistryError } {
+    let res: Result<WorkerTaskEntry, TaskRegistryError> = std.sync.Shared.with_mutex(r.inner) { mut st =>
+        let gen = st.next_generation
+        st.next_generation = st.next_generation.wrapping_add(1)
+        let metrics = TaskDataMetrics.new_at(query_start_time_ns, now_ns)
+        let entry = WorkerTaskEntry {
+            key,
+            generation: gen,
+            plan_payload: plan_payload.clone(),
+            task_count,
+            partition_count,
+            metrics,
+            outcome_tracker: TaskOutcomeTracker.new(),
+        }
+        if st.index.lookup(key) is .Some(idx) {
+            let slot = st.slots.view_linear()[idx].share()
+            let write_res = try slot.write(TaskdataSlotState.Ready { entry: entry.clone() })
+            slot.release()
+            match write_res {
+                .Ok(_) => {
+                    st.metas[idx].generation = gen
+                    st.metas[idx].partition_count = partition_count
+                    st.metas[idx].metrics = metrics
+                    st.metas[idx].outcome_tracker = TaskOutcomeTracker.new()
+                    st.metas[idx].registered = true
+                    .Ok(move entry)
+                }
+                .Err(_) => .Err(TaskRegistryError.AlreadyRegistered),
+            }
+        } else {
+            let slot = SingleWriteMultiRead.new<TaskdataSlotState>()
+            let init_write = try slot.write(TaskdataSlotState.Ready { entry: entry.clone() })
+            match init_write {
+                .Ok(_) => {
+                    let idx = st.metas.len()
+                    st.metas.push(TaskdataMeta {
+                        key,
+                        generation: gen,
+                        partition_count,
+                        metrics,
+                        outcome_tracker: TaskOutcomeTracker.new(),
+                        registered: true,
+                    })
+                    st.slots.push_linear(move slot)
+                    st.index.insert(key, idx)
+                    .Ok(move entry)
+                }
+                .Err(_) => {
+                    slot.release()
+                    .Err(TaskRegistryError.AlreadyRegistered)
+                }
+            }
+        }
+    }
+    res?
+}
+
+/// Retrieves the published [[WorkerTaskEntry]] for `key`, or waits up to `timeout_ns` nanoseconds
+/// for `register_task` to publish it. Marks `plan_executed_at` once upon first execution.
+pub fn TaskRegistry.get_or_wait_task(
+    r: TaskRegistry,
+    key: TaskKey,
+    timeout_ns: u64,
+    now_ns: u64,
+) -> WorkerTaskEntry fails { TaskRegistryError } {
+    let waiter_slot: SingleWriteMultiRead<TaskdataSlotState> = std.sync.Shared.with_mutex(r.inner) { mut st =>
+        if st.index.lookup(key) is .Some(idx) {
+            st.slots.view_linear()[idx].share()
+        } else {
+            let slot = SingleWriteMultiRead.new<TaskdataSlotState>()
+            let handle = slot.share()
+            let idx = st.metas.len()
+            st.metas.push(TaskdataMeta {
+                key,
+                generation: 0,
+                partition_count: 0,
+                metrics: TaskDataMetrics.new(0),
+                outcome_tracker: TaskOutcomeTracker.new(),
+                registered: false,
+            })
+            st.slots.push_linear(move slot)
+            st.index.insert(key, idx)
+            move handle
+        }
+    }
+
+    let read_res = try waiter_slot.read(timeout_ns)
+    match move read_res {
+        .Err(SwmrError.Timeout) => {
+            // If nobody registered this task and no other reader is waiting on this pending slot,
+            // evict the speculative entry so abandoned lookups do not leak registry state.
+            let orphan: Option<SingleWriteMultiRead<TaskdataSlotState>> = std.sync.Shared.with_mutex(r.inner) { mut st =>
+                if st.index.lookup(key) is .Some(idx) {
+                    if !st.metas[idx].registered && st.slots.view_linear()[idx].strong_count() == 2 {
+                        let (_, removed) = taskdata_remove_at(mut st, idx)
+                        .Some(move removed)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            if move orphan is .Some(slot) {
+                slot.close()
+                slot.release()
+            }
+            waiter_slot.release()
+            fail TaskRegistryError.Timeout
+        }
+        .Err(SwmrError.NoValue) => {
+            waiter_slot.release()
+            fail TaskRegistryError.Cancelled { query_id: key.query_id }
+        }
+        .Err(SwmrError.AlreadyWritten) => {
+            waiter_slot.release()
+            fail TaskRegistryError.TaskNotFound
+        }
+        .Ok(slot_state) => {
+            waiter_slot.release()
+            match slot_state {
+                .Failed { message, .. } => fail TaskRegistryError.TaskFailed { message: message.clone() },
+                .Cancelled { query_id } => fail TaskRegistryError.Cancelled { query_id },
+                .Ready { entry } => {
+                    let updated: WorkerTaskEntry = std.sync.Shared.with_mutex(r.inner) { mut st =>
+                        let result = entry.clone()
+                        if st.index.lookup(key) is .Some(idx) && st.metas[idx].generation == entry.generation {
+                            st.metas[idx].metrics.mark_execution_started_once(now_ns)
+                            result.metrics = st.metas[idx].metrics
+                            result.outcome_tracker = st.metas[idx].outcome_tracker.clone()
+                        }
+                        move result
+                    }
+                    move updated
+                }
+            }
+        }
+    }
+}
+
+/// Records completion (or failure) of one partition of `key`.
+/// When all partitions finish or any partition errors, marks `plan_finished_at`, seals the task's
+/// SWMR slot, and removes the task from the registry so no state leaks.
+pub fn TaskRegistry.complete_partition(
+    r: TaskRegistry,
+    key: TaskKey,
+    error: Option<str>,
+    now_ns: u64,
+) -> TaskOutcome fails { TaskRegistryError } {
+    let result: Result<TaskdataCompleteResult, TaskRegistryError> = std.sync.Shared.with_mutex(r.inner) { mut st =>
+        if st.index.lookup(key) is .Some(idx) {
+            if error is .Some(msg) {
+                let _ = st.metas[idx].outcome_tracker.record_error(msg)
+            }
+            let _ = st.metas[idx].outcome_tracker.mark_partition_finished()
+            let outcome = st.metas[idx].outcome_tracker.outcome(st.metas[idx].partition_count)
+            match outcome {
+                .Incomplete => .Ok(TaskdataCompleteResult {
+                    outcome: .Incomplete,
+                    removed_slot: .None,
+                    generation: st.metas[idx].generation,
+                }),
+                .Succeeded | .Failed { .. } => {
+                    st.metas[idx].metrics.mark_execution_finished(now_ns)
+                    let (meta, slot) = taskdata_remove_at(mut st, idx)
+                    .Ok(TaskdataCompleteResult {
+                        outcome,
+                        removed_slot: .Some(move slot),
+                        generation: meta.generation,
+                    })
+                }
+            }
+        } else {
+            .Err(TaskRegistryError.TaskNotFound)
+        }
+    }
+    match move result {
+        .Err(err) => fail err,
+        .Ok(done) => {
+            let TaskdataCompleteResult { outcome, removed_slot, generation } = move done
+            if move removed_slot is .Some(slot) {
+                let msg = match outcome {
+                    .Failed { message } => message.clone(),
+                    .Succeeded => "task completed",
+                    .Incomplete => "task closed",
+                }
+                taskdata_seal_and_release_slot(
+                    move slot,
+                    generation,
+                    TaskdataSlotState.Failed { generation, message: move msg },
+                )
+            }
+            move outcome
+        }
+    }
+}
+
+/// Fails a single task directly (e.g. plan decode or worker channel failure), propagating `message`
+/// to any waiting readers and evicting the task entry from the registry.
+pub fn TaskRegistry.fail_task(r: TaskRegistry, key: TaskKey, message: str, now_ns: u64) -> bool {
+    let removed: Option<(u64, SingleWriteMultiRead<TaskdataSlotState>)> = std.sync.Shared.with_mutex(r.inner) { mut st =>
+        if st.index.lookup(key) is .Some(idx) {
+            st.metas[idx].metrics.mark_execution_finished(now_ns)
+            let (meta, slot) = taskdata_remove_at(mut st, idx)
+            .Some((meta.generation, move slot))
+        } else {
+            .None
+        }
+    }
+    match move removed {
+        .None => false,
+        .Some((gen, slot)) => {
+            taskdata_seal_and_release_slot(
+                move slot,
+                gen,
+                TaskdataSlotState.Failed { generation: gen, message: message.clone() },
+            )
+            true
+        }
+    }
+}
+
+/// Finalizes a task when its coordinator channel reaches EOS (even if no partition ever ran),
+/// matching `generation` so an older channel never evicts a newer replacement registration.
+pub fn TaskRegistry.finish_coordinator_channel(
+    r: TaskRegistry,
+    key: TaskKey,
+    generation: u64,
+    now_ns: u64,
+) -> Option<TaskDataMetricsSnapshot> {
+    let removed: Option<(TaskDataMetricsSnapshot, SingleWriteMultiRead<TaskdataSlotState>)> =
+        std.sync.Shared.with_mutex(r.inner) { mut st =>
+            if st.index.lookup(key) is .Some(idx) && st.metas[idx].generation == generation {
+                st.metas[idx].metrics.mark_execution_finished(now_ns)
+                let snap = st.metas[idx].metrics.to_snapshot()
+                let (_, slot) = taskdata_remove_at(mut st, idx)
+                .Some((snap, move slot))
+            } else {
+                .None
+            }
+        }
+    match move removed {
+        .None => .None,
+        .Some((snap, slot)) => {
+            taskdata_seal_and_release_slot(
+                move slot,
+                generation,
+                TaskdataSlotState.Failed { generation, message: "Coordinator channel closed for task" },
+            )
+            .Some(snap)
+        }
+    }
+}
+
+/// Cancels and cleans up every active or pending task belonging to `query_id`, waking any waiting
+/// partition readers immediately with [[TaskRegistryError.Cancelled]].
+/// Returns the number of task entries cleaned up.
+pub fn TaskRegistry.cancel_query(r: TaskRegistry, query_id: u64) -> u64 {
+    let removed_slots: Vec<SingleWriteMultiRead<TaskdataSlotState>> = std.sync.Shared.with_mutex(r.inner) { mut st =>
+        let evicted = Vec.new_linear<SingleWriteMultiRead<TaskdataSlotState>>()
+        let i: u64 = 0
+        while i < st.metas.len() {
+            if st.metas[i].key.query_id == query_id {
+                let (_, slot) = taskdata_remove_at(mut st, i)
+                evicted.push_linear(move slot)
+            } else {
+                i += 1
+            }
+        }
+        move evicted
+    }
+    let count = removed_slots.len_linear()
+    Vec.drain_with(move removed_slots) { move slot =>
+        let sealed = slot.seal_with_value_if({ _ => true }, TaskdataSlotState.Cancelled { query_id })
+        if !sealed {
+            slot.close()
+        }
+        slot.release()
+    }
+    count
+}
+
+/// Returns the number of task entries currently retained in the registry.
+pub fn TaskRegistry.active_task_count(r: TaskRegistry) -> u64 {
+    std.sync.Shared.with_mutex(r.inner) { mut st =>
+        st.metas.len()
+    }
+}
+
+/// Returns the number of active task entries belonging to `query_id`.
+pub fn TaskRegistry.active_query_task_count(r: TaskRegistry, query_id: u64) -> u64 {
+    std.sync.Shared.with_mutex(r.inner) { mut st =>
+        let count: u64 = 0
+        for meta in st.metas {
+            if meta.key.query_id == query_id { count += 1 }
+        }
+        count
+    }
+}
+
+/// Returns a snapshot of task-level lifecycle metrics for an active task, if present.
+pub fn TaskRegistry.task_metrics_snapshot(r: TaskRegistry, key: TaskKey) -> Option<TaskDataMetricsSnapshot> {
+    std.sync.Shared.with_mutex(r.inner) { mut st =>
+        if st.index.lookup(key) is .Some(idx) {
+            .Some(st.metas[idx].metrics.to_snapshot())
+        } else {
+            .None
+        }
+    }
+}
+
+/// Returns how many partition readers are currently parked waiting on `key`.
+priv fn taskdata_waiting_readers(r: TaskRegistry, key: TaskKey) -> u64 {
+    std.sync.Shared.with_mutex(r.inner) { mut st =>
+        if st.index.lookup(key) is .Some(idx) {
+            st.slots.view_linear()[idx].waiting_reader_count()
+        } else {
+            0
+        }
+    }
+}

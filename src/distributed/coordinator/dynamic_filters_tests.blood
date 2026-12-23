@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace datatransfusion
+
+test "DynamicFilterBounds intersection, union, exact-set, null, and contradiction laws" {
+    let r1 = dynf_bounds_range(.Some(10), .Some(50), false)
+    let r2 = dynf_bounds_range(.Some(30), .Some(80), true)
+    let inter = dynamic_filter_merge_bounds(r1, r2, .IntersectOnUpdate)
+    assert inter == dynf_bounds_range(.Some(30), .Some(50), false)
+    assert dynf_bounds_min(inter) == .Some(30) && dynf_bounds_max(inter) == .Some(50)
+    assert !dynf_bounds_allows_nulls(inter) && !dynf_bounds_is_contradiction(inter)
+    assert dynf_bounds_matches(inter, .Some(30)) && dynf_bounds_matches(inter, .Some(50))
+    assert !dynf_bounds_matches(inter, .Some(29)) && !dynf_bounds_matches(inter, .None)
+
+    let un = dynamic_filter_merge_bounds(r1, r2, .UnionWhenAllComplete)
+    assert un == dynf_bounds_range(.Some(10), .Some(80), true)
+    assert dynf_bounds_matches(un, .None) && dynf_bounds_matches(un, .Some(10)) && dynf_bounds_matches(un, .Some(80))
+
+    // Disjoint ranges intersect to Empty (contradiction) when nulls excluded, or NullOnly when both allow nulls.
+    let disjoint_a = dynf_bounds_range(.Some(0), .Some(10), false)
+    let disjoint_b = dynf_bounds_range(.Some(20), .Some(30), false)
+    assert dynf_bounds_is_contradiction(dynf_bounds_intersect(disjoint_a, disjoint_b))
+    let null_a = dynf_bounds_range(.Some(0), .Some(10), true)
+    let null_b = dynf_bounds_range(.Some(20), .Some(30), true)
+    let null_inter = dynf_bounds_intersect(null_a, null_b)
+    assert null_inter == .NullOnly
+    assert dynf_bounds_matches(null_inter, .None) && !dynf_bounds_matches(null_inter, .Some(5))
+
+    // Exact sets: dedup, sort, intersect, union, and mixed range+set operations.
+    let s1 = dynf_bounds_exact_set([30, 10, 20, 10], false)
+    let s2 = dynf_bounds_exact_set([20, 40, 30], true)
+    let s_inter = dynf_bounds_intersect(s1, s2)
+    assert s_inter == dynf_bounds_exact_set([20, 30], false)
+    assert dynf_bounds_matches(s_inter, .Some(20)) && !dynf_bounds_matches(s_inter, .Some(10))
+    let s_union = dynf_bounds_union(s1, s2)
+    assert s_union == dynf_bounds_exact_set([10, 20, 30, 40], true)
+    assert dynf_bounds_matches(s_union, .None) && dynf_bounds_matches(s_union, .Some(40))
+
+    // Set intersected with Range narrows cleanly; Set unioned with Range forms sound hull.
+    let sr_inter = dynf_bounds_intersect(s1, dynf_bounds_range(.Some(15), .Some(25), false))
+    assert sr_inter == dynf_bounds_exact_set([20], false)
+    let sr_union = dynf_bounds_union(s1, dynf_bounds_range(.Some(100), .Some(200), false))
+    assert sr_union == dynf_bounds_range(.Some(10), .Some(200), false)
+
+    // Identities: Unbounded for AND, Empty for OR.
+    assert dynf_bounds_intersect(.Unbounded, r1) == r1
+    assert dynf_bounds_union(.Unbounded, r1) == .Unbounded
+    assert dynf_bounds_intersect(.Empty, r1) == .Empty
+    assert dynf_bounds_union(.Empty, r1) == r1
+    assert dynf_bounds_range(.Some(10), .Some(5), false) == .Empty
+    assert dynf_bounds_range(.None, .None, true) == .Unbounded
+}
+
+test "DynamicFilterRegistry UnionWhenAllComplete waits for stage seal and all producers before dispatch" {
+    let reg = dynamic_filter_registry_new()
+    defer dynamic_filter_registry_release(move reg)
+
+    let fid = dynamic_filter_id_new(7u64)
+    let p0 = task_key_new(1u64, 0u64)
+    let p1 = task_key_new(1u64, 1u64)
+    let c_remote = task_key_new(2u64, 0u64)
+    // Register p0 as both producer and task-local consumer (should NOT receive remote dispatch).
+    dynamic_filter_register(mut reg, fid, .UnionWhenAllComplete, "k:Int64", [p0, p1], [p0, c_remote])?
+
+    let ch_remote = std.sync.Channel.unbounded<AppliedDynamicFilter>()
+    defer std.sync.Channel.release(move ch_remote)
+    let ch_local = std.sync.Channel.unbounded<AppliedDynamicFilter>()
+    defer std.sync.Channel.release(move ch_local)
+    dynamic_filter_register_sender(mut reg, c_remote, ch_remote.sink())?
+    dynamic_filter_register_sender(mut reg, p0, ch_local.sink())?
+
+    // Incomplete update is ignored under UnionWhenAllComplete.
+    dynamic_filter_update_from_task(mut reg, fid, p0, dynf_bounds_exact_set([1, 2], false), false)?
+    assert dynamic_filter_current_bounds(reg, fid).is_none()
+
+    // Both producers finish, but stage 1 is NOT sealed yet -> must NOT publish yet.
+    dynamic_filter_update_from_task(mut reg, fid, p0, dynf_bounds_exact_set([1, 3], false), true)?
+    dynamic_filter_update_from_task(mut reg, fid, p1, dynf_bounds_exact_set([2, 4], false), true)?
+    assert dynamic_filter_current_bounds(reg, fid).is_none()
+    assert !dynamic_filter_is_complete(reg, fid)
+    assert ch_remote.len() == 0u64
+
+    // Sealing stage 1 triggers union merge and dispatches to remote consumer only.
+    dynamic_filter_seal_stage(mut reg, 1u64)?
+    assert dynamic_filter_is_complete(reg, fid)
+    assert dynamic_filter_current_bounds(reg, fid) == .Some(dynf_bounds_exact_set([1, 2, 3, 4], false))
+    assert ch_remote.len() == 1u64
+    assert ch_local.len() == 0u64
+    let delivered = ch_remote.recv() catch { _ => { assert false; return } }
+    assert delivered.id == fid && delivered.generation == 0u64 && delivered.is_complete
+    assert delivered.bounds == dynf_bounds_exact_set([1, 2, 3, 4], false)
+    assert delivered.producer_schema == "k:Int64"
+    assert dynamic_filter_updates_received(reg) == 3u64
+}
+
+test "DynamicFilterRegistry ForwardFirstComplete publishes immediately and ignores late producers" {
+    let reg = dynamic_filter_registry_new()
+    defer dynamic_filter_registry_release(move reg)
+
+    let fid = dynamic_filter_id_new(99u64)
+    let p0 = task_key_new(1u64, 0u64)
+    let p1 = task_key_new(1u64, 1u64)
+    let c0 = task_key_new(2u64, 0u64)
+    dynamic_filter_register(mut reg, fid, .ForwardFirstComplete, "id:Int64", [p0, p1], [c0])?
+
+    // Producer 1 finishes first without sealing stage 1 -> immediately complete!
+    dynamic_filter_update_from_task(mut reg, fid, p1, dynf_bounds_range(.Some(5), .Some(15), false), true)?
+    assert dynamic_filter_is_complete(reg, fid)
+    assert dynamic_filter_current_bounds(reg, fid) == .Some(dynf_bounds_range(.Some(5), .Some(15), false))
+
+    // Late sender registered AFTER merge still receives the published snapshot immediately.
+    let ch = std.sync.Channel.unbounded<AppliedDynamicFilter>()
+    defer std.sync.Channel.release(move ch)
+    dynamic_filter_register_sender(mut reg, c0, ch.sink())?
+    assert ch.len() == 1u64
+
+    // Second producer arriving later does not overwrite or re-dispatch a completed filter.
+    dynamic_filter_update_from_task(mut reg, fid, p0, dynf_bounds_range(.Some(100), .Some(200), false), true)?
+    assert dynamic_filter_current_bounds(reg, fid) == .Some(dynf_bounds_range(.Some(5), .Some(15), false))
+    assert ch.len() == 1u64
+}
+
+test "DynamicFilterRegistry IntersectOnUpdate monotonically tightens bounds and bumps generation" {
+    let reg = dynamic_filter_registry_new()
+    defer dynamic_filter_registry_release(move reg)
+
+    let fid = dynamic_filter_id_new(42u64)
+    let p0 = task_key_new(3u64, 0u64)
+    let p1 = task_key_new(3u64, 1u64)
+    let c0 = task_key_new(0u64, 0u64)
+    dynamic_filter_register(mut reg, fid, .IntersectOnUpdate, "score:Int64", [p0, p1], [c0])?
+    dynamic_filter_seal_stage(mut reg, 3u64)?
+
+    let ch = std.sync.Channel.unbounded<AppliedDynamicFilter>()
+    defer std.sync.Channel.release(move ch)
+    dynamic_filter_register_sender(mut reg, c0, ch.sink())?
+
+    // Incremental update 1 from p0: score <= 100 -> generation 0, incomplete.
+    dynamic_filter_update_from_task(mut reg, fid, p0, dynf_bounds_range(.None, .Some(100), false), false)?
+    let u0 = dynamic_filter_current_update(reg, fid)
+    assert u0 == .Some(DynamicFilterUpdate {
+        id: fid, generation: 0u64, bounds: dynf_bounds_range(.None, .Some(100), false), is_complete: false
+    })
+
+    // Duplicate identical update is ignored -> generation stays 0.
+    dynamic_filter_update_from_task(mut reg, fid, p0, dynf_bounds_range(.None, .Some(100), false), false)?
+    assert dynamic_filter_current_update(reg, fid) == u0
+    assert ch.len() == 1u64
+
+    // Incremental update 2 from p1: score <= 60 -> intersects to score <= 60, generation 1.
+    dynamic_filter_update_from_task(mut reg, fid, p1, dynf_bounds_range(.None, .Some(60), false), false)?
+    let u1 = dynamic_filter_current_update(reg, fid)
+    assert u1 == .Some(DynamicFilterUpdate {
+        id: fid, generation: 1u64, bounds: dynf_bounds_range(.None, .Some(60), false), is_complete: false
+    })
+
+    // Marking both tasks complete finishes filter at generation 2.
+    dynamic_filter_mark_task_completed(mut reg, fid, p0)?
+    assert !dynamic_filter_is_complete(reg, fid)
+    dynamic_filter_mark_task_completed(mut reg, fid, p1)?
+    assert dynamic_filter_is_complete(reg, fid)
+    assert dynamic_filter_current_update(reg, fid) == .Some(DynamicFilterUpdate {
+        id: fid, generation: 2u64, bounds: dynf_bounds_range(.None, .Some(60), false), is_complete: true
+    })
+    assert ch.len() == 3u64
+
+    // Reset clears everything cleanly for next query.
+    dynamic_filter_reset_query(mut reg)
+    assert dynamic_filter_current_bounds(reg, fid).is_none()
+    assert !dynamic_filter_is_complete(reg, fid)
+    assert dynamic_filter_updates_received(reg) == 0u64
+}
+
+test "DynamicFilterRegistry rejects conflicting schemas, conflicting modes, and unregistered producers" {
+    let reg = dynamic_filter_registry_new()
+    defer dynamic_filter_registry_release(move reg)
+
+    let fid = dynamic_filter_id_new(5u64)
+    let p0 = task_key_new(1u64, 0u64)
+    let p1 = task_key_new(1u64, 1u64)
+    let rogue = task_key_new(9u64, 9u64)
+
+    dynamic_filter_register_task(
+        mut reg,
+        p0,
+        [DynamicFilterProducerSpec { id: fid, merge_mode: .UnionWhenAllComplete, producer_schema: "a:Int64" }],
+        [],
+    )?
+    // Conflicting schema rejected.
+    assert (try dynamic_filter_register_task(
+        mut reg,
+        p1,
+        [DynamicFilterProducerSpec { id: fid, merge_mode: .UnionWhenAllComplete, producer_schema: "b:Int64" }],
+        [],
+    )).is_err()
+    // Conflicting merge policy rejected.
+    assert (try dynamic_filter_register_task(
+        mut reg,
+        p1,
+        [DynamicFilterProducerSpec { id: fid, merge_mode: .IntersectOnUpdate, producer_schema: "a:Int64" }],
+        [],
+    )).is_err()
+    // Unregistered filter and unregistered producer rejected.
+    assert (try dynamic_filter_update_from_task(mut reg, dynamic_filter_id_new(999u64), p0, .Empty, true)).is_err()
+    assert (try dynamic_filter_update_from_task(mut reg, fid, rogue, .Empty, true)).is_err()
+
+    // Closed consumer channel errors while query is active, but succeeds quietly once query finishes.
+    dynamic_filter_register_task(mut reg, rogue, [], [fid])?
+    let ch = std.sync.Channel.unbounded<AppliedDynamicFilter>()
+    let sink = ch.sink()
+    std.sync.Channel.close(ch)
+    std.sync.Channel.release(move ch)
+    dynamic_filter_register_sender(mut reg, rogue, move sink)?
+    dynamic_filter_seal_stage(mut reg, 1u64)?
+    assert (try dynamic_filter_update_from_task(mut reg, fid, p0, dynf_bounds_exact_set([7], false), true)).is_err()
+    dynamic_filter_finish_query(mut reg)
+    dynamic_filter_dispatch(mut reg, fid)?
+}
+
+priv fn dynf_test_producer(
+    reg: std.sync.Shared<std.sync.Mutex<DynamicFilterRegistry>>,
+    fid: DynamicFilterId,
+    task_num: u64,
+    lo: i64,
+    hi: i64
+) needs { std.tasks.Tasks } fails { QueryError } {
+    std.tasks.sleep(std.time.millis((task_num + 1u64).to_i64() * 2)) ?? ()
+    let tk = task_key_new(1u64, task_num)
+    let res = std.sync.Shared.with_mutex(reg) { mut st =>
+        try dynamic_filter_update_from_task(mut st, fid, tk, dynf_bounds_range(.Some(lo), .Some(hi), false), true)
+    }
+    res?
+}
+
+test "DynamicFilterRegistry multi-threaded convergence wakes consumer via wait_or_poll" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        let reg = dynamic_filter_registry_new_shared()
+        defer dynamic_filter_registry_release_shared(move reg)
+
+        let fid = dynamic_filter_id_new(100u64 + seed)
+        let n_producers = 4u64
+        let tasks: Vec<StageTaskKey> = []
+        let los: Vec<i64> = []
+        let his: Vec<i64> = []
+        let expected_min = std.i64.MAX
+        let expected_max = std.i64.MIN
+        for i in 0u64..n_producers {
+            tasks.push(task_key_new(1u64, i))
+            let a = rng.range_i64(-1000, 1000)
+            let b = a + rng.range_i64(0, 500)
+            los.push(a)
+            his.push(b)
+            expected_min = std.num.min(expected_min, a)
+            expected_max = std.num.max(expected_max, b)
+        }
+
+        let reg_res = std.sync.Shared.with_mutex(reg) { mut st =>
+            try {
+                dynamic_filter_register(mut st, fid, .UnionWhenAllComplete, "k:Int64", tasks.view_of(), [])?
+                dynamic_filter_seal_stage(mut st, 1u64)?
+            }
+        }
+        reg_res?
+
+        // Immediate poll returns None before producers run.
+        assert dynamic_filter_wait_or_poll(reg, fid, .None, true, .Some(0u64)).is_none()
+
+        let converged: Option<DynamicFilterUpdate> = .None
+        scope {
+            let waiter = fork { dynamic_filter_wait_or_poll(reg, fid, .Some(0u64), true, .Some(5_000_000_000u64)) }
+            errdefer std.tasks.Task.cancel(move waiter)
+            let producers = Vec.new_linear<std.tasks.Task<(), QueryError>>()
+            defer std.Vec.drain_with(move producers) { move t => std.tasks.Task.cancel(move t) }
+            for i in 0u64..n_producers {
+                let lo = los[i]
+                let hi = his[i]
+                producers.push_linear(fork { dynf_test_producer(reg, fid, i, lo, hi)? })
+            }
+            while !producers.is_empty() {
+                let popped = try producers.pop_linear()
+                match move popped {
+                    .Ok(t) => std.tasks.Task.join(move t)?
+                    .Err(_) => ()
+                }
+            }
+            converged = std.tasks.Task.join_ok(move waiter)
+        }
+
+        let .Some(upd) = converged else { assert false; return }
+        assert upd.id == fid && upd.is_complete && upd.generation == 0u64
+        assert upd.bounds == dynf_bounds_range(.Some(expected_min), .Some(expected_max), false)
+    }
+}
+
+priv fn dynf_test_finish_after_delay(reg: std.sync.Shared<std.sync.Mutex<DynamicFilterRegistry>>)
+    needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(5)) ?? ()
+    std.sync.Shared.with_mutex(reg) { mut st => dynamic_filter_finish_query(mut st) }
+}
+
+test "DynamicFilterRegistry empty build side completes as contradiction and finish_query wakes waiters" {
+    provide { std.tasks.PoolTasks } {
+        let reg = dynamic_filter_registry_new_shared()
+        defer dynamic_filter_registry_release_shared(move reg)
+
+        let fid = dynamic_filter_id_new(55u64)
+        let p0 = task_key_new(1u64, 0u64)
+        let setup_res = std.sync.Shared.with_mutex(reg) { mut st =>
+            try {
+                dynamic_filter_register(mut st, fid, .UnionWhenAllComplete, "k:Int64", [p0], [])?
+                dynamic_filter_seal_stage(mut st, 1u64)?
+                dynamic_filter_mark_task_completed(mut st, fid, p0)?
+            }
+        }
+        setup_res?
+        let polled = dynamic_filter_wait_or_poll(reg, fid, .None, true, .Some(0u64))
+        assert polled == .Some(DynamicFilterUpdate { id: fid, generation: 0u64, bounds: .Empty, is_complete: true })
+
+        // Waiter on an unresolved filter wakes cleanly with None when query finishes.
+        let pending_id = dynamic_filter_id_new(56u64)
+        let (wait_res, _) = all {
+            dynamic_filter_wait_or_poll(reg, pending_id, .None, true, .Some(2_000_000_000u64)),
+            dynf_test_finish_after_delay(reg)
+        }
+        assert wait_res.is_none()
+    }
+}

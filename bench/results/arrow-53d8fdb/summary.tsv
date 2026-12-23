@@ -1,0 +1,4 @@
+query	mode	pairs	before_median_ms	after_median_ms	faster_after
+project	local:4	10	36.27	34.81	7/10
+project	4	10	35.16	35.54	6/10
+agg_distinct	local:4	6	146.57	196.35	1/6

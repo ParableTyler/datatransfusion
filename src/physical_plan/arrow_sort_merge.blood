@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: Apache-2.0
+// Arrow-native SortExec and SortPreservingMergeExec over bloodyarrow.
+// Port of Apache DataFusion 55.3.0, datafusion/physical-plan/src/sorts/merge.rs
+// operating directly on arrow.RecordBatch runs using bloodyarrow.lexsort_to_indices,
+// bloodyarrow.take_record_batch, bloodyarrow.compare_array_values,
+// bloodyarrow.interleave_record_batch, and bloodyarrow.concat_batches.
+namespace datatransfusion
+
+/// Match SQL / DataFusion / DuckDB default NULL ordering:
+/// ASC -> NULLS LAST, DESC -> NULLS FIRST.
+pub fn arrow_sort_options(key: SortKey) -> bloodyarrow.SortOptions {
+    bloodyarrow.SortOptions { descending: key.descending, nulls_first: key.descending }
+}
+
+priv fn arrow_sort_validate_keys(schema: arrow.Schema, order: [SortKey]) fails { QueryError } {
+    for key in order {
+        if key.index >= schema.num_fields() {
+            fail QueryError { message: "sort key index ${key.index} out of bounds for schema with ${schema.num_fields()} columns" }
+        }
+    }
+}
+
+/// Sort a single Arrow RecordBatch by `order` with optional top-K `limit`,
+/// powered by BloodyArrow's stable lexsort_to_indices + take_record_batch.
+pub fn sort_record_batch(batch: arrow.RecordBatch, order: [SortKey], limit: Option<u64>)
+    -> arrow.RecordBatch fails { QueryError } {
+    arrow_sort_validate_keys(batch.schema(), order)?
+    let rows = batch.num_rows()
+    if limit == .Some(0) || rows == 0 {
+        return arrow.RecordBatch.new_empty(batch.schema().to_owned()) catch {
+            e => fail QueryError { message: "cannot create empty batch: $e" }
+        }
+    }
+    if order.is_empty() {
+        let keep = std.num.min(rows, limit ?? rows)
+        return batch.slice(0, keep) catch {
+            e => fail QueryError { message: "cannot slice batch: $e" }
+        }
+    }
+    let sort_cols = Vec.with_capacity<bloodyarrow.SortColumn>(order.len())
+    for key in order {
+        let col = batch.column(key.index).slice(0, rows) catch {
+            e => fail QueryError { message: "cannot extract sort column ${key.index}: $e" }
+        }
+        sort_cols.push(bloodyarrow.SortColumn { values: move col, options: arrow_sort_options(key) })
+    }
+    let indices = bloodyarrow.lexsort_to_indices(sort_cols.view_of(), limit) catch {
+        e => fail QueryError { message: "cannot sort record batch: $e" }
+    }
+    bloodyarrow.take_record_batch(batch, indices) catch {
+        e => fail QueryError { message: "cannot gather sorted record batch: $e" }
+    }
+}
+
+// Compare two live cursors across sorted Arrow RecordBatch runs using
+// BloodyArrow's compare_array_values. Equal keys break ties by run index
+// for stable SortPreservingMerge semantics.
+priv fn arrow_merge_cursor_gt(runs: [arrow.RecordBatch], cursors: [u64], a: u64, b: u64, order: [SortKey])
+    -> bool fails { QueryError } {
+    if cursors[a] >= runs[a].num_rows() { return true }
+    if cursors[b] >= runs[b].num_rows() { return false }
+    for key in order {
+        let cmp = bloodyarrow.compare_array_values(
+            runs[a].column(key.index),
+            cursors[a],
+            runs[b].column(key.index),
+            cursors[b],
+            arrow_sort_options(key)
+        ) catch {
+            e => fail QueryError { message: "cannot compare Arrow sort keys: $e" }
+        }
+        match cmp {
+            .Greater => return true,
+            .Less => return false,
+            .Equal => (),
+        }
+    }
+    a > b
+}
+
+priv fn arrow_merge_replay(mut tree: Vec<u64>, runs: [arrow.RecordBatch], cursors: [u64], p: u64, order: [SortKey])
+    fails { QueryError } {
+    let winner = p
+    let node = (tree.len() + p) / 2
+    while node != 0 && tree[node] != std.u64.MAX {
+        let challenger = tree[node]
+        if arrow_merge_cursor_gt(runs, cursors, winner, challenger, order)? {
+            tree[node] = winner
+            winner = challenger
+        }
+        node /= 2
+    }
+    tree[node] = winner
+}
+
+/// Merge pre-sorted Arrow RecordBatch runs using a stable loser tree and
+/// materialize the output via BloodyArrow's interleave_record_batch.
+/// Skips `skip` leading merged rows and emits at most `fetch` rows.
+pub fn merge_sorted_batches(schema: arrow.Schema, move runs: Vec<arrow.RecordBatch>,
+                            order: [SortKey], skip: u64, fetch: Option<u64>)
+    -> arrow.RecordBatch fails { QueryError } {
+    arrow_sort_validate_keys(schema, order)?
+    let non_empty: Vec<arrow.RecordBatch> = []
+    let total: u64 = 0
+    for run in move runs {
+        if run.schema() != schema { fail QueryError { message: "sorted run schema mismatch" } }
+        if run.num_rows() > 0 {
+            total += run.num_rows()
+            non_empty.push(move run)
+        }
+    }
+    if non_empty.is_empty() || fetch == .Some(0) || skip >= total {
+        return arrow.RecordBatch.new_empty(schema.clone()) catch {
+            e => fail QueryError { message: "cannot create empty merged batch: $e" }
+        }
+    }
+    let available = total - skip
+    let keep = std.num.min(available, fetch ?? available)
+    if non_empty.len() == 1 {
+        return non_empty[0].slice(skip, keep) catch {
+            e => fail QueryError { message: "cannot slice merged run: $e" }
+        }
+    }
+    if order.is_empty() {
+        let combined = bloodyarrow.concat_batches(schema, non_empty.view_of()) catch {
+            e => fail QueryError { message: "cannot concatenate batches: $e" }
+        }
+        return combined.slice(skip, keep) catch {
+            e => fail QueryError { message: "cannot slice concatenated batch: $e" }
+        }
+    }
+    let n = non_empty.len()
+    let cursors: Vec<u64> = Vec.filled(n, 0)
+    let tree: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    for p in 0..n {
+        arrow_merge_replay(mut tree, non_empty.view_of(), cursors.view_of(), p, order)?
+    }
+    let picks = Vec.with_capacity<(u64, u64)>(keep)
+    let emitted: u64 = 0
+    let target = skip + keep
+    while emitted < target {
+        let p = tree[0]
+        let row = cursors[p]
+        if emitted >= skip {
+            picks.push((p, row))
+        }
+        emitted += 1
+        if emitted == target { break }
+        cursors[p] = row + 1
+        arrow_merge_replay(mut tree, non_empty.view_of(), cursors.view_of(), p, order)?
+    }
+    bloodyarrow.interleave_record_batch(non_empty.view_of(), picks.view_of()) catch {
+        e => fail QueryError { message: "cannot interleave merged Arrow batches: $e" }
+    }
+}
+
+/// Concatenate a partition's batches via BloodyArrow concat_batches and sort them.
+/// When `limit` is present, applies bounded top-K per batch and merges runs so
+/// peak memory stays proportional to `batch_rows + limit`.
+pub fn sort_partition_batches(schema: arrow.Schema, move batches: Vec<arrow.RecordBatch>,
+                              order: [SortKey], limit: Option<u64>)
+    -> arrow.RecordBatch fails { QueryError } {
+    if batches.is_empty() || limit == .Some(0) {
+        return arrow.RecordBatch.new_empty(schema.clone()) catch {
+            e => fail QueryError { message: "cannot create empty partition batch: $e" }
+        }
+    }
+    if limit.is_some() && batches.len() > 1 {
+        let sorted_runs = Vec.with_capacity<arrow.RecordBatch>(batches.len())
+        for batch in move batches {
+            if batch.num_rows() == 0 { continue }
+            sorted_runs.push(sort_record_batch(batch, order, limit)?)
+        }
+        return merge_sorted_batches(schema, move sorted_runs, order, 0, limit)?
+    }
+    let combined = if batches.len() == 1 {
+        let single: Vec<arrow.RecordBatch> = move batches
+        std.mem.replace(mut single[0], arrow.RecordBatch.new_empty(schema.clone()) catch {
+            e => fail QueryError { message: "cannot allocate empty batch: $e" }
+        })
+    } else {
+        bloodyarrow.concat_batches(schema, batches.view_of()) catch {
+            e => fail QueryError { message: "cannot concatenate partition batches: $e" }
+        }
+    }
+    sort_record_batch(combined, order, limit)?
+}

@@ -1,13 +1,13 @@
 path	line	function	category	status	blood_path	blood_symbol
 src/codec/distributed_codec.rs	50	DistributedCodec::new_combined_with_user	production	unmapped	-	-
-src/codec/distributed_codec.rs	58	<DistributedCodec as PhysicalExtensionCodec>::try_decode	production	unmapped	-	-
+src/codec/distributed_codec.rs	58	<DistributedCodec as PhysicalExtensionCodec>::try_decode	production	adapted	src/distributed/execution_plans/network_exchange.blood	decode_exec_node_with_hook
 src/codec/distributed_codec.rs	74	<DistributedCodec as PhysicalExtensionCodec>::try_decode::parse_stage_proto	production	unmapped	-	-
-src/codec/distributed_codec.rs	325	<DistributedCodec as PhysicalExtensionCodec>::try_encode	production	unmapped	-	-
+src/codec/distributed_codec.rs	325	<DistributedCodec as PhysicalExtensionCodec>::try_encode	production	adapted	src/distributed/execution_plans/network_exchange.blood	encode_exec_node_with_hook
 src/codec/distributed_codec.rs	331	<DistributedCodec as PhysicalExtensionCodec>::try_encode::encode_stage_proto	production	unmapped	-	-
 src/codec/distributed_codec.rs	509	serialize_equivalence_group	production	unmapped	-	-
 src/codec/distributed_codec.rs	545	parse_equivalence_properties	production	unmapped	-	-
 src/codec/distributed_codec.rs	582	parse_task_count_annotation	production	adapted	src/distributed/events/task_count_hint.blood	parse_task_count_annotation
-src/codec/distributed_codec.rs	604	serialize_task_count_annotation	production	unmapped	-	-
+src/codec/distributed_codec.rs	604	serialize_task_count_annotation	production	adapted	src/distributed/execution_plans/network_exchange.blood	netex_put_task_ann
 src/codec/distributed_codec.rs	751	new_network_hash_shuffle_exec	production	unmapped	-	-
 src/codec/distributed_codec.rs	792	new_network_coalesce_tasks_exec	production	unmapped	-	-
 src/codec/distributed_codec.rs	830	new_network_broadcast_exec	production	unmapped	-	-
@@ -31,8 +31,8 @@ src/codec/distributed_codec.rs	1240	tests::test_roundtrip_network_boundaries_pre
 src/codec/distributed_codec.rs	1337	tests::test_roundtrip_salted_shuffle	test	unmapped	-	-
 src/codec/distributed_codec.rs	1375	tests::test_roundtrip_salted_shuffle_with_plan	test	unmapped	-	-
 src/codec/physical_plan.rs	24	new_proto_converter	production	unmapped	-	-
-src/codec/physical_plan.rs	28	encode_execution_plan	production	unmapped	-	-
-src/codec/physical_plan.rs	38	decode_execution_plan	production	unmapped	-	-
+src/codec/physical_plan.rs	28	encode_execution_plan	production	adapted	src/distributed/execution_plans/network_exchange.blood	encode_exec_node
+src/codec/physical_plan.rs	38	decode_execution_plan	production	adapted	src/distributed/execution_plans/network_exchange.blood	decode_exec_node
 src/codec/physical_plan.rs	48	roundtrip_pb	production	unmapped	-	-
 src/codec/physical_plan.rs	61	encode_physical_expr	production	unmapped	-	-
 src/codec/physical_plan.rs	70	decode_physical_expr	production	unmapped	-	-
@@ -69,15 +69,15 @@ src/common/recursion.rs	84	TreeNodeExt::apply_driver_path	trait	unmapped	-	-
 src/common/recursion.rs	94	TreeNodeExt::transform_down_with_dt_ctx	trait	unmapped	-	-
 src/common/recursion.rs	110	TreeNodeExt::transform_up_with_task_count	trait	unmapped	-	-
 src/common/recursion.rs	124	TreeNodeExt::transform_down_with_task_count	trait	unmapped	-	-
-src/common/recursion.rs	134	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_up_async	production	unmapped	-	-
+src/common/recursion.rs	134	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_up_async	production	adapted	src/distributed/common/recursion.blood	transform_exec_tree_up
 src/common/recursion.rs	139	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_up_async::transform_up_async_impl	production	unmapped	-	-
-src/common/recursion.rs	176	<Arc<dyn ExecutionPlan> as TreeNodeExt>::apply_with_dt_ctx	production	unmapped	-	-
+src/common/recursion.rs	176	<Arc<dyn ExecutionPlan> as TreeNodeExt>::apply_with_dt_ctx	production	ported	src/distributed/common/recursion.blood	apply_with_dt_ctx
 src/common/recursion.rs	181	<Arc<dyn ExecutionPlan> as TreeNodeExt>::apply_with_dt_ctx::recurse	production	unmapped	-	-
-src/common/recursion.rs	207	<Arc<dyn ExecutionPlan> as TreeNodeExt>::apply_driver_path	production	unmapped	-	-
+src/common/recursion.rs	207	<Arc<dyn ExecutionPlan> as TreeNodeExt>::apply_driver_path	production	ported	src/distributed/common/recursion.blood	apply_driver_path
 src/common/recursion.rs	211	<Arc<dyn ExecutionPlan> as TreeNodeExt>::apply_driver_path::recurse	production	unmapped	-	-
-src/common/recursion.rs	233	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_down_with_dt_ctx	production	unmapped	-	-
-src/common/recursion.rs	279	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_up_with_task_count	production	unmapped	-	-
-src/common/recursion.rs	306	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_down_with_task_count	production	unmapped	-	-
+src/common/recursion.rs	233	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_down_with_dt_ctx	production	ported	src/distributed/common/recursion.blood	transform_down_with_dt_ctx
+src/common/recursion.rs	279	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_up_with_task_count	production	ported	src/distributed/common/recursion.blood	transform_up_with_task_count
+src/common/recursion.rs	306	<Arc<dyn ExecutionPlan> as TreeNodeExt>::transform_down_with_task_count	production	ported	src/distributed/common/recursion.blood	transform_down_with_task_count
 src/common/recursion.rs	358	tests::transform_up_async_continue	test	unmapped	-	-
 src/common/recursion.rs	391	tests::transform_up_async_jump	test	unmapped	-	-
 src/common/recursion.rs	431	tests::transform_up_async_stop	test	unmapped	-	-
@@ -185,15 +185,15 @@ src/coordinator/distributed.rs	178	<DistributedExec as ExecutionPlan>::apply_exp
 src/coordinator/distributed.rs	185	<DistributedExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
 src/coordinator/distributed.rs	206	<DistributedExec as ExecutionPlan>::execute	production	unmapped	-	-
 src/coordinator/distributed.rs	284	<DistributedExec as ExecutionPlan>::metrics	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	88	DynamicFilterRegistry::new	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	100	DynamicFilterRegistry::record_update_received	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	105	DynamicFilterRegistry::register_task	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	192	DynamicFilterRegistry::register_sender	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	208	DynamicFilterRegistry::seal_stage	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	221	DynamicFilterRegistry::record_dynamic_filter_update	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	279	DynamicFilterRegistry::merge	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	347	DynamicFilterRegistry::dispatch	production	unmapped	-	-
-src/coordinator/dynamic_filter_registry.rs	393	merge_predicates	production	unmapped	-	-
+src/coordinator/dynamic_filter_registry.rs	88	DynamicFilterRegistry::new	production	adapted	src/distributed/coordinator/dynamic_filters.blood	dynamic_filter_registry_new
+src/coordinator/dynamic_filter_registry.rs	100	DynamicFilterRegistry::record_update_received	production	ported	src/distributed/coordinator/dynamic_filters.blood	dynamic_filter_record_update_received
+src/coordinator/dynamic_filter_registry.rs	105	DynamicFilterRegistry::register_task	production	adapted	src/distributed/coordinator/dynamic_filters.blood	dynamic_filter_register_task
+src/coordinator/dynamic_filter_registry.rs	192	DynamicFilterRegistry::register_sender	production	ported	src/distributed/coordinator/dynamic_filters.blood	dynamic_filter_register_sender
+src/coordinator/dynamic_filter_registry.rs	208	DynamicFilterRegistry::seal_stage	production	ported	src/distributed/coordinator/dynamic_filters.blood	dynamic_filter_seal_stage
+src/coordinator/dynamic_filter_registry.rs	221	DynamicFilterRegistry::record_dynamic_filter_update	production	adapted	src/distributed/coordinator/dynamic_filters.blood	dynamic_filter_record_update
+src/coordinator/dynamic_filter_registry.rs	279	DynamicFilterRegistry::merge	production	ported	src/distributed/coordinator/dynamic_filters.blood	dynamic_filter_merge
+src/coordinator/dynamic_filter_registry.rs	347	DynamicFilterRegistry::dispatch	production	adapted	src/distributed/coordinator/dynamic_filters.blood	dynamic_filter_dispatch
+src/coordinator/dynamic_filter_registry.rs	393	merge_predicates	production	adapted	src/distributed/coordinator/dynamic_filters.blood	merge_predicates
 src/coordinator/latency_metric.rs	20	<LatencyMetric as Drop>::drop	production	unmapped	-	-
 src/coordinator/latency_metric.rs	32	LatencyMetric::new	production	unmapped	-	-
 src/coordinator/latency_metric.rs	56	LatencyMetric::record	production	unmapped	-	-
@@ -332,7 +332,7 @@ src/distributed_planner/distributed_config.rs	116	DistributedConfig::from_sessio
 src/distributed_planner/distributed_config.rs	121	DistributedConfig::from_task_context	production	unmapped	-	-
 src/distributed_planner/distributed_config.rs	127	DistributedConfig::ensure_in_config	production	unmapped	-	-
 src/distributed_planner/distributed_query_planner.rs	62	<DistributedQueryPlanner as QueryPlanner>::create_physical_plan	production	unmapped	-	-
-src/distributed_planner/distributed_query_planner.rs	85	create_distributed_plan	production	unmapped	-	-
+src/distributed_planner/distributed_query_planner.rs	85	create_distributed_plan	production	adapted	src/distributed/distributed_planner/tree_planner.blood	create_distributed_plan_tree
 src/distributed_planner/distributed_query_planner.rs	175	create_distributed_exec	production	unmapped	-	-
 src/distributed_planner/distributed_query_planner.rs	218	tests::test_select_all	test	unmapped	-	-
 src/distributed_planner/distributed_query_planner.rs	240	tests::test_aggregation	test	unmapped	-	-
@@ -359,19 +359,19 @@ src/distributed_planner/distributed_query_planner.rs	889	tests::test_broadcast_d
 src/distributed_planner/distributed_query_planner.rs	944	tests::test_broadcast_union_children_isolator_plan	test	unmapped	-	-
 src/distributed_planner/distributed_query_planner.rs	1010	tests::test_broadcast_one_to_many_plan	test	unmapped	-	-
 src/distributed_planner/distributed_query_planner.rs	1044	tests::test_blacklisted_node_keeps_plan_single_node	test	unmapped	-	-
-src/distributed_planner/inject_network_boundaries.rs	146	inject_network_boundaries	production	unmapped	-	-
+src/distributed_planner/inject_network_boundaries.rs	146	inject_network_boundaries	production	ported	src/distributed/distributed_planner/tree_planner.blood	inject_network_boundaries_tree
 src/distributed_planner/inject_network_boundaries.rs	185	InjectNetworkBoundaryContext<'a>::max_tasks	production	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	192	InjectNetworkBoundaryContext<'a>::set_task_count	production	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	199	InjectNetworkBoundaryContext<'a>::plan_with_task_count	production	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	208	InjectNetworkBoundaryContext<'a>::task_count	production	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	219	InjectNetworkBoundaryContext<'a>::fetch_add_stage_id	production	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	226	plan_ptr_key	production	unmapped	-	-
-src/distributed_planner/inject_network_boundaries.rs	234	_inject_network_boundaries	production	partial	src/distributed/distributed_planner/inject_network_boundaries.blood	union_task_count
-src/distributed_planner/inject_network_boundaries.rs	480	InjectNetworkBoundaryContext<'_>::propagate_task_count_until_network_boundaries	production	partial	src/distributed/distributed_planner/inject_network_boundaries.blood	prepare_union
+src/distributed_planner/inject_network_boundaries.rs	234	_inject_network_boundaries	production	ported	src/distributed/distributed_planner/tree_planner.blood	treeplan_inject_rec
+src/distributed_planner/inject_network_boundaries.rs	480	InjectNetworkBoundaryContext<'_>::propagate_task_count_until_network_boundaries	production	ported	src/distributed/distributed_planner/tree_planner.blood	treeplan_propagate_task_count
 src/distributed_planner/inject_network_boundaries.rs	614	NetworkBoundaryBuilder::build	trait	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	630	<T as NetworkBoundaryBuilder>::build	production	unmapped	-	-
-src/distributed_planner/inject_network_boundaries.rs	680	<CardinalityBasedNetworkBoundaryBuilder as NetworkBoundaryBuilder>::build	production	unmapped	-	-
-src/distributed_planner/inject_network_boundaries.rs	699	<CardinalityBasedNetworkBoundaryBuilder as NetworkBoundaryBuilder>::build::calculate_scale_factor	production	unmapped	-	-
+src/distributed_planner/inject_network_boundaries.rs	680	<CardinalityBasedNetworkBoundaryBuilder as NetworkBoundaryBuilder>::build	production	adapted	src/distributed/distributed_planner/tree_planner.blood	treeplan_build_stage
+src/distributed_planner/inject_network_boundaries.rs	699	<CardinalityBasedNetworkBoundaryBuilder as NetworkBoundaryBuilder>::build::calculate_scale_factor	production	ported	src/distributed/distributed_planner/tree_planner.blood	treeplan_scale_factor
 src/distributed_planner/inject_network_boundaries.rs	773	tests::test_select_all	test	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	788	tests::test_aggregation	test	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	814	tests::test_left_join	test	unmapped	-	-
@@ -408,10 +408,10 @@ src/distributed_planner/inject_network_boundaries.rs	1633	tests::zero_leaf_desir
 src/distributed_planner/inject_network_boundaries.rs	1642	tests::broadcast_build_coalesce_max_desired_task_count_handler	test	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	1652	tests::annotate_test_plan	test	unmapped	-	-
 src/distributed_planner/inject_network_boundaries.rs	1679	tests::debug_annotated	test	unmapped	-	-
-src/distributed_planner/insert_broadcast.rs	118	insert_broadcast_execs	production	unmapped	-	-
-src/distributed_planner/insert_broadcast.rs	162	coalesced_broadcast	production	unmapped	-	-
-src/distributed_planner/insert_broadcast.rs	168	can_broadcast_left_input	production	unmapped	-	-
-src/distributed_planner/insert_broadcast.rs	181	is_left_broadcast_safe	production	unmapped	-	-
+src/distributed_planner/insert_broadcast.rs	118	insert_broadcast_execs	production	ported	src/distributed/distributed_planner/tree_planner.blood	insert_broadcast_execs_tree
+src/distributed_planner/insert_broadcast.rs	162	coalesced_broadcast	production	ported	src/distributed/distributed_planner/tree_planner.blood	treeplan_coalesced_broadcast
+src/distributed_planner/insert_broadcast.rs	168	can_broadcast_left_input	production	adapted	src/distributed/distributed_planner/tree_planner.blood	treeplan_can_broadcast_hash_join
+src/distributed_planner/insert_broadcast.rs	181	is_left_broadcast_safe	production	ported	src/distributed/distributed_planner/tree_planner.blood	is_left_broadcast_safe
 src/distributed_planner/insert_broadcast.rs	200	tests::test_insert_broadcast_with_existing_coalesce_build_child	test	unmapped	-	-
 src/distributed_planner/insert_broadcast.rs	236	tests::test_insert_broadcast_without_existing_coalesce_build_child	test	unmapped	-	-
 src/distributed_planner/insert_broadcast.rs	269	tests::test_no_broadcast_left_join	test	unmapped	-	-
@@ -435,7 +435,7 @@ src/distributed_planner/network_boundary.rs	27	NetworkBoundary::input_stage	trai
 src/distributed_planner/network_boundary.rs	33	NetworkBoundary::producer_head	trait	unmapped	-	-
 src/distributed_planner/network_boundary.rs	55	NetworkBoundaryExt::as_network_boundary	trait	unmapped	-	-
 src/distributed_planner/network_boundary.rs	57	NetworkBoundaryExt::is_network_boundary	trait-default	unmapped	-	-
-src/distributed_planner/network_boundary.rs	63	<dyn ExecutionPlan as NetworkBoundaryExt>::as_network_boundary	production	unmapped	-	-
+src/distributed_planner/network_boundary.rs	63	<dyn ExecutionPlan as NetworkBoundaryExt>::as_network_boundary	production	adapted	src/distributed/execution_plans/network_exchange.blood	ExecNode.is_network_boundary
 src/distributed_planner/network_boundary.rs	77	ProducerHead::ensure_decoded	production	unmapped	-	-
 src/distributed_planner/network_boundary.rs	92	ProducerHead::insert	production	unmapped	-	-
 src/distributed_planner/network_boundary.rs	122	ProducerHead::insert_sampler	production	unmapped	-	-
@@ -456,8 +456,8 @@ src/distributed_planner/partial_reduce_below_network_shuffles.rs	113	tests::grou
 src/distributed_planner/partial_reduce_below_network_shuffles.rs	143	tests::non_aggregation	test	unmapped	-	-
 src/distributed_planner/partial_reduce_below_network_shuffles.rs	153	tests::global_aggregation	test	unmapped	-	-
 src/distributed_planner/partial_reduce_below_network_shuffles.rs	163	tests::partial_reduce_disabled_by_default	test	unmapped	-	-
-src/distributed_planner/prepare_network_boundaries.rs	14	prepare_network_boundaries	production	unmapped	-	-
-src/distributed_planner/push_fetch_into_network_coalesce.rs	62	push_fetch_into_network_coalesce	production	partial	src/distributed/planner.blood	specialize_scan
+src/distributed_planner/prepare_network_boundaries.rs	14	prepare_network_boundaries	production	ported	src/distributed/distributed_planner/tree_planner.blood	prepare_network_boundaries_tree
+src/distributed_planner/push_fetch_into_network_coalesce.rs	62	push_fetch_into_network_coalesce	production	ported	src/distributed/distributed_planner/tree_planner.blood	push_fetch_into_network_coalesce_tree
 src/distributed_planner/push_fetch_into_network_coalesce.rs	97	fetch_required_from_child	production	adapted	src/distributed/distributed_planner/push_fetch_into_network_coalesce.blood	fetch_required_from_child
 src/distributed_planner/push_fetch_into_network_coalesce.rs	124	tests::fetch_pushed_into_network_coalesce_input_stage	test	unmapped	-	-
 src/distributed_planner/push_fetch_into_network_coalesce.rs	153	tests::global_limit_with_offset_pushes_skip_plus_fetch_into_network_coalesce_input_stage	test	unmapped	-	-
@@ -474,13 +474,13 @@ src/distributed_planner/statistics/complexity.rs	57	Complexity::multiply	product
 src/distributed_planner/statistics/complexity.rs	66	Complexity::cost	production	unmapped	-	-
 src/distributed_planner/statistics/complexity.rs	116	<Complexity as Debug>::fmt	production	unmapped	-	-
 src/distributed_planner/statistics/complexity.rs	117	<Complexity as Debug>::fmt::trim_parenthesis	production	unmapped	-	-
-src/distributed_planner/statistics/complexity_cpu.rs	32	complexity_cpu	production	unmapped	-	-
-src/distributed_planner/statistics/complexity_cpu.rs	347	expression_complexity	production	unmapped	-	-
-src/distributed_planner/statistics/complexity_cpu.rs	357	join_key_complexity	production	unmapped	-	-
-src/distributed_planner/statistics/complexity_cpu.rs	381	join_filter_complexity	production	unmapped	-	-
-src/distributed_planner/statistics/complexity_cpu.rs	392	remap_filter_columns	production	unmapped	-	-
-src/distributed_planner/statistics/complexity_cpu.rs	427	hash_or_comparison_key_complexity	production	unmapped	-	-
-src/distributed_planner/statistics/complexity_cpu.rs	439	_expression_complexity	production	unmapped	-	-
+src/distributed_planner/statistics/complexity_cpu.rs	32	complexity_cpu	production	ported	src/distributed/distributed_planner/complexity.blood	complexity_cpu
+src/distributed_planner/statistics/complexity_cpu.rs	347	expression_complexity	production	ported	src/distributed/distributed_planner/complexity.blood	expression_complexity
+src/distributed_planner/statistics/complexity_cpu.rs	357	join_key_complexity	production	ported	src/distributed/distributed_planner/complexity.blood	join_key_complexity
+src/distributed_planner/statistics/complexity_cpu.rs	381	join_filter_complexity	production	ported	src/distributed/distributed_planner/complexity.blood	join_filter_complexity
+src/distributed_planner/statistics/complexity_cpu.rs	392	remap_filter_columns	production	ported	src/distributed/distributed_planner/complexity.blood	remap_filter_columns
+src/distributed_planner/statistics/complexity_cpu.rs	427	hash_or_comparison_key_complexity	production	ported	src/distributed/distributed_planner/complexity.blood	hash_or_comparison_key_complexity
+src/distributed_planner/statistics/complexity_cpu.rs	439	_expression_complexity	production	ported	src/distributed/distributed_planner/complexity.blood	cplx_expression_complexity
 src/distributed_planner/statistics/complexity_cpu.rs	529	tests::data_source_exec	test	unmapped	-	-
 src/distributed_planner/statistics/complexity_cpu.rs	539	tests::filter_exec	test	unmapped	-	-
 src/distributed_planner/statistics/complexity_cpu.rs	552	tests::projection_exec	test	unmapped	-	-
@@ -679,14 +679,14 @@ src/execution_plans/benchmarks/transport_bench.rs	247	<TransportBench as Display
 src/execution_plans/benchmarks/transport_bench.rs	261	TransportFixture::run	bench	unmapped	-	-
 src/execution_plans/benchmarks/transport_bench.rs	326	PreparedTransportWorkers::register_plans	bench	unmapped	-	-
 src/execution_plans/benchmarks/transport_bench.rs	349	tests::smoke	test	unmapped	-	-
-src/execution_plans/broadcast.rs	94	BroadcastExec::new	production	unmapped	-	-
-src/execution_plans/broadcast.rs	113	BroadcastExec::input_partition_count	production	unmapped	-	-
-src/execution_plans/broadcast.rs	117	BroadcastExec::consumer_task_count	production	unmapped	-	-
-src/execution_plans/broadcast.rs	121	BroadcastExec::input	production	unmapped	-	-
+src/execution_plans/broadcast.rs	94	BroadcastExec::new	production	ported	src/distributed/execution_plans/network_exchange.blood	BroadcastExec.try_new
+src/execution_plans/broadcast.rs	113	BroadcastExec::input_partition_count	production	ported	src/distributed/execution_plans/network_exchange.blood	BroadcastExec.input_partition_count
+src/execution_plans/broadcast.rs	117	BroadcastExec::consumer_task_count	production	ported	src/distributed/execution_plans/network_exchange.blood	BroadcastExec.consumer_task_count
+src/execution_plans/broadcast.rs	121	BroadcastExec::input	production	ported	src/distributed/execution_plans/network_exchange.blood	BroadcastExec.input
 src/execution_plans/broadcast.rs	127	<BroadcastExec as Drop>::drop	production	unmapped	-	-
 src/execution_plans/broadcast.rs	139	<BroadcastExec as DisplayAs>::fmt_as	production	unmapped	-	-
 src/execution_plans/broadcast.rs	152	<BroadcastExec as ExecutionPlan>::name	production	unmapped	-	-
-src/execution_plans/broadcast.rs	156	<BroadcastExec as ExecutionPlan>::properties	production	unmapped	-	-
+src/execution_plans/broadcast.rs	156	<BroadcastExec as ExecutionPlan>::properties	production	ported	src/distributed/execution_plans/network_exchange.blood	BroadcastExec.properties
 src/execution_plans/broadcast.rs	160	<BroadcastExec as ExecutionPlan>::children	production	unmapped	-	-
 src/execution_plans/broadcast.rs	164	<BroadcastExec as ExecutionPlan>::apply_expressions	production	unmapped	-	-
 src/execution_plans/broadcast.rs	171	<BroadcastExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
@@ -786,37 +786,37 @@ src/execution_plans/metrics.rs	176	tests::metric_families_distinguish_value_vari
 src/execution_plans/metrics.rs	196	tests::compact_snapshot_does_not_reintroduce_raw_partition_metrics	test	unmapped	-	-
 src/execution_plans/metrics.rs	207	tests::counters	test	unmapped	-	-
 src/execution_plans/metrics.rs	220	tests::wrapper	test	unmapped	-	-
-src/execution_plans/network_broadcast.rs	128	NetworkBroadcastExec::from_stage	production	unmapped	-	-
-src/execution_plans/network_broadcast.rs	144	NetworkBroadcastExec::try_new	production	unmapped	-	-
-src/execution_plans/network_broadcast.rs	167	<NetworkBroadcastExec as NetworkBoundary>::with_input_stage	production	unmapped	-	-
-src/execution_plans/network_broadcast.rs	174	<NetworkBroadcastExec as NetworkBoundary>::input_stage	production	unmapped	-	-
-src/execution_plans/network_broadcast.rs	178	<NetworkBroadcastExec as NetworkBoundary>::producer_head	production	unmapped	-	-
+src/execution_plans/network_broadcast.rs	128	NetworkBroadcastExec::from_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkBroadcastExec.from_stage
+src/execution_plans/network_broadcast.rs	144	NetworkBroadcastExec::try_new	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkBroadcastExec.try_new
+src/execution_plans/network_broadcast.rs	167	<NetworkBroadcastExec as NetworkBoundary>::with_input_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkBroadcastExec.with_input_stage
+src/execution_plans/network_broadcast.rs	174	<NetworkBroadcastExec as NetworkBoundary>::input_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkBroadcastExec.input_stage
+src/execution_plans/network_broadcast.rs	178	<NetworkBroadcastExec as NetworkBoundary>::producer_head	production	adapted	src/distributed/execution_plans/network_exchange.blood	NetworkBroadcastExec.scale_producer_broadcast
 src/execution_plans/network_broadcast.rs	187	<NetworkBroadcastExec as DisplayAs>::fmt_as	production	unmapped	-	-
 src/execution_plans/network_broadcast.rs	205	<NetworkBroadcastExec as ExecutionPlan>::name	production	unmapped	-	-
-src/execution_plans/network_broadcast.rs	209	<NetworkBroadcastExec as ExecutionPlan>::properties	production	unmapped	-	-
+src/execution_plans/network_broadcast.rs	209	<NetworkBroadcastExec as ExecutionPlan>::properties	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkBroadcastExec.properties
 src/execution_plans/network_broadcast.rs	213	<NetworkBroadcastExec as ExecutionPlan>::children	production	unmapped	-	-
 src/execution_plans/network_broadcast.rs	220	<NetworkBroadcastExec as ExecutionPlan>::apply_expressions	production	unmapped	-	-
 src/execution_plans/network_broadcast.rs	227	<NetworkBroadcastExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
 src/execution_plans/network_broadcast.rs	245	<NetworkBroadcastExec as ExecutionPlan>::execute	production	unmapped	-	-
 src/execution_plans/network_broadcast.rs	277	<NetworkBroadcastExec as ExecutionPlan>::metrics	production	unmapped	-	-
 src/execution_plans/network_broadcast.rs	281	<NetworkBroadcastExec as ExecutionPlan>::statistics_from_inputs	production	unmapped	-	-
-src/execution_plans/network_coalesce.rs	87	NetworkCoalesceExec::try_from_stage	production	unmapped	-	-
-src/execution_plans/network_coalesce.rs	119	NetworkCoalesceExec::try_new	production	unmapped	-	-
-src/execution_plans/network_coalesce.rs	145	NetworkCoalesceExec::with_fetch_on_input_stage	production	unmapped	-	-
-src/execution_plans/network_coalesce.rs	168	apply_fetch_through_projection	production	unmapped	-	-
-src/execution_plans/network_coalesce.rs	196	<NetworkCoalesceExec as NetworkBoundary>::input_stage	production	unmapped	-	-
-src/execution_plans/network_coalesce.rs	200	<NetworkCoalesceExec as NetworkBoundary>::with_input_stage	production	unmapped	-	-
+src/execution_plans/network_coalesce.rs	87	NetworkCoalesceExec::try_from_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkCoalesceExec.try_from_stage
+src/execution_plans/network_coalesce.rs	119	NetworkCoalesceExec::try_new	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkCoalesceExec.try_new
+src/execution_plans/network_coalesce.rs	145	NetworkCoalesceExec::with_fetch_on_input_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkCoalesceExec.with_fetch
+src/execution_plans/network_coalesce.rs	168	apply_fetch_through_projection	production	ported	src/distributed/execution_plans/network_exchange.blood	netex_apply_fetch_through_projection
+src/execution_plans/network_coalesce.rs	196	<NetworkCoalesceExec as NetworkBoundary>::input_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkCoalesceExec.input_stage
+src/execution_plans/network_coalesce.rs	200	<NetworkCoalesceExec as NetworkBoundary>::with_input_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkCoalesceExec.with_input_stage
 src/execution_plans/network_coalesce.rs	210	<NetworkCoalesceExec as NetworkBoundary>::producer_head	production	unmapped	-	-
 src/execution_plans/network_coalesce.rs	216	<NetworkCoalesceExec as DisplayAs>::fmt_as	production	unmapped	-	-
 src/execution_plans/network_coalesce.rs	228	<NetworkCoalesceExec as ExecutionPlan>::name	production	unmapped	-	-
-src/execution_plans/network_coalesce.rs	232	<NetworkCoalesceExec as ExecutionPlan>::properties	production	unmapped	-	-
+src/execution_plans/network_coalesce.rs	232	<NetworkCoalesceExec as ExecutionPlan>::properties	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkCoalesceExec.properties
 src/execution_plans/network_coalesce.rs	236	<NetworkCoalesceExec as ExecutionPlan>::children	production	unmapped	-	-
 src/execution_plans/network_coalesce.rs	243	<NetworkCoalesceExec as ExecutionPlan>::apply_expressions	production	unmapped	-	-
 src/execution_plans/network_coalesce.rs	250	<NetworkCoalesceExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
 src/execution_plans/network_coalesce.rs	268	<NetworkCoalesceExec as ExecutionPlan>::execute	production	unmapped	-	-
 src/execution_plans/network_coalesce.rs	345	<NetworkCoalesceExec as ExecutionPlan>::metrics	production	unmapped	-	-
 src/execution_plans/network_coalesce.rs	349	<NetworkCoalesceExec as ExecutionPlan>::statistics_from_inputs	production	unmapped	-	-
-src/execution_plans/network_coalesce.rs	377	task_group	production	unmapped	-	-
+src/execution_plans/network_coalesce.rs	377	task_group	production	ported	src/distributed/execution_plans/network_exchange.blood	coalesce_task_group
 src/execution_plans/network_coalesce.rs	416	tests::expected_groups	test	unmapped	-	-
 src/execution_plans/network_coalesce.rs	433	tests::assert_case	test	unmapped	-	-
 src/execution_plans/network_coalesce.rs	517	tests::validates_partition_coverage_one_to_many	test	unmapped	-	-
@@ -824,55 +824,55 @@ src/execution_plans/network_coalesce.rs	526	tests::validates_partition_coverage_
 src/execution_plans/network_coalesce.rs	535	tests::validates_partition_coverage_many_to_fewer	test	unmapped	-	-
 src/execution_plans/network_coalesce.rs	544	tests::validates_partition_coverage_fewer_to_many	test	unmapped	-	-
 src/execution_plans/network_shuffle.rs	142	NetworkShuffleExec::compute_properties	production	unmapped	-	-
-src/execution_plans/network_shuffle.rs	160	NetworkShuffleExec::from_stage	production	unmapped	-	-
-src/execution_plans/network_shuffle.rs	180	NetworkShuffleExec::to_two_phase_salted	production	unmapped	-	-
-src/execution_plans/network_shuffle.rs	201	NetworkShuffleExec::try_new	production	unmapped	-	-
-src/execution_plans/network_shuffle.rs	227	<NetworkShuffleExec as NetworkBoundary>::input_stage	production	unmapped	-	-
-src/execution_plans/network_shuffle.rs	231	<NetworkShuffleExec as NetworkBoundary>::with_input_stage	production	unmapped	-	-
-src/execution_plans/network_shuffle.rs	240	<NetworkShuffleExec as NetworkBoundary>::producer_head	production	unmapped	-	-
+src/execution_plans/network_shuffle.rs	160	NetworkShuffleExec::from_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkShuffleExec.from_stage
+src/execution_plans/network_shuffle.rs	180	NetworkShuffleExec::to_two_phase_salted	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkShuffleExec.to_two_phase_salted
+src/execution_plans/network_shuffle.rs	201	NetworkShuffleExec::try_new	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkShuffleExec.try_new
+src/execution_plans/network_shuffle.rs	227	<NetworkShuffleExec as NetworkBoundary>::input_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkShuffleExec.input_stage
+src/execution_plans/network_shuffle.rs	231	<NetworkShuffleExec as NetworkBoundary>::with_input_stage	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkShuffleExec.with_input_stage
+src/execution_plans/network_shuffle.rs	240	<NetworkShuffleExec as NetworkBoundary>::producer_head	production	adapted	src/distributed/execution_plans/network_exchange.blood	NetworkShuffleExec.scale_producer_partitions
 src/execution_plans/network_shuffle.rs	257	<NetworkShuffleExec as DisplayAs>::fmt_as	production	unmapped	-	-
 src/execution_plans/network_shuffle.rs	277	<NetworkShuffleExec as ExecutionPlan>::name	production	unmapped	-	-
-src/execution_plans/network_shuffle.rs	281	<NetworkShuffleExec as ExecutionPlan>::properties	production	unmapped	-	-
+src/execution_plans/network_shuffle.rs	281	<NetworkShuffleExec as ExecutionPlan>::properties	production	ported	src/distributed/execution_plans/network_exchange.blood	NetworkShuffleExec.properties
 src/execution_plans/network_shuffle.rs	285	<NetworkShuffleExec as ExecutionPlan>::children	production	unmapped	-	-
 src/execution_plans/network_shuffle.rs	292	<NetworkShuffleExec as ExecutionPlan>::apply_expressions	production	unmapped	-	-
 src/execution_plans/network_shuffle.rs	299	<NetworkShuffleExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
 src/execution_plans/network_shuffle.rs	317	<NetworkShuffleExec as ExecutionPlan>::execute	production	unmapped	-	-
 src/execution_plans/network_shuffle.rs	405	<NetworkShuffleExec as ExecutionPlan>::metrics	production	unmapped	-	-
 src/execution_plans/network_shuffle.rs	409	<NetworkShuffleExec as ExecutionPlan>::statistics_from_inputs	production	unmapped	-	-
-src/execution_plans/sampler.rs	76	SamplerExecMetrics::new	production	unmapped	-	-
-src/execution_plans/sampler.rs	115	SamplerGate::take_receivers	production	unmapped	-	-
-src/execution_plans/sampler.rs	120	SamplerGate::kick_off	production	unmapped	-	-
-src/execution_plans/sampler.rs	128	SamplerExec::new	production	unmapped	-	-
-src/execution_plans/sampler.rs	164	SamplerExec::gate_for_first_sampler	production	unmapped	-	-
-src/execution_plans/sampler.rs	212	<PartitionSampler as Debug>::fmt	production	unmapped	-	-
-src/execution_plans/sampler.rs	218	PartitionSampler::start_stream	production	unmapped	-	-
-src/execution_plans/sampler.rs	249	PartitionSampler::spawn_sampler	production	unmapped	-	-
-src/execution_plans/sampler.rs	355	LoadInfoDropHandler::report	production	unmapped	-	-
-src/execution_plans/sampler.rs	366	LoadInfoDropHandler::set_per_col_bytes_ready	production	unmapped	-	-
-src/execution_plans/sampler.rs	371	LoadInfoDropHandler::set_rows_ready	production	unmapped	-	-
-src/execution_plans/sampler.rs	375	LoadInfoDropHandler::set_per_col_ndv	production	unmapped	-	-
-src/execution_plans/sampler.rs	379	LoadInfoDropHandler::set_per_col_null_pct	production	unmapped	-	-
-src/execution_plans/sampler.rs	383	LoadInfoDropHandler::set_rows_pulled_from_leaf	production	unmapped	-	-
-src/execution_plans/sampler.rs	411	<LoadInfoDropHandler as Drop>::drop	production	unmapped	-	-
-src/execution_plans/sampler.rs	423	zero_load_info	production	unmapped	-	-
-src/execution_plans/sampler.rs	445	RecordBatchPeek::reserve	production	unmapped	-	-
-src/execution_plans/sampler.rs	449	RecordBatchPeek::push	production	unmapped	-	-
-src/execution_plans/sampler.rs	460	RecordBatchPeek::per_col_bytes_ready	production	unmapped	-	-
-src/execution_plans/sampler.rs	470	RecordBatchPeek::rows_ready	production	unmapped	-	-
-src/execution_plans/sampler.rs	474	RecordBatchPeek::per_col_ndv	production	unmapped	-	-
-src/execution_plans/sampler.rs	521	RecordBatchPeek::per_col_null_pct	production	unmapped	-	-
-src/execution_plans/sampler.rs	542	<RecordBatchPeek as Stream>::poll_next	production	unmapped	-	-
-src/execution_plans/sampler.rs	552	<RecordBatchPeek as Stream>::size_hint	production	unmapped	-	-
-src/execution_plans/sampler.rs	557	column_size	production	unmapped	-	-
-src/execution_plans/sampler.rs	561	record_batch_size	production	unmapped	-	-
-src/execution_plans/sampler.rs	566	<SamplerExec as DisplayAs>::fmt_as	production	unmapped	-	-
-src/execution_plans/sampler.rs	576	<SamplerExec as ExecutionPlan>::name	production	unmapped	-	-
-src/execution_plans/sampler.rs	580	<SamplerExec as ExecutionPlan>::properties	production	unmapped	-	-
-src/execution_plans/sampler.rs	584	<SamplerExec as ExecutionPlan>::children	production	unmapped	-	-
-src/execution_plans/sampler.rs	588	<SamplerExec as ExecutionPlan>::apply_expressions	production	unmapped	-	-
-src/execution_plans/sampler.rs	595	<SamplerExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
-src/execution_plans/sampler.rs	602	<SamplerExec as ExecutionPlan>::execute	production	unmapped	-	-
-src/execution_plans/sampler.rs	617	<SamplerExec as ExecutionPlan>::metrics	production	unmapped	-	-
+src/execution_plans/sampler.rs	76	SamplerExecMetrics::new	production	adapted	src/distributed/execution_plans/sampler.blood	sampler_exec_metrics_new
+src/execution_plans/sampler.rs	115	SamplerGate::take_receivers	production	ported	src/distributed/execution_plans/sampler.blood	sampler_gate_take_receivers
+src/execution_plans/sampler.rs	120	SamplerGate::kick_off	production	adapted	src/distributed/execution_plans/sampler.blood	sampler_gate_kick_off
+src/execution_plans/sampler.rs	128	SamplerExec::new	production	adapted	src/distributed/execution_plans/sampler.blood	sampler_exec_new
+src/execution_plans/sampler.rs	164	SamplerExec::gate_for_first_sampler	production	adapted	src/distributed/execution_plans/sampler.blood	sampler_exec_gate_for_first_sampler
+src/execution_plans/sampler.rs	212	<PartitionSampler as Debug>::fmt	production	ported	src/distributed/execution_plans/sampler.blood	partition_sampler_fmt
+src/execution_plans/sampler.rs	218	PartitionSampler::start_stream	production	adapted	src/distributed/execution_plans/sampler.blood	partition_sampler_start_stream
+src/execution_plans/sampler.rs	249	PartitionSampler::spawn_sampler	production	adapted	src/distributed/execution_plans/sampler.blood	partition_sampler_spawn_sampler
+src/execution_plans/sampler.rs	355	LoadInfoDropHandler::report	production	ported	src/distributed/execution_plans/sampler.blood	load_info_handler_report
+src/execution_plans/sampler.rs	366	LoadInfoDropHandler::set_per_col_bytes_ready	production	ported	src/distributed/execution_plans/sampler.blood	load_info_handler_set_per_col_bytes_ready
+src/execution_plans/sampler.rs	371	LoadInfoDropHandler::set_rows_ready	production	ported	src/distributed/execution_plans/sampler.blood	load_info_handler_set_rows_ready
+src/execution_plans/sampler.rs	375	LoadInfoDropHandler::set_per_col_ndv	production	ported	src/distributed/execution_plans/sampler.blood	load_info_handler_set_per_col_ndv
+src/execution_plans/sampler.rs	379	LoadInfoDropHandler::set_per_col_null_pct	production	ported	src/distributed/execution_plans/sampler.blood	load_info_handler_set_per_col_null_pct
+src/execution_plans/sampler.rs	383	LoadInfoDropHandler::set_rows_pulled_from_leaf	production	adapted	src/distributed/execution_plans/sampler.blood	load_info_handler_set_rows_pulled_from_leaf
+src/execution_plans/sampler.rs	411	<LoadInfoDropHandler as Drop>::drop	production	adapted	src/distributed/execution_plans/sampler.blood	load_info_handler_finish
+src/execution_plans/sampler.rs	423	zero_load_info	production	ported	src/distributed/execution_plans/sampler.blood	zero_load_info
+src/execution_plans/sampler.rs	445	RecordBatchPeek::reserve	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_peek_reserve
+src/execution_plans/sampler.rs	449	RecordBatchPeek::push	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_peek_push
+src/execution_plans/sampler.rs	460	RecordBatchPeek::per_col_bytes_ready	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_peek_per_col_bytes_ready
+src/execution_plans/sampler.rs	470	RecordBatchPeek::rows_ready	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_peek_rows_ready
+src/execution_plans/sampler.rs	474	RecordBatchPeek::per_col_ndv	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_peek_per_col_ndv
+src/execution_plans/sampler.rs	521	RecordBatchPeek::per_col_null_pct	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_peek_per_col_null_pct
+src/execution_plans/sampler.rs	542	<RecordBatchPeek as Stream>::poll_next	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_peek_poll_next
+src/execution_plans/sampler.rs	552	<RecordBatchPeek as Stream>::size_hint	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_peek_size_hint
+src/execution_plans/sampler.rs	557	column_size	production	ported	src/distributed/execution_plans/sampler.blood	column_size
+src/execution_plans/sampler.rs	561	record_batch_size	production	ported	src/distributed/execution_plans/sampler.blood	record_batch_size
+src/execution_plans/sampler.rs	566	<SamplerExec as DisplayAs>::fmt_as	production	ported	src/distributed/execution_plans/sampler.blood	sampler_exec_fmt_as
+src/execution_plans/sampler.rs	576	<SamplerExec as ExecutionPlan>::name	production	ported	src/distributed/execution_plans/sampler.blood	sampler_exec_name
+src/execution_plans/sampler.rs	580	<SamplerExec as ExecutionPlan>::properties	production	ported	src/distributed/execution_plans/sampler.blood	sampler_exec_properties
+src/execution_plans/sampler.rs	584	<SamplerExec as ExecutionPlan>::children	production	adapted	src/distributed/execution_plans/sampler.blood	sampler_exec_children
+src/execution_plans/sampler.rs	588	<SamplerExec as ExecutionPlan>::apply_expressions	production	ported	src/distributed/execution_plans/sampler.blood	sampler_exec_apply_expressions
+src/execution_plans/sampler.rs	595	<SamplerExec as ExecutionPlan>::with_new_children	production	adapted	src/distributed/execution_plans/sampler.blood	sampler_exec_with_new_children
+src/execution_plans/sampler.rs	602	<SamplerExec as ExecutionPlan>::execute	production	adapted	src/distributed/execution_plans/sampler.blood	sampler_exec_execute
+src/execution_plans/sampler.rs	617	<SamplerExec as ExecutionPlan>::metrics	production	ported	src/distributed/execution_plans/sampler.blood	sampler_exec_metrics
 src/explain_analyze.rs	33	DistributedAnalyzeExec::new	production	unmapped	-	-
 src/explain_analyze.rs	43	<DistributedAnalyzeExec as DisplayAs>::fmt_as	production	unmapped	-	-
 src/explain_analyze.rs	49	<DistributedAnalyzeExec as ExecutionPlan>::name	production	unmapped	-	-
@@ -883,22 +883,22 @@ src/explain_analyze.rs	68	<DistributedAnalyzeExec as ExecutionPlan>::required_in
 src/explain_analyze.rs	72	<DistributedAnalyzeExec as ExecutionPlan>::with_new_children	production	unmapped	-	-
 src/explain_analyze.rs	83	<DistributedAnalyzeExec as ExecutionPlan>::execute	production	partial	src/distributed/explain_analyze.blood	PhysicalPlan.execute_analyze
 src/explain_analyze.rs	122	create_output_batch	production	unmapped	-	-
-src/metrics/aggregate_by_name.rs	10	aggregate_by_name	production	unmapped	-	-
+src/metrics/aggregate_by_name.rs	10	aggregate_by_name	production	ported	src/distributed/metrics/rewriter.blood	aggregate_metrics_by_name
 src/metrics/aggregate_by_name.rs	46	tests::keeps_only_labels_shared_by_all_instances	test	unmapped	-	-
 src/metrics/aggregate_by_name.rs	69	tests::drops_labels_missing_from_some_instances	test	unmapped	-	-
 src/metrics/aggregate_by_name.rs	81	tests::output_rows	test	unmapped	-	-
 src/metrics/bytes_metric.rs	18	BytesMetricExt::bytes_counter	trait	unmapped	-	-
 src/metrics/bytes_metric.rs	22	<MetricBuilder<'_> as BytesMetricExt>::bytes_counter	production	unmapped	-	-
-src/metrics/bytes_metric.rs	46	<BytesCounterMetric as Default>::default	production	unmapped	-	-
-src/metrics/bytes_metric.rs	54	BytesCounterMetric::new_metric	production	unmapped	-	-
-src/metrics/bytes_metric.rs	64	BytesCounterMetric::from_value	production	unmapped	-	-
-src/metrics/bytes_metric.rs	70	BytesCounterMetric::value	production	unmapped	-	-
-src/metrics/bytes_metric.rs	74	BytesCounterMetric::add_bytes	production	unmapped	-	-
-src/metrics/bytes_metric.rs	80	<BytesCounterMetric as Display>::fmt	production	unmapped	-	-
-src/metrics/bytes_metric.rs	86	<BytesCounterMetric as CustomMetricValue>::new_empty	production	unmapped	-	-
-src/metrics/bytes_metric.rs	90	<BytesCounterMetric as CustomMetricValue>::aggregate	production	unmapped	-	-
+src/metrics/bytes_metric.rs	46	<BytesCounterMetric as Default>::default	production	ported	src/distributed/metrics/custom.blood	BytesCounterMetric.default
+src/metrics/bytes_metric.rs	54	BytesCounterMetric::new_metric	production	adapted	src/distributed/metrics/custom.blood	NamedDistributedMetric.bytes
+src/metrics/bytes_metric.rs	64	BytesCounterMetric::from_value	production	ported	src/distributed/metrics/custom.blood	BytesCounterMetric.from_value
+src/metrics/bytes_metric.rs	70	BytesCounterMetric::value	production	ported	src/distributed/metrics/custom.blood	BytesCounterMetric.value
+src/metrics/bytes_metric.rs	74	BytesCounterMetric::add_bytes	production	ported	src/distributed/metrics/custom.blood	BytesCounterMetric.add_bytes
+src/metrics/bytes_metric.rs	80	<BytesCounterMetric as Display>::fmt	production	ported	src/distributed/metrics/custom.blood	BytesCounterMetric.display
+src/metrics/bytes_metric.rs	86	<BytesCounterMetric as CustomMetricValue>::new_empty	production	ported	src/distributed/metrics/custom.blood	BytesCounterMetric.new_empty
+src/metrics/bytes_metric.rs	90	<BytesCounterMetric as CustomMetricValue>::aggregate	production	ported	src/distributed/metrics/custom.blood	BytesCounterMetric.aggregate
 src/metrics/bytes_metric.rs	97	<BytesCounterMetric as CustomMetricValue>::as_any	production	unmapped	-	-
-src/metrics/bytes_metric.rs	101	<BytesCounterMetric as CustomMetricValue>::as_usize	production	unmapped	-	-
+src/metrics/bytes_metric.rs	101	<BytesCounterMetric as CustomMetricValue>::as_usize	production	adapted	src/distributed/metrics/custom.blood	DistributedMetricValue.as_u64
 src/metrics/bytes_metric.rs	105	<BytesCounterMetric as CustomMetricValue>::is_eq	production	unmapped	-	-
 src/metrics/bytes_metric.rs	118	tests::default_is_zero_and_add_accumulates	test	unmapped	-	-
 src/metrics/bytes_metric.rs	127	tests::from_value_constructs_correctly	test	unmapped	-	-
@@ -920,52 +920,52 @@ src/metrics/latency_metric.rs	65	<MetricBuilder<'_> as LatencyMetricExt>::p50_la
 src/metrics/latency_metric.rs	74	<MetricBuilder<'_> as LatencyMetricExt>::p75_latency	production	unmapped	-	-
 src/metrics/latency_metric.rs	83	<MetricBuilder<'_> as LatencyMetricExt>::p95_latency	production	unmapped	-	-
 src/metrics/latency_metric.rs	92	<MetricBuilder<'_> as LatencyMetricExt>::p99_latency	production	unmapped	-	-
-src/metrics/latency_metric.rs	108	<MinLatencyMetric as Default>::default	production	unmapped	-	-
-src/metrics/latency_metric.rs	116	MinLatencyMetric::from_nanos	production	unmapped	-	-
-src/metrics/latency_metric.rs	122	MinLatencyMetric::value	production	unmapped	-	-
+src/metrics/latency_metric.rs	108	<MinLatencyMetric as Default>::default	production	ported	src/distributed/metrics/custom.blood	MinLatencyMetric.default
+src/metrics/latency_metric.rs	116	MinLatencyMetric::from_nanos	production	ported	src/distributed/metrics/custom.blood	MinLatencyMetric.from_nanos
+src/metrics/latency_metric.rs	122	MinLatencyMetric::value	production	ported	src/distributed/metrics/custom.blood	MinLatencyMetric.value
 src/metrics/latency_metric.rs	126	MinLatencyMetric::add_elapsed	production	unmapped	-	-
-src/metrics/latency_metric.rs	130	MinLatencyMetric::add_duration	production	unmapped	-	-
-src/metrics/latency_metric.rs	135	MinLatencyMetric::add_nanos	production	unmapped	-	-
-src/metrics/latency_metric.rs	141	<MinLatencyMetric as Display>::fmt	production	unmapped	-	-
-src/metrics/latency_metric.rs	150	<MinLatencyMetric as CustomMetricValue>::new_empty	production	unmapped	-	-
-src/metrics/latency_metric.rs	154	<MinLatencyMetric as CustomMetricValue>::aggregate	production	unmapped	-	-
+src/metrics/latency_metric.rs	130	MinLatencyMetric::add_duration	production	ported	src/distributed/metrics/custom.blood	MinLatencyMetric.add_duration_ns
+src/metrics/latency_metric.rs	135	MinLatencyMetric::add_nanos	production	ported	src/distributed/metrics/custom.blood	MinLatencyMetric.add_nanos
+src/metrics/latency_metric.rs	141	<MinLatencyMetric as Display>::fmt	production	ported	src/distributed/metrics/custom.blood	MinLatencyMetric.display
+src/metrics/latency_metric.rs	150	<MinLatencyMetric as CustomMetricValue>::new_empty	production	ported	src/distributed/metrics/custom.blood	MinLatencyMetric.new_empty
+src/metrics/latency_metric.rs	154	<MinLatencyMetric as CustomMetricValue>::aggregate	production	ported	src/distributed/metrics/custom.blood	MinLatencyMetric.aggregate
 src/metrics/latency_metric.rs	161	<MinLatencyMetric as CustomMetricValue>::as_any	production	unmapped	-	-
-src/metrics/latency_metric.rs	165	<MinLatencyMetric as CustomMetricValue>::as_usize	production	unmapped	-	-
+src/metrics/latency_metric.rs	165	<MinLatencyMetric as CustomMetricValue>::as_usize	production	adapted	src/distributed/metrics/custom.blood	DistributedMetricValue.as_u64
 src/metrics/latency_metric.rs	169	<MinLatencyMetric as CustomMetricValue>::is_eq	production	unmapped	-	-
-src/metrics/latency_metric.rs	183	MaxLatencyMetric::from_nanos	production	unmapped	-	-
-src/metrics/latency_metric.rs	189	MaxLatencyMetric::value	production	unmapped	-	-
+src/metrics/latency_metric.rs	183	MaxLatencyMetric::from_nanos	production	ported	src/distributed/metrics/custom.blood	MaxLatencyMetric.from_nanos
+src/metrics/latency_metric.rs	189	MaxLatencyMetric::value	production	ported	src/distributed/metrics/custom.blood	MaxLatencyMetric.value
 src/metrics/latency_metric.rs	193	MaxLatencyMetric::add_elapsed	production	unmapped	-	-
-src/metrics/latency_metric.rs	197	MaxLatencyMetric::add_duration	production	unmapped	-	-
-src/metrics/latency_metric.rs	202	MaxLatencyMetric::add_nanos	production	unmapped	-	-
-src/metrics/latency_metric.rs	208	<MaxLatencyMetric as Display>::fmt	production	unmapped	-	-
-src/metrics/latency_metric.rs	214	<MaxLatencyMetric as CustomMetricValue>::new_empty	production	unmapped	-	-
-src/metrics/latency_metric.rs	218	<MaxLatencyMetric as CustomMetricValue>::aggregate	production	unmapped	-	-
+src/metrics/latency_metric.rs	197	MaxLatencyMetric::add_duration	production	ported	src/distributed/metrics/custom.blood	MaxLatencyMetric.add_duration_ns
+src/metrics/latency_metric.rs	202	MaxLatencyMetric::add_nanos	production	ported	src/distributed/metrics/custom.blood	MaxLatencyMetric.add_nanos
+src/metrics/latency_metric.rs	208	<MaxLatencyMetric as Display>::fmt	production	ported	src/distributed/metrics/custom.blood	MaxLatencyMetric.display
+src/metrics/latency_metric.rs	214	<MaxLatencyMetric as CustomMetricValue>::new_empty	production	ported	src/distributed/metrics/custom.blood	MaxLatencyMetric.new_empty
+src/metrics/latency_metric.rs	218	<MaxLatencyMetric as CustomMetricValue>::aggregate	production	ported	src/distributed/metrics/custom.blood	MaxLatencyMetric.aggregate
 src/metrics/latency_metric.rs	225	<MaxLatencyMetric as CustomMetricValue>::as_any	production	unmapped	-	-
-src/metrics/latency_metric.rs	229	<MaxLatencyMetric as CustomMetricValue>::as_usize	production	unmapped	-	-
+src/metrics/latency_metric.rs	229	<MaxLatencyMetric as CustomMetricValue>::as_usize	production	adapted	src/distributed/metrics/custom.blood	DistributedMetricValue.as_u64
 src/metrics/latency_metric.rs	233	<MaxLatencyMetric as CustomMetricValue>::is_eq	production	unmapped	-	-
-src/metrics/latency_metric.rs	248	AvgLatencyMetric::from_raw	production	unmapped	-	-
-src/metrics/latency_metric.rs	255	AvgLatencyMetric::value	production	unmapped	-	-
-src/metrics/latency_metric.rs	259	AvgLatencyMetric::nanos_sum	production	unmapped	-	-
-src/metrics/latency_metric.rs	263	AvgLatencyMetric::count	production	unmapped	-	-
+src/metrics/latency_metric.rs	248	AvgLatencyMetric::from_raw	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.from_raw
+src/metrics/latency_metric.rs	255	AvgLatencyMetric::value	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.value
+src/metrics/latency_metric.rs	259	AvgLatencyMetric::nanos_sum	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.nanos_sum
+src/metrics/latency_metric.rs	263	AvgLatencyMetric::count	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.count
 src/metrics/latency_metric.rs	267	AvgLatencyMetric::add_elapsed	production	unmapped	-	-
-src/metrics/latency_metric.rs	271	AvgLatencyMetric::add_duration	production	unmapped	-	-
-src/metrics/latency_metric.rs	276	AvgLatencyMetric::add_nanos	production	unmapped	-	-
-src/metrics/latency_metric.rs	283	<AvgLatencyMetric as Display>::fmt	production	unmapped	-	-
-src/metrics/latency_metric.rs	289	<AvgLatencyMetric as CustomMetricValue>::new_empty	production	unmapped	-	-
-src/metrics/latency_metric.rs	293	<AvgLatencyMetric as CustomMetricValue>::aggregate	production	unmapped	-	-
+src/metrics/latency_metric.rs	271	AvgLatencyMetric::add_duration	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.add_duration_ns
+src/metrics/latency_metric.rs	276	AvgLatencyMetric::add_nanos	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.add_nanos
+src/metrics/latency_metric.rs	283	<AvgLatencyMetric as Display>::fmt	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.display
+src/metrics/latency_metric.rs	289	<AvgLatencyMetric as CustomMetricValue>::new_empty	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.new_empty
+src/metrics/latency_metric.rs	293	<AvgLatencyMetric as CustomMetricValue>::aggregate	production	ported	src/distributed/metrics/custom.blood	AvgLatencyMetric.aggregate
 src/metrics/latency_metric.rs	302	<AvgLatencyMetric as CustomMetricValue>::as_any	production	unmapped	-	-
-src/metrics/latency_metric.rs	306	<AvgLatencyMetric as CustomMetricValue>::as_usize	production	unmapped	-	-
+src/metrics/latency_metric.rs	306	<AvgLatencyMetric as CustomMetricValue>::as_usize	production	adapted	src/distributed/metrics/custom.blood	DistributedMetricValue.as_u64
 src/metrics/latency_metric.rs	310	<AvgLatencyMetric as CustomMetricValue>::is_eq	production	unmapped	-	-
-src/metrics/latency_metric.rs	326	FirstLatencyMetric::from_nanos	production	unmapped	-	-
-src/metrics/latency_metric.rs	332	FirstLatencyMetric::value	production	unmapped	-	-
+src/metrics/latency_metric.rs	326	FirstLatencyMetric::from_nanos	production	ported	src/distributed/metrics/custom.blood	FirstLatencyMetric.from_nanos
+src/metrics/latency_metric.rs	332	FirstLatencyMetric::value	production	ported	src/distributed/metrics/custom.blood	FirstLatencyMetric.value
 src/metrics/latency_metric.rs	336	FirstLatencyMetric::add_elapsed	production	unmapped	-	-
-src/metrics/latency_metric.rs	340	FirstLatencyMetric::add_duration	production	unmapped	-	-
-src/metrics/latency_metric.rs	345	FirstLatencyMetric::add_nanos	production	unmapped	-	-
-src/metrics/latency_metric.rs	354	<FirstLatencyMetric as Display>::fmt	production	unmapped	-	-
-src/metrics/latency_metric.rs	360	<FirstLatencyMetric as CustomMetricValue>::new_empty	production	unmapped	-	-
-src/metrics/latency_metric.rs	364	<FirstLatencyMetric as CustomMetricValue>::aggregate	production	unmapped	-	-
+src/metrics/latency_metric.rs	340	FirstLatencyMetric::add_duration	production	ported	src/distributed/metrics/custom.blood	FirstLatencyMetric.add_duration_ns
+src/metrics/latency_metric.rs	345	FirstLatencyMetric::add_nanos	production	adapted	src/distributed/metrics/custom.blood	FirstLatencyMetric.set_if_unset
+src/metrics/latency_metric.rs	354	<FirstLatencyMetric as Display>::fmt	production	ported	src/distributed/metrics/custom.blood	FirstLatencyMetric.display
+src/metrics/latency_metric.rs	360	<FirstLatencyMetric as CustomMetricValue>::new_empty	production	ported	src/distributed/metrics/custom.blood	FirstLatencyMetric.new_empty
+src/metrics/latency_metric.rs	364	<FirstLatencyMetric as CustomMetricValue>::aggregate	production	adapted	src/distributed/metrics/custom.blood	FirstLatencyMetric.aggregate
 src/metrics/latency_metric.rs	374	<FirstLatencyMetric as CustomMetricValue>::as_any	production	unmapped	-	-
-src/metrics/latency_metric.rs	378	<FirstLatencyMetric as CustomMetricValue>::as_usize	production	unmapped	-	-
+src/metrics/latency_metric.rs	378	<FirstLatencyMetric as CustomMetricValue>::as_usize	production	adapted	src/distributed/metrics/custom.blood	DistributedMetricValue.as_u64
 src/metrics/latency_metric.rs	382	<FirstLatencyMetric as CustomMetricValue>::is_eq	production	unmapped	-	-
 src/metrics/latency_metric.rs	497	tests::min_latency_tracks_minimum_and_aggregates	test	unmapped	-	-
 src/metrics/latency_metric.rs	512	tests::max_latency_tracks_maximum_and_aggregates	test	unmapped	-	-
@@ -977,16 +977,16 @@ src/metrics/latency_metric.rs	594	tests::percentile_latency_aggregates	test	unma
 src/metrics/latency_metric.rs	610	tests::zero_duration_clamped_to_one_nano	test	unmapped	-	-
 src/metrics/max_gauge_metric.rs	14	GaugeMetricExt::max_gauge	trait	unmapped	-	-
 src/metrics/max_gauge_metric.rs	18	<MetricBuilder<'_> as GaugeMetricExt>::max_gauge	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	36	<MaxGaugeMetric as Default>::default	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	44	MaxGaugeMetric::new_metric	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	54	MaxGaugeMetric::from_value	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	60	MaxGaugeMetric::value	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	64	MaxGaugeMetric::set_max	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	70	<MaxGaugeMetric as Display>::fmt	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	76	<MaxGaugeMetric as CustomMetricValue>::new_empty	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	80	<MaxGaugeMetric as CustomMetricValue>::aggregate	production	unmapped	-	-
+src/metrics/max_gauge_metric.rs	36	<MaxGaugeMetric as Default>::default	production	ported	src/distributed/metrics/custom.blood	MaxGaugeMetric.default
+src/metrics/max_gauge_metric.rs	44	MaxGaugeMetric::new_metric	production	adapted	src/distributed/metrics/custom.blood	NamedDistributedMetric.max_gauge
+src/metrics/max_gauge_metric.rs	54	MaxGaugeMetric::from_value	production	ported	src/distributed/metrics/custom.blood	MaxGaugeMetric.from_value
+src/metrics/max_gauge_metric.rs	60	MaxGaugeMetric::value	production	ported	src/distributed/metrics/custom.blood	MaxGaugeMetric.value
+src/metrics/max_gauge_metric.rs	64	MaxGaugeMetric::set_max	production	ported	src/distributed/metrics/custom.blood	MaxGaugeMetric.set_max
+src/metrics/max_gauge_metric.rs	70	<MaxGaugeMetric as Display>::fmt	production	ported	src/distributed/metrics/custom.blood	MaxGaugeMetric.display
+src/metrics/max_gauge_metric.rs	76	<MaxGaugeMetric as CustomMetricValue>::new_empty	production	ported	src/distributed/metrics/custom.blood	MaxGaugeMetric.new_empty
+src/metrics/max_gauge_metric.rs	80	<MaxGaugeMetric as CustomMetricValue>::aggregate	production	ported	src/distributed/metrics/custom.blood	MaxGaugeMetric.aggregate
 src/metrics/max_gauge_metric.rs	87	<MaxGaugeMetric as CustomMetricValue>::as_any	production	unmapped	-	-
-src/metrics/max_gauge_metric.rs	91	<MaxGaugeMetric as CustomMetricValue>::as_usize	production	unmapped	-	-
+src/metrics/max_gauge_metric.rs	91	<MaxGaugeMetric as CustomMetricValue>::as_usize	production	adapted	src/distributed/metrics/custom.blood	DistributedMetricValue.as_u64
 src/metrics/max_gauge_metric.rs	95	<MaxGaugeMetric as CustomMetricValue>::is_eq	production	unmapped	-	-
 src/metrics/max_gauge_metric.rs	108	tests::default_is_zero_and_set_max_updates	test	unmapped	-	-
 src/metrics/max_gauge_metric.rs	122	tests::from_value_constructs_correctly	test	unmapped	-	-
@@ -1124,7 +1124,7 @@ src/metrics/plan_dump/plan_dump_generation.rs	467	resolve_percentiles	production
 src/metrics/plan_dump/plan_dump_generation.rs	484	drop_timestamps	production	unmapped	-	-
 src/metrics/plan_dump/plan_dump_generation.rs	488	one_line	production	unmapped	-	-
 src/metrics/plan_dump/plan_dump_generation.rs	495	elide_file_groups	production	unmapped	-	-
-src/metrics/task_metrics_collector.rs	10	collect_plan_metrics	production	unmapped	-	-
+src/metrics/task_metrics_collector.rs	10	collect_plan_metrics	production	adapted	src/distributed/metrics/rewriter.blood	collect_plan_metrics
 src/metrics/task_metrics_collector.rs	53	tests::make_test_ctx	test	unmapped	-	-
 src/metrics/task_metrics_collector.rs	140	tests::execute_plan	test	unmapped	-	-
 src/metrics/task_metrics_collector.rs	157	tests::run_metrics_collection_e2e_test	test	unmapped	-	-
@@ -1133,15 +1133,15 @@ src/metrics/task_metrics_collector.rs	217	tests::test_metrics_collection_e2e_2	t
 src/metrics/task_metrics_collector.rs	238	tests::test_metrics_collection_e2e_3	test	unmapped	-	-
 src/metrics/task_metrics_collector.rs	264	tests::test_metrics_collection_e2e_4	test	unmapped	-	-
 src/metrics/task_metrics_collector.rs	282	tests::test_metrics_collection_with_limit_causing_early_stream_termination	test	unmapped	-	-
-src/metrics/task_metrics_rewriter.rs	32	DistributedMetricsFormat::to_rewrite_ctx	production	unmapped	-	-
+src/metrics/task_metrics_rewriter.rs	32	DistributedMetricsFormat::to_rewrite_ctx	production	ported	src/distributed/metrics/rewriter.blood	DistributedMetricsFormat.to_rewrite_ctx
 src/metrics/task_metrics_rewriter.rs	44	rewrite_distributed_plan_with_metrics	production	unmapped	-	-
-src/metrics/task_metrics_rewriter.rs	100	stage_metrics	production	unmapped	-	-
-src/metrics/task_metrics_rewriter.rs	135	RewriteCtx::from_task_id	production	unmapped	-	-
-src/metrics/task_metrics_rewriter.rs	142	RewriteCtx::extend_node_metrics	production	unmapped	-	-
-src/metrics/task_metrics_rewriter.rs	152	task_id_label	production	unmapped	-	-
-src/metrics/task_metrics_rewriter.rs	160	extend_with_task_id_label	production	unmapped	-	-
-src/metrics/task_metrics_rewriter.rs	186	rewrite_local_plan_with_metrics	production	unmapped	-	-
-src/metrics/task_metrics_rewriter.rs	238	stage_metrics_rewriter	production	unmapped	-	-
+src/metrics/task_metrics_rewriter.rs	100	stage_metrics	production	adapted	src/distributed/metrics/rewriter.blood	TaskMetricsRewriter.stage_task_metrics
+src/metrics/task_metrics_rewriter.rs	135	RewriteCtx::from_task_id	production	ported	src/distributed/metrics/rewriter.blood	RewriteCtx.from_task_id
+src/metrics/task_metrics_rewriter.rs	142	RewriteCtx::extend_node_metrics	production	ported	src/distributed/metrics/rewriter.blood	RewriteCtx.extend_node_metrics
+src/metrics/task_metrics_rewriter.rs	152	task_id_label	production	ported	src/distributed/metrics/rewriter.blood	task_id_label
+src/metrics/task_metrics_rewriter.rs	160	extend_with_task_id_label	production	ported	src/distributed/metrics/rewriter.blood	extend_with_task_id_label
+src/metrics/task_metrics_rewriter.rs	186	rewrite_local_plan_with_metrics	production	adapted	src/distributed/metrics/rewriter.blood	rewrite_local_plan_with_metrics
+src/metrics/task_metrics_rewriter.rs	238	stage_metrics_rewriter	production	adapted	src/distributed/metrics/rewriter.blood	TaskMetricsRewriter.rewrite_stage_plan
 src/metrics/task_metrics_rewriter.rs	346	tests::make_test_ctx	test	unmapped	-	-
 src/metrics/task_metrics_rewriter.rs	350	tests::make_test_distributed_ctx	test	unmapped	-	-
 src/metrics/task_metrics_rewriter.rs	357	tests::make_test_ctx_inner	test	unmapped	-	-
@@ -1381,9 +1381,9 @@ src/stage.rs	192	multiply_stats	production	unmapped	-	-
 src/stage.rs	211	multiply_precision	production	unmapped	-	-
 src/stage.rs	226	DistributedTaskContext::from_ctx	production	unmapped	-	-
 src/stage.rs	257	explain_analyze	production	unmapped	-	-
-src/stage.rs	277	display_plan_ascii	production	partial	src/distributed/explain_analyze.blood	display_plan_ascii
-src/stage.rs	292	display_ascii	production	partial	src/distributed/explain_analyze.blood	display_ascii
-src/stage.rs	371	display_inner_ascii	production	unmapped	-	-
+src/stage.rs	277	display_plan_ascii	production	adapted	src/distributed/execution_plans/network_exchange.blood	ExecutionStage.display_tree
+src/stage.rs	292	display_ascii	production	adapted	src/distributed/execution_plans/network_exchange.blood	netex_display_stage_ascii
+src/stage.rs	371	display_inner_ascii	production	adapted	src/distributed/execution_plans/network_exchange.blood	netex_display_inner_ascii
 src/stage.rs	403	display_inner_distributed_leaf	production	unmapped	-	-
 src/stage.rs	453	aggregate_by_task_id	production	ported	src/distributed/metrics/by_task.blood	aggregate_by_task_id
 src/stage.rs	490	sorted_for_display_by_task_id	production	ported	src/distributed/metrics/by_task.blood	sorted_for_display_by_task_id
@@ -1401,8 +1401,8 @@ src/stage.rs	840	display_single_plan	production	unmapped	-	-
 src/stage.rs	914	display_inter_task_edges	production	unmapped	-	-
 src/stage.rs	991	format_pg	production	unmapped	-	-
 src/stage.rs	999	build_partition_group	production	unmapped	-	-
-src/stage.rs	1003	find_input_stages	production	unmapped	-	-
-src/stage.rs	1015	find_all_stages	production	unmapped	-	-
+src/stage.rs	1003	find_input_stages	production	adapted	src/distributed/execution_plans/network_exchange.blood	netex_find_input_stage_nums
+src/stage.rs	1015	find_all_stages	production	adapted	src/distributed/execution_plans/network_exchange.blood	StageGraph.from_root
 src/stage.rs	1037	tests::output_rows	test	unmapped	-	-
 src/stage.rs	1055	tests::metrics_set	test	unmapped	-	-
 src/stage.rs	1064	tests::format_metrics_by_task_collapses_per_task_values_into_a_map	test	unmapped	-	-
@@ -1578,19 +1578,19 @@ src/work_unit_feed/work_unit.rs	37	WorkUnit::into_any	trait	unmapped	-	-
 src/work_unit_feed/work_unit.rs	38	WorkUnit::encode_to_bytes	trait	unmapped	-	-
 src/work_unit_feed/work_unit.rs	42	<T as WorkUnit>::into_any	production	unmapped	-	-
 src/work_unit_feed/work_unit.rs	45	<T as WorkUnit>::encode_to_bytes	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	137	RemoteOrLocalProvider<T>::feed	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	148	RemoteOrLocalProvider<T>::metrics	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	167	WorkUnitFeed<T>::new	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	178	WorkUnitFeed<T>::from_proto	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	193	WorkUnitFeed<T>::to_proto	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	202	WorkUnitFeed<T>::try_into_inner	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	215	WorkUnitFeed<T>::into_inner	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	224	WorkUnitFeed<T>::inner	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	233	WorkUnitFeed<T>::inner_mut	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	243	WorkUnitFeed<T>::try_inner	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	257	WorkUnitFeed<T>::try_inner_mut	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	270	WorkUnitFeed<T>::feed	production	unmapped	-	-
-src/work_unit_feed/work_unit_feed.rs	279	WorkUnitFeed<T>::metrics	production	unmapped	-	-
+src/work_unit_feed/work_unit_feed.rs	137	RemoteOrLocalProvider<T>::feed	production	adapted	src/distributed/work_unit_feed/feed.blood	remote_or_local_provider_feed
+src/work_unit_feed/work_unit_feed.rs	148	RemoteOrLocalProvider<T>::metrics	production	ported	src/distributed/work_unit_feed/feed.blood	remote_or_local_provider_metrics
+src/work_unit_feed/work_unit_feed.rs	167	WorkUnitFeed<T>::new	production	ported	src/distributed/work_unit_feed/feed.blood	work_unit_feed_new
+src/work_unit_feed/work_unit_feed.rs	178	WorkUnitFeed<T>::from_proto	production	ported	src/distributed/work_unit_feed/feed.blood	work_unit_feed_from_proto
+src/work_unit_feed/work_unit_feed.rs	193	WorkUnitFeed<T>::to_proto	production	ported	src/distributed/work_unit_feed/feed.blood	work_unit_feed_to_proto
+src/work_unit_feed/work_unit_feed.rs	202	WorkUnitFeed<T>::try_into_inner	production	ported	src/distributed/work_unit_feed/feed.blood	work_unit_feed_try_into_inner
+src/work_unit_feed/work_unit_feed.rs	215	WorkUnitFeed<T>::into_inner	production	ported	src/distributed/work_unit_feed/feed.blood	work_unit_feed_into_inner
+src/work_unit_feed/work_unit_feed.rs	224	WorkUnitFeed<T>::inner	production	ported	src/distributed/work_unit_feed/feed.blood	work_unit_feed_inner
+src/work_unit_feed/work_unit_feed.rs	233	WorkUnitFeed<T>::inner_mut	production	adapted	src/distributed/work_unit_feed/feed.blood	work_unit_feed_inner_mut
+src/work_unit_feed/work_unit_feed.rs	243	WorkUnitFeed<T>::try_inner	production	ported	src/distributed/work_unit_feed/feed.blood	work_unit_feed_try_inner
+src/work_unit_feed/work_unit_feed.rs	257	WorkUnitFeed<T>::try_inner_mut	production	adapted	src/distributed/work_unit_feed/feed.blood	work_unit_feed_try_inner_mut
+src/work_unit_feed/work_unit_feed.rs	270	WorkUnitFeed<T>::feed	production	adapted	src/distributed/work_unit_feed/feed.blood	work_unit_feed_pull
+src/work_unit_feed/work_unit_feed.rs	279	WorkUnitFeed<T>::metrics	production	ported	src/distributed/work_unit_feed/feed.blood	work_unit_feed_metrics
 src/work_unit_feed/work_unit_feed_provider.rs	80	WorkUnitFeedProvider::feed	trait	unmapped	-	-
 src/work_unit_feed/work_unit_feed_provider.rs	87	WorkUnitFeedProvider::metrics	trait-default	unmapped	-	-
 src/work_unit_feed/work_unit_feed_provider.rs	105	DistributedWorkUnitFeedContext::from_ctx	production	unmapped	-	-
@@ -1602,12 +1602,12 @@ src/work_unit_feed/work_unit_feed_registry.rs	62	WorkUnitFeedGetter::get_work_un
 src/work_unit_feed/work_unit_feed_registry.rs	80	<F as WorkUnitFeedGetter>::get_work_unit_feed	production	unmapped	-	-
 src/work_unit_feed/work_unit_feed_registry.rs	96	WorkUnitFeedRegistry::get_work_unit_feed	production	unmapped	-	-
 src/work_unit_feed/work_unit_feed_registry.rs	109	set_distributed_work_unit_feed	production	unmapped	-	-
-src/worker/impl_coordinator_channel.rs	49	Worker::coordinator_channel	production	unmapped	-	-
+src/worker/impl_coordinator_channel.rs	49	Worker::coordinator_channel	production	partial	src/distributed/worker/task_data.blood	TaskRegistry.register_task
 src/worker/impl_coordinator_channel.rs	375	Worker::track_worker_to_coordinator_stream	test-support	unmapped	-	-
 src/worker/impl_coordinator_channel.rs	390	produced_dynamic_filter_stream	production	unmapped	-	-
 src/worker/impl_coordinator_channel.rs	429	build_task_completed_dynamic_filters	production	unmapped	-	-
 src/worker/impl_coordinator_channel.rs	457	tests::coordinator_eos_releases_unexecuted_task	test	unmapped	-	-
-src/worker/impl_execute_task.rs	19	Worker::execute_task	production	unmapped	-	-
+src/worker/impl_execute_task.rs	19	Worker::execute_task	production	partial	src/distributed/worker/task_data.blood	TaskRegistry.get_or_wait_task
 src/worker/session_builder.rs	58	WorkerSessionBuilder::build_session_state	trait	unmapped	-	-
 src/worker/session_builder.rs	71	<DefaultSessionBuilder as WorkerSessionBuilder>::build_session_state	production	unmapped	-	-
 src/worker/session_builder.rs	86	<F as WorkerSessionBuilder>::build_session_state	production	unmapped	-	-
@@ -1615,13 +1615,13 @@ src/worker/session_builder.rs	113	MappedWorkerSessionBuilderExt::map	trait	unmap
 src/worker/session_builder.rs	120	<T as MappedWorkerSessionBuilderExt>::map	production	unmapped	-	-
 src/worker/session_builder.rs	137	<MappedWorkerSessionBuilder<T, F> as Clone>::clone	production	unmapped	-	-
 src/worker/session_builder.rs	151	<MappedWorkerSessionBuilder<T, F> as WorkerSessionBuilder>::build_session_state	production	unmapped	-	-
-src/worker/single_write_multi_read.rs	20	<SingleWriteMultiRead<T> as Default>::default	production	unmapped	-	-
-src/worker/single_write_multi_read.rs	33	<SingleWriteMultiReadError as fmt::Display>::fmt	production	unmapped	-	-
-src/worker/single_write_multi_read.rs	45	SingleWriteMultiRead<T>::new	production	unmapped	-	-
-src/worker/single_write_multi_read.rs	56	SingleWriteMultiRead<T>::write	production	unmapped	-	-
-src/worker/single_write_multi_read.rs	75	SingleWriteMultiRead<T>::seal_with_value_if	production	unmapped	-	-
-src/worker/single_write_multi_read.rs	93	SingleWriteMultiRead<T>::read_now	production	unmapped	-	-
-src/worker/single_write_multi_read.rs	99	SingleWriteMultiRead<T>::read	production	unmapped	-	-
+src/worker/single_write_multi_read.rs	20	<SingleWriteMultiRead<T> as Default>::default	production	ported	src/distributed/worker/swmr.blood	SingleWriteMultiRead.default
+src/worker/single_write_multi_read.rs	33	<SingleWriteMultiReadError as fmt::Display>::fmt	production	ported	src/distributed/worker/swmr.blood	show
+src/worker/single_write_multi_read.rs	45	SingleWriteMultiRead<T>::new	production	ported	src/distributed/worker/swmr.blood	SingleWriteMultiRead.new
+src/worker/single_write_multi_read.rs	56	SingleWriteMultiRead<T>::write	production	ported	src/distributed/worker/swmr.blood	SingleWriteMultiRead.write
+src/worker/single_write_multi_read.rs	75	SingleWriteMultiRead<T>::seal_with_value_if	production	ported	src/distributed/worker/swmr.blood	SingleWriteMultiRead.seal_with_value_if
+src/worker/single_write_multi_read.rs	93	SingleWriteMultiRead<T>::read_now	production	ported	src/distributed/worker/swmr.blood	SingleWriteMultiRead.read_now
+src/worker/single_write_multi_read.rs	99	SingleWriteMultiRead<T>::read	production	ported	src/distributed/worker/swmr.blood	SingleWriteMultiRead.read
 src/worker/single_write_multi_read.rs	130	tests::seal_only_releases_the_matching_value	test	unmapped	-	-
 src/worker/single_write_multi_read.rs	144	tests::write_before_read	test	unmapped	-	-
 src/worker/single_write_multi_read.rs	151	tests::write_after_read	test	unmapped	-	-
@@ -1630,13 +1630,13 @@ src/worker/single_write_multi_read.rs	171	tests::double_write_after_read_fails	t
 src/worker/single_write_multi_read.rs	182	tests::read_times_out_when_no_write	test	unmapped	-	-
 src/worker/single_write_multi_read.rs	189	tests::read_after_write_with_many_concurrent_readers	test	unmapped	-	-
 src/worker/single_write_multi_read.rs	206	tests::write_after_read_multiple_readers	test	unmapped	-	-
-src/worker/task_data.rs	52	TaskOutcomeTracker::track	production	unmapped	-	-
-src/worker/task_data.rs	75	TaskOutcomeTracker::outcome	production	unmapped	-	-
-src/worker/task_data.rs	102	TaskDataMetrics::new	production	unmapped	-	-
-src/worker/task_data.rs	115	TaskDataMetrics::mark_execution_started_once	production	unmapped	-	-
-src/worker/task_data.rs	123	TaskDataMetrics::mark_execution_finished	production	unmapped	-	-
-src/worker/task_data.rs	129	TaskDataMetrics::to_metrics_set	production	unmapped	-	-
-src/worker/task_data.rs	148	max_latency_metric	production	unmapped	-	-
+src/worker/task_data.rs	52	TaskOutcomeTracker::track	production	adapted	src/distributed/worker/task_data.blood	TaskOutcomeTracker.mark_partition_finished
+src/worker/task_data.rs	75	TaskOutcomeTracker::outcome	production	ported	src/distributed/worker/task_data.blood	TaskOutcomeTracker.outcome
+src/worker/task_data.rs	102	TaskDataMetrics::new	production	adapted	src/distributed/worker/task_data.blood	TaskDataMetrics.new
+src/worker/task_data.rs	115	TaskDataMetrics::mark_execution_started_once	production	ported	src/distributed/worker/task_data.blood	TaskDataMetrics.mark_execution_started_once
+src/worker/task_data.rs	123	TaskDataMetrics::mark_execution_finished	production	ported	src/distributed/worker/task_data.blood	TaskDataMetrics.mark_execution_finished
+src/worker/task_data.rs	129	TaskDataMetrics::to_metrics_set	production	ported	src/distributed/worker/task_data.blood	TaskDataMetrics.to_metrics_set
+src/worker/task_data.rs	148	max_latency_metric	production	adapted	src/distributed/metrics/custom.blood	NamedDistributedMetric.max_latency
 src/worker/task_data.rs	159	TaskData::plan	production	unmapped	-	-
 src/worker/test_utils/worker_handles.rs	19	test_task_key_with_query	test-support	unmapped	-	-
 src/worker/test_utils/worker_handles.rs	38	MemoryWorkerHandle::spawn	test-support	unmapped	-	-

@@ -1,0 +1,1794 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0, src/common/recursion.rs, extended with
+// stage-graph traversal and DAG cycle/index validation.
+namespace datatransfusion
+
+/// Control signal returned by `ExecNode` tree visitors and rewriters.
+/// Mirrors DataFusion's `TreeNodeRecursion`.
+@derive(Copy, Eq, Show)
+pub enum TreeVisitResult {
+    Continue
+    Jump
+    Stop
+}
+
+/// Traversal order for `visit_exec_tree`.
+@derive(Copy, Eq, Show)
+pub enum VisitOrder {
+    PreOrder
+    PostOrder
+}
+
+/// Outcome of a single rewrite step in `transform_exec_tree_down` / `transform_exec_tree_up`.
+/// Mirrors DataFusion's `Transformed<T>`.
+pub struct TransformedNode {
+    pub node: ExecNode
+    pub transformed: bool
+    pub visit: TreeVisitResult
+}
+
+pub fn TransformedNode.yes(move node: ExecNode) -> TransformedNode {
+    TransformedNode { node: move node, transformed: true, visit: .Continue }
+}
+
+pub fn TransformedNode.no(move node: ExecNode) -> TransformedNode {
+    TransformedNode { node: move node, transformed: false, visit: .Continue }
+}
+
+pub fn TransformedNode.new(move node: ExecNode, transformed: bool, visit: TreeVisitResult) -> TransformedNode {
+    TransformedNode { node: move node, transformed, visit }
+}
+
+// ── Pre-order / Post-order visitor ───────────────────────────────────────────
+
+priv fn rec_visit_children_pre(
+    node: ExecNode,
+    cross_boundaries: bool,
+    visit: ExecNode -> TreeVisitResult fails E
+) -> TreeVisitResult fails E {
+    match node {
+        .ParquetScan { .. } => .Continue
+        .Filter { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .Projection { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .Aggregate { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .Sort { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .SortPreservingMerge { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .CoalescePartitions { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .Repartition { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .GlobalLimit { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .LocalLimit { input, .. } => rec_visit_pre(input.view(), cross_boundaries, visit)?
+        .Broadcast(b) => rec_visit_pre(b.input.view(), cross_boundaries, visit)?
+        .HashJoin { left, right, .. } => {
+            if rec_visit_pre(left.view(), cross_boundaries, visit)? == .Stop { return .Stop }
+            rec_visit_pre(right.view(), cross_boundaries, visit)?
+        }
+        .Union { inputs, .. } => {
+            for child in inputs {
+                if rec_visit_pre(child, cross_boundaries, visit)? == .Stop { return .Stop }
+            }
+            .Continue
+        }
+        .CustomExtension { children, .. } => {
+            for child in children {
+                if rec_visit_pre(child, cross_boundaries, visit)? == .Stop { return .Stop }
+            }
+            .Continue
+        }
+        .NetworkCoalesce(nc) => {
+            if !cross_boundaries { return .Continue }
+            rec_visit_pre(nc.input_stage.view().plan.view(), cross_boundaries, visit)?
+        }
+        .NetworkShuffle(ns) => {
+            if !cross_boundaries { return .Continue }
+            rec_visit_pre(ns.input_stage.view().plan.view(), cross_boundaries, visit)?
+        }
+        .NetworkBroadcast(nb) => {
+            if !cross_boundaries { return .Continue }
+            rec_visit_pre(nb.input_stage.view().plan.view(), cross_boundaries, visit)?
+        }
+    }
+}
+
+priv fn rec_visit_pre(
+    node: ExecNode,
+    cross_boundaries: bool,
+    visit: ExecNode -> TreeVisitResult fails E
+) -> TreeVisitResult fails E {
+    match visit(node)? {
+        .Stop => .Stop
+        .Jump => .Continue
+        .Continue => rec_visit_children_pre(node, cross_boundaries, visit)?
+    }
+}
+
+priv fn rec_combine_post_child(
+    child_res: TreeVisitResult,
+    mut any_continue: bool,
+    mut saw_jump: bool
+) -> bool {
+    match child_res {
+        .Stop => return true
+        .Continue => any_continue = true
+        .Jump => saw_jump = true
+    }
+    false
+}
+
+priv fn rec_visit_post(
+    node: ExecNode,
+    cross_boundaries: bool,
+    visit: ExecNode -> TreeVisitResult fails E
+) -> TreeVisitResult fails E {
+    let any_continue = false
+    let saw_jump = false
+    match node {
+        .ParquetScan { .. } => ()
+        .Filter { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .Projection { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .Aggregate { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .Sort { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .SortPreservingMerge { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .CoalescePartitions { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .Repartition { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .GlobalLimit { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .LocalLimit { input, .. } => {
+            if rec_combine_post_child(rec_visit_post(input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .Broadcast(b) => {
+            if rec_combine_post_child(rec_visit_post(b.input.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .HashJoin { left, right, .. } => {
+            if rec_combine_post_child(rec_visit_post(left.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+            if rec_combine_post_child(rec_visit_post(right.view(), cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                return .Stop
+            }
+        }
+        .Union { inputs, .. } => {
+            for child in inputs {
+                if rec_combine_post_child(rec_visit_post(child, cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                    return .Stop
+                }
+            }
+        }
+        .CustomExtension { children, .. } => {
+            for child in children {
+                if rec_combine_post_child(rec_visit_post(child, cross_boundaries, visit)?, mut any_continue, mut saw_jump) {
+                    return .Stop
+                }
+            }
+        }
+        .NetworkCoalesce(nc) => {
+            if cross_boundaries {
+                if rec_combine_post_child(
+                    rec_visit_post(nc.input_stage.view().plan.view(), cross_boundaries, visit)?,
+                    mut any_continue,
+                    mut saw_jump
+                ) { return .Stop }
+            }
+        }
+        .NetworkShuffle(ns) => {
+            if cross_boundaries {
+                if rec_combine_post_child(
+                    rec_visit_post(ns.input_stage.view().plan.view(), cross_boundaries, visit)?,
+                    mut any_continue,
+                    mut saw_jump
+                ) { return .Stop }
+            }
+        }
+        .NetworkBroadcast(nb) => {
+            if cross_boundaries {
+                if rec_combine_post_child(
+                    rec_visit_post(nb.input_stage.view().plan.view(), cross_boundaries, visit)?,
+                    mut any_continue,
+                    mut saw_jump
+                ) { return .Stop }
+            }
+        }
+    }
+    if saw_jump && !any_continue { return .Jump }
+    visit(node)?
+}
+
+/// Traverse `root` in `PreOrder` or `PostOrder`. When `cross_boundaries` is `true`, traversal
+/// crosses `NetworkCoalesce`, `NetworkShuffle`, and `NetworkBroadcast` `input_stage` links.
+pub fn visit_exec_tree(
+    root: ExecNode,
+    order: VisitOrder,
+    cross_boundaries: bool,
+    visit: ExecNode -> TreeVisitResult fails E
+) -> TreeVisitResult fails E {
+    match order {
+        .PreOrder => rec_visit_pre(root, cross_boundaries, visit)?
+        .PostOrder => rec_visit_post(root, cross_boundaries, visit)?
+    }
+}
+
+// ── Top-down and Bottom-up tree rewriters ────────────────────────────────────
+
+priv fn rec_map_stage_plan(
+    move stage: ExecutionStage,
+    f: (move ExecNode) -> TransformedNode fails E
+) -> (ExecutionStage, bool, TreeVisitResult) fails E {
+    let old_plan = stage.plan.take()
+    let res = f(move old_plan)?
+    let updated = ExecutionStage {
+        query_id: stage.query_id,
+        num: stage.num,
+        plan: Box.new(move res.node),
+        task_count: stage.task_count,
+        workers: move stage.workers,
+        input_stages: move stage.input_stages
+    }
+    (move updated, res.transformed, res.visit)
+}
+
+priv fn rec_map_children_down(
+    move node: ExecNode,
+    cross_boundaries: bool,
+    f: (move ExecNode) -> TransformedNode fails E
+) -> TransformedNode fails E {
+    match move node {
+        .ParquetScan { name, properties, desired_tasks } => {
+            TransformedNode.no(ExecNode.ParquetScan { name: move name, properties: move properties, desired_tasks })
+        }
+        .Filter { input, predicate_desc } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(ExecNode.Filter { input: Box.new(move r.node), predicate_desc: move predicate_desc }, r.transformed, v)
+        }
+        .Projection { input, properties } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(ExecNode.Projection { input: Box.new(move r.node), properties: move properties }, r.transformed, v)
+        }
+        .Aggregate { mode, input, properties } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(ExecNode.Aggregate { mode, input: Box.new(move r.node), properties: move properties }, r.transformed, v)
+        }
+        .Sort { input, fetch, preserve_partitioning, ordering } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.Sort { input: Box.new(move r.node), fetch, preserve_partitioning, ordering: move ordering },
+                r.transformed,
+                v
+            )
+        }
+        .SortPreservingMerge { input, fetch, ordering } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.SortPreservingMerge { input: Box.new(move r.node), fetch, ordering: move ordering },
+                r.transformed,
+                v
+            )
+        }
+        .CoalescePartitions { input, fetch } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.CoalescePartitions { input: Box.new(move r.node), fetch },
+                r.transformed,
+                v
+            )
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.Repartition { input: Box.new(move r.node), partition_count, hash_keys: move hash_keys },
+                r.transformed,
+                v
+            )
+        }
+        .GlobalLimit { input, skip, fetch } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.GlobalLimit { input: Box.new(move r.node), skip, fetch },
+                r.transformed,
+                v
+            )
+        }
+        .LocalLimit { input, fetch } => {
+            let child = input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.LocalLimit { input: Box.new(move r.node), fetch },
+                r.transformed,
+                v
+            )
+        }
+        .Broadcast(b) => {
+            let child = b.input.take()
+            let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+            let v: TreeVisitResult = if r.visit == .Stop { .Stop } else { .Continue }
+            let rebuilt = BroadcastExec {
+                input: Box.new(move r.node),
+                consumer_task_count: b.consumer_task_count,
+                properties: move b.properties
+            }
+            TransformedNode.new(ExecNode.Broadcast(move rebuilt), r.transformed, v)
+        }
+        .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+            let l = left.take()
+            let rl = transform_exec_tree_down(move l, cross_boundaries, f)?
+            if rl.visit == .Stop {
+                return TransformedNode.new(
+                    ExecNode.HashJoin {
+                        left: Box.new(move rl.node),
+                        right: move right,
+                        mode,
+                        properties: move properties,
+                        join_type,
+                        null_aware
+                    },
+                    rl.transformed,
+                    .Stop
+                )
+            }
+            let r = right.take()
+            let rr = transform_exec_tree_down(move r, cross_boundaries, f)?
+            let v: TreeVisitResult = if rr.visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.HashJoin {
+                    left: Box.new(move rl.node),
+                    right: Box.new(move rr.node),
+                    mode,
+                    properties: move properties,
+                    join_type,
+                    null_aware
+                },
+                rl.transformed || rr.transformed,
+                v
+            )
+        }
+        .Union { inputs, properties, task_idx_map } => {
+            let out = Vec.with_capacity<ExecNode>(inputs.len())
+            let changed = false
+            let stopped = false
+            for child in move inputs {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+                    if r.transformed { changed = true }
+                    if r.visit == .Stop { stopped = true }
+                    out.push(move r.node)
+                }
+            }
+            let v: TreeVisitResult = if stopped { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.Union { inputs: move out, properties: move properties, task_idx_map: move task_idx_map },
+                changed,
+                v
+            )
+        }
+        .CustomExtension { tag, payload, children, properties } => {
+            let out = Vec.with_capacity<ExecNode>(children.len())
+            let changed = false
+            let stopped = false
+            for child in move children {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let r = transform_exec_tree_down(move child, cross_boundaries, f)?
+                    if r.transformed { changed = true }
+                    if r.visit == .Stop { stopped = true }
+                    out.push(move r.node)
+                }
+            }
+            let v: TreeVisitResult = if stopped { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.CustomExtension {
+                    tag: move tag,
+                    payload: move payload,
+                    children: move out,
+                    properties: move properties
+                },
+                changed,
+                v
+            )
+        }
+        .NetworkCoalesce(nc) => {
+            if !cross_boundaries { return TransformedNode.no(ExecNode.NetworkCoalesce(move nc)) }
+            let stage = nc.input_stage.take()
+            let (new_stage, changed, visit) = rec_map_stage_plan(move stage) { move p =>
+                transform_exec_tree_down(move p, cross_boundaries, f)?
+            }?
+            let v: TreeVisitResult = if visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.NetworkCoalesce(NetworkCoalesceExec {
+                    properties: move nc.properties,
+                    input_stage: Box.new(move new_stage),
+                    consumer_tasks: nc.consumer_tasks
+                }),
+                changed,
+                v
+            )
+        }
+        .NetworkShuffle(ns) => {
+            if !cross_boundaries { return TransformedNode.no(ExecNode.NetworkShuffle(move ns)) }
+            let stage = ns.input_stage.take()
+            let (new_stage, changed, visit) = rec_map_stage_plan(move stage) { move p =>
+                transform_exec_tree_down(move p, cross_boundaries, f)?
+            }?
+            let v: TreeVisitResult = if visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.NetworkShuffle(NetworkShuffleExec {
+                    properties: move ns.properties,
+                    producer_partition_count: ns.producer_partition_count,
+                    hash_keys: move ns.hash_keys,
+                    input_stage: Box.new(move new_stage),
+                    mode: ns.mode
+                }),
+                changed,
+                v
+            )
+        }
+        .NetworkBroadcast(nb) => {
+            if !cross_boundaries { return TransformedNode.no(ExecNode.NetworkBroadcast(move nb)) }
+            let stage = nb.input_stage.take()
+            let (new_stage, changed, visit) = rec_map_stage_plan(move stage) { move p =>
+                transform_exec_tree_down(move p, cross_boundaries, f)?
+            }?
+            let v: TreeVisitResult = if visit == .Stop { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.NetworkBroadcast(NetworkBroadcastExec {
+                    properties: move nb.properties,
+                    input_stage: Box.new(move new_stage)
+                }),
+                changed,
+                v
+            )
+        }
+    }
+}
+
+/// Top-down (pre-order) plan tree rewriter: applies `f` to each node before descending into its
+/// children (and into `input_stage` plans when `cross_boundaries` is `true`).
+pub fn transform_exec_tree_down(
+    move root: ExecNode,
+    cross_boundaries: bool,
+    f: (move ExecNode) -> TransformedNode fails E
+) -> TransformedNode fails E {
+    let cur = f(move root)?
+    match cur.visit {
+        .Stop => cur
+        .Jump => TransformedNode.new(move cur.node, cur.transformed, .Continue)
+        .Continue => {
+            let children_res = rec_map_children_down(move cur.node, cross_boundaries, f)?
+            TransformedNode.new(move children_res.node, cur.transformed || children_res.transformed, children_res.visit)
+        }
+    }
+}
+
+priv fn rec_map_children_up(
+    move node: ExecNode,
+    cross_boundaries: bool,
+    f: (move ExecNode) -> TransformedNode fails E
+) -> TransformedNode fails E {
+    match move node {
+        .ParquetScan { name, properties, desired_tasks } => {
+            TransformedNode.no(ExecNode.ParquetScan { name: move name, properties: move properties, desired_tasks })
+        }
+        .Filter { input, predicate_desc } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.Filter { input: Box.new(move r.node), predicate_desc: move predicate_desc },
+                r.transformed,
+                r.visit
+            )
+        }
+        .Projection { input, properties } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.Projection { input: Box.new(move r.node), properties: move properties },
+                r.transformed,
+                r.visit
+            )
+        }
+        .Aggregate { mode, input, properties } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.Aggregate { mode, input: Box.new(move r.node), properties: move properties },
+                r.transformed,
+                r.visit
+            )
+        }
+        .Sort { input, fetch, preserve_partitioning, ordering } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.Sort { input: Box.new(move r.node), fetch, preserve_partitioning, ordering: move ordering },
+                r.transformed,
+                r.visit
+            )
+        }
+        .SortPreservingMerge { input, fetch, ordering } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.SortPreservingMerge { input: Box.new(move r.node), fetch, ordering: move ordering },
+                r.transformed,
+                r.visit
+            )
+        }
+        .CoalescePartitions { input, fetch } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.CoalescePartitions { input: Box.new(move r.node), fetch },
+                r.transformed,
+                r.visit
+            )
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.Repartition { input: Box.new(move r.node), partition_count, hash_keys: move hash_keys },
+                r.transformed,
+                r.visit
+            )
+        }
+        .GlobalLimit { input, skip, fetch } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.GlobalLimit { input: Box.new(move r.node), skip, fetch },
+                r.transformed,
+                r.visit
+            )
+        }
+        .LocalLimit { input, fetch } => {
+            let child = input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            TransformedNode.new(
+                ExecNode.LocalLimit { input: Box.new(move r.node), fetch },
+                r.transformed,
+                r.visit
+            )
+        }
+        .Broadcast(b) => {
+            let child = b.input.take()
+            let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+            let rebuilt = BroadcastExec {
+                input: Box.new(move r.node),
+                consumer_task_count: b.consumer_task_count,
+                properties: move b.properties
+            }
+            TransformedNode.new(ExecNode.Broadcast(move rebuilt), r.transformed, r.visit)
+        }
+        .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+            let l = left.take()
+            let rl = transform_exec_tree_up(move l, cross_boundaries, f)?
+            if rl.visit == .Stop {
+                return TransformedNode.new(
+                    ExecNode.HashJoin {
+                        left: Box.new(move rl.node),
+                        right: move right,
+                        mode,
+                        properties: move properties,
+                        join_type,
+                        null_aware
+                    },
+                    rl.transformed,
+                    .Stop
+                )
+            }
+            let r = right.take()
+            let rr = transform_exec_tree_up(move r, cross_boundaries, f)?
+            let visit: TreeVisitResult = if rr.visit == .Stop { .Stop }
+                else if rl.visit == .Jump && rr.visit == .Jump { .Jump }
+                else { .Continue }
+            TransformedNode.new(
+                ExecNode.HashJoin {
+                    left: Box.new(move rl.node),
+                    right: Box.new(move rr.node),
+                    mode,
+                    properties: move properties,
+                    join_type,
+                    null_aware
+                },
+                rl.transformed || rr.transformed,
+                visit
+            )
+        }
+        .Union { inputs, properties, task_idx_map } => {
+            let out = Vec.with_capacity<ExecNode>(inputs.len())
+            let changed = false
+            let stopped = false
+            let any_continue = false
+            let saw_jump = false
+            for child in move inputs {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+                    if r.transformed { changed = true }
+                    match r.visit {
+                        .Stop => stopped = true
+                        .Continue => any_continue = true
+                        .Jump => saw_jump = true
+                    }
+                    out.push(move r.node)
+                }
+            }
+            let visit: TreeVisitResult = if stopped { .Stop }
+                else if saw_jump && !any_continue { .Jump }
+                else { .Continue }
+            TransformedNode.new(
+                ExecNode.Union { inputs: move out, properties: move properties, task_idx_map: move task_idx_map },
+                changed,
+                visit
+            )
+        }
+        .CustomExtension { tag, payload, children, properties } => {
+            let out = Vec.with_capacity<ExecNode>(children.len())
+            let changed = false
+            let stopped = false
+            let any_continue = false
+            let saw_jump = false
+            for child in move children {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let r = transform_exec_tree_up(move child, cross_boundaries, f)?
+                    if r.transformed { changed = true }
+                    match r.visit {
+                        .Stop => stopped = true
+                        .Continue => any_continue = true
+                        .Jump => saw_jump = true
+                    }
+                    out.push(move r.node)
+                }
+            }
+            let visit: TreeVisitResult = if stopped { .Stop }
+                else if saw_jump && !any_continue { .Jump }
+                else { .Continue }
+            TransformedNode.new(
+                ExecNode.CustomExtension {
+                    tag: move tag,
+                    payload: move payload,
+                    children: move out,
+                    properties: move properties
+                },
+                changed,
+                visit
+            )
+        }
+        .NetworkCoalesce(nc) => {
+            if !cross_boundaries { return TransformedNode.no(ExecNode.NetworkCoalesce(move nc)) }
+            let stage = nc.input_stage.take()
+            let (new_stage, changed, visit) = rec_map_stage_plan(move stage) { move p =>
+                transform_exec_tree_up(move p, cross_boundaries, f)?
+            }?
+            TransformedNode.new(
+                ExecNode.NetworkCoalesce(NetworkCoalesceExec {
+                    properties: move nc.properties,
+                    input_stage: Box.new(move new_stage),
+                    consumer_tasks: nc.consumer_tasks
+                }),
+                changed,
+                visit
+            )
+        }
+        .NetworkShuffle(ns) => {
+            if !cross_boundaries { return TransformedNode.no(ExecNode.NetworkShuffle(move ns)) }
+            let stage = ns.input_stage.take()
+            let (new_stage, changed, visit) = rec_map_stage_plan(move stage) { move p =>
+                transform_exec_tree_up(move p, cross_boundaries, f)?
+            }?
+            TransformedNode.new(
+                ExecNode.NetworkShuffle(NetworkShuffleExec {
+                    properties: move ns.properties,
+                    producer_partition_count: ns.producer_partition_count,
+                    hash_keys: move ns.hash_keys,
+                    input_stage: Box.new(move new_stage),
+                    mode: ns.mode
+                }),
+                changed,
+                visit
+            )
+        }
+        .NetworkBroadcast(nb) => {
+            if !cross_boundaries { return TransformedNode.no(ExecNode.NetworkBroadcast(move nb)) }
+            let stage = nb.input_stage.take()
+            let (new_stage, changed, visit) = rec_map_stage_plan(move stage) { move p =>
+                transform_exec_tree_up(move p, cross_boundaries, f)?
+            }?
+            TransformedNode.new(
+                ExecNode.NetworkBroadcast(NetworkBroadcastExec {
+                    properties: move nb.properties,
+                    input_stage: Box.new(move new_stage)
+                }),
+                changed,
+                visit
+            )
+        }
+    }
+}
+
+/// Bottom-up (post-order) plan tree rewriter: transforms children before applying `f` to the parent.
+/// Matches `common/recursion.rs::transform_up_async` control-flow rules for `Continue`, `Jump`, `Stop`.
+pub fn transform_exec_tree_up(
+    move root: ExecNode,
+    cross_boundaries: bool,
+    f: (move ExecNode) -> TransformedNode fails E
+) -> TransformedNode fails E {
+    let children_res = rec_map_children_up(move root, cross_boundaries, f)?
+    match children_res.visit {
+        .Continue => {
+            let parent_res = f(move children_res.node)?
+            TransformedNode.new(
+                move parent_res.node,
+                children_res.transformed || parent_res.transformed,
+                parent_res.visit
+            )
+        }
+        .Jump | .Stop => children_res
+    }
+}
+
+// ── Upstream TreeNodeExt ports (dt_ctx, driver_path, task_count) ─────────────
+
+/// Pre-order traversal propagating `DistributedTaskContext` through task-isolating `Union` nodes
+/// and stopping at network boundaries. Port of `common/recursion.rs::apply_with_dt_ctx`.
+pub fn apply_with_dt_ctx(
+    root: ExecNode,
+    ctx: DistributedTaskContext,
+    f: (ExecNode, DistributedTaskContext) -> TreeVisitResult fails E
+) -> TreeVisitResult fails E {
+    match f(root, ctx)? {
+        .Stop => return .Stop
+        .Jump => return .Continue
+        .Continue => ()
+    }
+    match root {
+        .ParquetScan { .. } | .NetworkCoalesce(_) | .NetworkShuffle(_) | .NetworkBroadcast(_) => .Continue
+        .Filter { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .Projection { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .Aggregate { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .Sort { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .SortPreservingMerge { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .CoalescePartitions { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .Repartition { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .GlobalLimit { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .LocalLimit { input, .. } => apply_with_dt_ctx(input.view(), ctx, f)?
+        .Broadcast(b) => apply_with_dt_ctx(b.input.view(), ctx, f)?
+        .HashJoin { left, right, .. } => {
+            if apply_with_dt_ctx(left.view(), ctx, f)? == .Stop { return .Stop }
+            apply_with_dt_ctx(right.view(), ctx, f)?
+        }
+        .Union { inputs, task_idx_map, .. } => {
+            if !task_idx_map.is_empty() {
+                if ctx.task_index < task_idx_map.len() {
+                    for assignment in task_idx_map[ctx.task_index] {
+                        if assignment.child_index < inputs.len() {
+                            if apply_with_dt_ctx(inputs[assignment.child_index], assignment.context, f)? == .Stop {
+                                return .Stop
+                            }
+                        }
+                    }
+                }
+                return .Continue
+            }
+            for child in inputs {
+                if apply_with_dt_ctx(child, ctx, f)? == .Stop { return .Stop }
+            }
+            .Continue
+        }
+        .CustomExtension { children, .. } => {
+            for child in children {
+                if apply_with_dt_ctx(child, ctx, f)? == .Stop { return .Stop }
+            }
+            .Continue
+        }
+    }
+}
+
+/// Pre-order traversal along the driver path: follows the probe (`right`) side of `HashJoin` and
+/// skips the build (`left`) side. Port of `common/recursion.rs::apply_driver_path`.
+pub fn apply_driver_path(
+    root: ExecNode,
+    f: ExecNode -> TreeVisitResult fails E
+) -> TreeVisitResult fails E {
+    match f(root)? {
+        .Stop => return .Stop
+        .Jump => return .Continue
+        .Continue => ()
+    }
+    match root {
+        .ParquetScan { .. } => .Continue
+        .Filter { input, .. } => apply_driver_path(input.view(), f)?
+        .Projection { input, .. } => apply_driver_path(input.view(), f)?
+        .Aggregate { input, .. } => apply_driver_path(input.view(), f)?
+        .Sort { input, .. } => apply_driver_path(input.view(), f)?
+        .SortPreservingMerge { input, .. } => apply_driver_path(input.view(), f)?
+        .CoalescePartitions { input, .. } => apply_driver_path(input.view(), f)?
+        .Repartition { input, .. } => apply_driver_path(input.view(), f)?
+        .GlobalLimit { input, .. } => apply_driver_path(input.view(), f)?
+        .LocalLimit { input, .. } => apply_driver_path(input.view(), f)?
+        .Broadcast(b) => apply_driver_path(b.input.view(), f)?
+        .HashJoin { right, .. } => apply_driver_path(right.view(), f)?
+        .Union { inputs, .. } => {
+            for child in inputs {
+                if apply_driver_path(child, f)? == .Stop { return .Stop }
+            }
+            .Continue
+        }
+        .CustomExtension { children, .. } => {
+            for child in children {
+                if apply_driver_path(child, f)? == .Stop { return .Stop }
+            }
+            .Continue
+        }
+        .NetworkCoalesce(nc) => {
+            if !nc.input_stage.view().workers.is_empty() { return .Continue }
+            apply_driver_path(nc.input_stage.view().plan.view(), f)?
+        }
+        .NetworkShuffle(ns) => {
+            if !ns.input_stage.view().workers.is_empty() { return .Continue }
+            apply_driver_path(ns.input_stage.view().plan.view(), f)?
+        }
+        .NetworkBroadcast(nb) => {
+            if !nb.input_stage.view().workers.is_empty() { return .Continue }
+            apply_driver_path(nb.input_stage.view().plan.view(), f)?
+        }
+    }
+}
+
+/// Top-down rewriter propagating `DistributedTaskContext` across task-isolating `Union` nodes
+/// and stopping at network boundaries. Port of `common/recursion.rs::transform_down_with_dt_ctx`.
+pub fn transform_down_with_dt_ctx(
+    move root: ExecNode,
+    dt_ctx: DistributedTaskContext,
+    f: (move ExecNode, DistributedTaskContext) -> TransformedNode fails E
+) -> TransformedNode fails E {
+    let cur = f(move root, dt_ctx)?
+    if cur.visit == .Stop { return cur }
+    if cur.visit != .Continue || cur.node.is_network_boundary() {
+        return TransformedNode.new(move cur.node, cur.transformed, .Continue)
+    }
+    let children_res = match move cur.node {
+        .ParquetScan { name, properties, desired_tasks } => {
+            TransformedNode.no(ExecNode.ParquetScan { name: move name, properties: move properties, desired_tasks })
+        }
+        .Filter { input, predicate_desc } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(ExecNode.Filter { input: Box.new(move r.node), predicate_desc: move predicate_desc }, r.transformed, r.visit)
+        }
+        .Projection { input, properties } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(ExecNode.Projection { input: Box.new(move r.node), properties: move properties }, r.transformed, r.visit)
+        }
+        .Aggregate { mode, input, properties } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(ExecNode.Aggregate { mode, input: Box.new(move r.node), properties: move properties }, r.transformed, r.visit)
+        }
+        .Sort { input, fetch, preserve_partitioning, ordering } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(
+                ExecNode.Sort { input: Box.new(move r.node), fetch, preserve_partitioning, ordering: move ordering },
+                r.transformed,
+                r.visit
+            )
+        }
+        .SortPreservingMerge { input, fetch, ordering } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(
+                ExecNode.SortPreservingMerge { input: Box.new(move r.node), fetch, ordering: move ordering },
+                r.transformed,
+                r.visit
+            )
+        }
+        .CoalescePartitions { input, fetch } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(ExecNode.CoalescePartitions { input: Box.new(move r.node), fetch }, r.transformed, r.visit)
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(
+                ExecNode.Repartition { input: Box.new(move r.node), partition_count, hash_keys: move hash_keys },
+                r.transformed,
+                r.visit
+            )
+        }
+        .GlobalLimit { input, skip, fetch } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(ExecNode.GlobalLimit { input: Box.new(move r.node), skip, fetch }, r.transformed, r.visit)
+        }
+        .LocalLimit { input, fetch } => {
+            let r = transform_down_with_dt_ctx(input.take(), dt_ctx, f)?
+            TransformedNode.new(ExecNode.LocalLimit { input: Box.new(move r.node), fetch }, r.transformed, r.visit)
+        }
+        .Broadcast(b) => {
+            let r = transform_down_with_dt_ctx(b.input.take(), dt_ctx, f)?
+            TransformedNode.new(
+                ExecNode.Broadcast(BroadcastExec {
+                    input: Box.new(move r.node),
+                    consumer_task_count: b.consumer_task_count,
+                    properties: move b.properties
+                }),
+                r.transformed,
+                r.visit
+            )
+        }
+        .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+            let rl = transform_down_with_dt_ctx(left.take(), dt_ctx, f)?
+            if rl.visit == .Stop {
+                return TransformedNode.new(
+                    ExecNode.HashJoin {
+                        left: Box.new(move rl.node),
+                        right: move right,
+                        mode,
+                        properties: move properties,
+                        join_type,
+                        null_aware
+                    },
+                    cur.transformed || rl.transformed,
+                    .Stop
+                )
+            }
+            let rr = transform_down_with_dt_ctx(right.take(), dt_ctx, f)?
+            TransformedNode.new(
+                ExecNode.HashJoin {
+                    left: Box.new(move rl.node),
+                    right: Box.new(move rr.node),
+                    mode,
+                    properties: move properties,
+                    join_type,
+                    null_aware
+                },
+                rl.transformed || rr.transformed,
+                rr.visit
+            )
+        }
+        .Union { inputs, properties, task_idx_map } => {
+            let out = Vec.with_capacity<ExecNode>(inputs.len())
+            let changed = false
+            let stopped = false
+            if !task_idx_map.is_empty() {
+                let child_ctxs: Vec<Option<DistributedTaskContext>> = Vec.filled(inputs.len(), .None)
+                if dt_ctx.task_index < task_idx_map.len() {
+                    for assignment in task_idx_map[dt_ctx.task_index] {
+                        if assignment.child_index < child_ctxs.len() {
+                            child_ctxs[assignment.child_index] = .Some(assignment.context)
+                        }
+                    }
+                }
+                let idx: u64 = 0
+                for child in move inputs {
+                    if stopped {
+                        out.push(move child)
+                    } else if child_ctxs[idx] is .Some(c_ctx) {
+                        let r = transform_down_with_dt_ctx(move child, c_ctx, f)?
+                        if r.transformed { changed = true }
+                        if r.visit == .Stop { stopped = true }
+                        out.push(move r.node)
+                    } else {
+                        out.push(move child)
+                    }
+                    idx += 1
+                }
+            } else {
+                for child in move inputs {
+                    if stopped {
+                        out.push(move child)
+                    } else {
+                        let r = transform_down_with_dt_ctx(move child, dt_ctx, f)?
+                        if r.transformed { changed = true }
+                        if r.visit == .Stop { stopped = true }
+                        out.push(move r.node)
+                    }
+                }
+            }
+            let visit: TreeVisitResult = if stopped { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.Union { inputs: move out, properties: move properties, task_idx_map: move task_idx_map },
+                changed,
+                visit
+            )
+        }
+        .CustomExtension { tag, payload, children, properties } => {
+            let out = Vec.with_capacity<ExecNode>(children.len())
+            let changed = false
+            let stopped = false
+            for child in move children {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let r = transform_down_with_dt_ctx(move child, dt_ctx, f)?
+                    if r.transformed { changed = true }
+                    if r.visit == .Stop { stopped = true }
+                    out.push(move r.node)
+                }
+            }
+            let visit: TreeVisitResult = if stopped { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.CustomExtension {
+                    tag: move tag,
+                    payload: move payload,
+                    children: move out,
+                    properties: move properties
+                },
+                changed,
+                visit
+            )
+        }
+        other => TransformedNode.no(move other)
+    }
+    let visit: TreeVisitResult = if children_res.visit == .Stop { .Stop } else { .Continue }
+    TransformedNode.new(move children_res.node, cur.transformed || children_res.transformed, visit)
+}
+
+/// Bottom-up rewriter propagating task counts across task-isolating `Union`s and local network
+/// boundaries. Remote network boundaries (`!workers.is_empty()`) are not descended into.
+/// Port of `common/recursion.rs::transform_up_with_task_count`.
+pub fn transform_up_with_task_count(
+    move root: ExecNode,
+    task_count: u64,
+    f: (move ExecNode, u64) -> TransformedNode fails E
+) -> TransformedNode fails { QueryError, E } {
+    let children_res = match move root {
+        .ParquetScan { name, properties, desired_tasks } => {
+            TransformedNode.no(ExecNode.ParquetScan { name: move name, properties: move properties, desired_tasks })
+        }
+        .Filter { input, predicate_desc } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.Filter { input: Box.new(move r.node), predicate_desc: move predicate_desc }, r.transformed, r.visit)
+        }
+        .Projection { input, properties } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.Projection { input: Box.new(move r.node), properties: move properties }, r.transformed, r.visit)
+        }
+        .Aggregate { mode, input, properties } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.Aggregate { mode, input: Box.new(move r.node), properties: move properties }, r.transformed, r.visit)
+        }
+        .Sort { input, fetch, preserve_partitioning, ordering } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.Sort { input: Box.new(move r.node), fetch, preserve_partitioning, ordering: move ordering },
+                r.transformed,
+                r.visit
+            )
+        }
+        .SortPreservingMerge { input, fetch, ordering } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.SortPreservingMerge { input: Box.new(move r.node), fetch, ordering: move ordering },
+                r.transformed,
+                r.visit
+            )
+        }
+        .CoalescePartitions { input, fetch } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.CoalescePartitions { input: Box.new(move r.node), fetch }, r.transformed, r.visit)
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.Repartition { input: Box.new(move r.node), partition_count, hash_keys: move hash_keys },
+                r.transformed,
+                r.visit
+            )
+        }
+        .GlobalLimit { input, skip, fetch } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.GlobalLimit { input: Box.new(move r.node), skip, fetch }, r.transformed, r.visit)
+        }
+        .LocalLimit { input, fetch } => {
+            let r = transform_up_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.LocalLimit { input: Box.new(move r.node), fetch }, r.transformed, r.visit)
+        }
+        .Broadcast(b) => {
+            let r = transform_up_with_task_count(b.input.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.Broadcast(BroadcastExec {
+                    input: Box.new(move r.node),
+                    consumer_task_count: b.consumer_task_count,
+                    properties: move b.properties
+                }),
+                r.transformed,
+                r.visit
+            )
+        }
+        .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+            let rl = transform_up_with_task_count(left.take(), task_count, f)?
+            if rl.visit == .Stop {
+                return TransformedNode.new(
+                    ExecNode.HashJoin {
+                        left: Box.new(move rl.node),
+                        right: move right,
+                        mode,
+                        properties: move properties,
+                        join_type,
+                        null_aware
+                    },
+                    rl.transformed,
+                    .Stop
+                )
+            }
+            let rr = transform_up_with_task_count(right.take(), task_count, f)?
+            let visit: TreeVisitResult = if rr.visit == .Stop { .Stop }
+                else if rl.visit == .Jump && rr.visit == .Jump { .Jump }
+                else { .Continue }
+            TransformedNode.new(
+                ExecNode.HashJoin {
+                    left: Box.new(move rl.node),
+                    right: Box.new(move rr.node),
+                    mode,
+                    properties: move properties,
+                    join_type,
+                    null_aware
+                },
+                rl.transformed || rr.transformed,
+                visit
+            )
+        }
+        .Union { inputs, properties, task_idx_map } => {
+            let child_tcs: Vec<u64> = if !task_idx_map.is_empty() {
+                child_task_counts(task_idx_map, inputs.len())?
+            } else {
+                Vec.filled(inputs.len(), task_count)
+            }
+            let out = Vec.with_capacity<ExecNode>(inputs.len())
+            let changed = false
+            let stopped = false
+            let any_continue = false
+            let saw_jump = false
+            let idx: u64 = 0
+            for child in move inputs {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let c_tc = std.num.max(1u64, child_tcs[idx])
+                    let r = transform_up_with_task_count(move child, c_tc, f)?
+                    if r.transformed { changed = true }
+                    match r.visit {
+                        .Stop => stopped = true
+                        .Continue => any_continue = true
+                        .Jump => saw_jump = true
+                    }
+                    out.push(move r.node)
+                }
+                idx += 1
+            }
+            let visit: TreeVisitResult = if stopped { .Stop }
+                else if saw_jump && !any_continue { .Jump }
+                else { .Continue }
+            TransformedNode.new(
+                ExecNode.Union { inputs: move out, properties: move properties, task_idx_map: move task_idx_map },
+                changed,
+                visit
+            )
+        }
+        .CustomExtension { tag, payload, children, properties } => {
+            let out = Vec.with_capacity<ExecNode>(children.len())
+            let changed = false
+            let stopped = false
+            let any_continue = false
+            let saw_jump = false
+            for child in move children {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let r = transform_up_with_task_count(move child, task_count, f)?
+                    if r.transformed { changed = true }
+                    match r.visit {
+                        .Stop => stopped = true
+                        .Continue => any_continue = true
+                        .Jump => saw_jump = true
+                    }
+                    out.push(move r.node)
+                }
+            }
+            let visit: TreeVisitResult = if stopped { .Stop }
+                else if saw_jump && !any_continue { .Jump }
+                else { .Continue }
+            TransformedNode.new(
+                ExecNode.CustomExtension {
+                    tag: move tag,
+                    payload: move payload,
+                    children: move out,
+                    properties: move properties
+                },
+                changed,
+                visit
+            )
+        }
+        .NetworkCoalesce(nc) => {
+            if !nc.input_stage.view().workers.is_empty() {
+                TransformedNode.no(ExecNode.NetworkCoalesce(move nc))
+            } else {
+                let stage = nc.input_stage.take()
+                let stage_tc = stage.task_count
+                let old_plan = stage.plan.take()
+                let r = transform_up_with_task_count(move old_plan, stage_tc, f)?
+                let new_stage = ExecutionStage {
+                    query_id: stage.query_id,
+                    num: stage.num,
+                    plan: Box.new(move r.node),
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move stage.input_stages
+                }
+                TransformedNode.new(
+                    ExecNode.NetworkCoalesce(NetworkCoalesceExec {
+                        properties: move nc.properties,
+                        input_stage: Box.new(move new_stage),
+                        consumer_tasks: nc.consumer_tasks
+                    }),
+                    r.transformed,
+                    r.visit
+                )
+            }
+        }
+        .NetworkShuffle(ns) => {
+            if !ns.input_stage.view().workers.is_empty() {
+                TransformedNode.no(ExecNode.NetworkShuffle(move ns))
+            } else {
+                let stage = ns.input_stage.take()
+                let stage_tc = stage.task_count
+                let old_plan = stage.plan.take()
+                let r = transform_up_with_task_count(move old_plan, stage_tc, f)?
+                let new_stage = ExecutionStage {
+                    query_id: stage.query_id,
+                    num: stage.num,
+                    plan: Box.new(move r.node),
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move stage.input_stages
+                }
+                TransformedNode.new(
+                    ExecNode.NetworkShuffle(NetworkShuffleExec {
+                        properties: move ns.properties,
+                        producer_partition_count: ns.producer_partition_count,
+                        hash_keys: move ns.hash_keys,
+                        input_stage: Box.new(move new_stage),
+                        mode: ns.mode
+                    }),
+                    r.transformed,
+                    r.visit
+                )
+            }
+        }
+        .NetworkBroadcast(nb) => {
+            if !nb.input_stage.view().workers.is_empty() {
+                TransformedNode.no(ExecNode.NetworkBroadcast(move nb))
+            } else {
+                let stage = nb.input_stage.take()
+                let stage_tc = stage.task_count
+                let old_plan = stage.plan.take()
+                let r = transform_up_with_task_count(move old_plan, stage_tc, f)?
+                let new_stage = ExecutionStage {
+                    query_id: stage.query_id,
+                    num: stage.num,
+                    plan: Box.new(move r.node),
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move stage.input_stages
+                }
+                TransformedNode.new(
+                    ExecNode.NetworkBroadcast(NetworkBroadcastExec {
+                        properties: move nb.properties,
+                        input_stage: Box.new(move new_stage)
+                    }),
+                    r.transformed,
+                    r.visit
+                )
+            }
+        }
+    }
+    match children_res.visit {
+        .Continue => {
+            let parent_res = f(move children_res.node, task_count)?
+            TransformedNode.new(
+                move parent_res.node,
+                children_res.transformed || parent_res.transformed,
+                parent_res.visit
+            )
+        }
+        .Jump | .Stop => children_res
+    }
+}
+
+/// Top-down rewriter propagating task counts across task-isolating `Union`s and local network
+/// boundaries. Remote network boundaries (`!workers.is_empty()`) are not descended into.
+/// Port of `common/recursion.rs::transform_down_with_task_count`.
+pub fn transform_down_with_task_count(
+    move root: ExecNode,
+    task_count: u64,
+    f: (move ExecNode, u64) -> TransformedNode fails E
+) -> TransformedNode fails { QueryError, E } {
+    let cur = f(move root, task_count)?
+    if cur.visit == .Stop { return cur }
+    if cur.visit != .Continue {
+        return TransformedNode.new(move cur.node, cur.transformed, .Continue)
+    }
+    let children_res = match move cur.node {
+        .ParquetScan { name, properties, desired_tasks } => {
+            TransformedNode.no(ExecNode.ParquetScan { name: move name, properties: move properties, desired_tasks })
+        }
+        .Filter { input, predicate_desc } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.Filter { input: Box.new(move r.node), predicate_desc: move predicate_desc }, r.transformed, r.visit)
+        }
+        .Projection { input, properties } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.Projection { input: Box.new(move r.node), properties: move properties }, r.transformed, r.visit)
+        }
+        .Aggregate { mode, input, properties } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.Aggregate { mode, input: Box.new(move r.node), properties: move properties }, r.transformed, r.visit)
+        }
+        .Sort { input, fetch, preserve_partitioning, ordering } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.Sort { input: Box.new(move r.node), fetch, preserve_partitioning, ordering: move ordering },
+                r.transformed,
+                r.visit
+            )
+        }
+        .SortPreservingMerge { input, fetch, ordering } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.SortPreservingMerge { input: Box.new(move r.node), fetch, ordering: move ordering },
+                r.transformed,
+                r.visit
+            )
+        }
+        .CoalescePartitions { input, fetch } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.CoalescePartitions { input: Box.new(move r.node), fetch }, r.transformed, r.visit)
+        }
+        .Repartition { input, partition_count, hash_keys } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.Repartition { input: Box.new(move r.node), partition_count, hash_keys: move hash_keys },
+                r.transformed,
+                r.visit
+            )
+        }
+        .GlobalLimit { input, skip, fetch } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.GlobalLimit { input: Box.new(move r.node), skip, fetch }, r.transformed, r.visit)
+        }
+        .LocalLimit { input, fetch } => {
+            let r = transform_down_with_task_count(input.take(), task_count, f)?
+            TransformedNode.new(ExecNode.LocalLimit { input: Box.new(move r.node), fetch }, r.transformed, r.visit)
+        }
+        .Broadcast(b) => {
+            let r = transform_down_with_task_count(b.input.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.Broadcast(BroadcastExec {
+                    input: Box.new(move r.node),
+                    consumer_task_count: b.consumer_task_count,
+                    properties: move b.properties
+                }),
+                r.transformed,
+                r.visit
+            )
+        }
+        .HashJoin { left, right, mode, properties, join_type, null_aware } => {
+            let rl = transform_down_with_task_count(left.take(), task_count, f)?
+            if rl.visit == .Stop {
+                return TransformedNode.new(
+                    ExecNode.HashJoin {
+                        left: Box.new(move rl.node),
+                        right: move right,
+                        mode,
+                        properties: move properties,
+                        join_type,
+                        null_aware
+                    },
+                    cur.transformed || rl.transformed,
+                    .Stop
+                )
+            }
+            let rr = transform_down_with_task_count(right.take(), task_count, f)?
+            TransformedNode.new(
+                ExecNode.HashJoin {
+                    left: Box.new(move rl.node),
+                    right: Box.new(move rr.node),
+                    mode,
+                    properties: move properties,
+                    join_type,
+                    null_aware
+                },
+                rl.transformed || rr.transformed,
+                rr.visit
+            )
+        }
+        .Union { inputs, properties, task_idx_map } => {
+            let child_tcs: Vec<u64> = if !task_idx_map.is_empty() {
+                child_task_counts(task_idx_map, inputs.len())?
+            } else {
+                Vec.filled(inputs.len(), task_count)
+            }
+            let out = Vec.with_capacity<ExecNode>(inputs.len())
+            let changed = false
+            let stopped = false
+            let idx: u64 = 0
+            for child in move inputs {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let c_tc = std.num.max(1u64, child_tcs[idx])
+                    let r = transform_down_with_task_count(move child, c_tc, f)?
+                    if r.transformed { changed = true }
+                    if r.visit == .Stop { stopped = true }
+                    out.push(move r.node)
+                }
+                idx += 1
+            }
+            let visit: TreeVisitResult = if stopped { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.Union { inputs: move out, properties: move properties, task_idx_map: move task_idx_map },
+                changed,
+                visit
+            )
+        }
+        .CustomExtension { tag, payload, children, properties } => {
+            let out = Vec.with_capacity<ExecNode>(children.len())
+            let changed = false
+            let stopped = false
+            for child in move children {
+                if stopped {
+                    out.push(move child)
+                } else {
+                    let r = transform_down_with_task_count(move child, task_count, f)?
+                    if r.transformed { changed = true }
+                    if r.visit == .Stop { stopped = true }
+                    out.push(move r.node)
+                }
+            }
+            let visit: TreeVisitResult = if stopped { .Stop } else { .Continue }
+            TransformedNode.new(
+                ExecNode.CustomExtension {
+                    tag: move tag,
+                    payload: move payload,
+                    children: move out,
+                    properties: move properties
+                },
+                changed,
+                visit
+            )
+        }
+        .NetworkCoalesce(nc) => {
+            if !nc.input_stage.view().workers.is_empty() {
+                TransformedNode.no(ExecNode.NetworkCoalesce(move nc))
+            } else {
+                let stage = nc.input_stage.take()
+                let stage_tc = stage.task_count
+                let old_plan = stage.plan.take()
+                let r = transform_down_with_task_count(move old_plan, stage_tc, f)?
+                let new_stage = ExecutionStage {
+                    query_id: stage.query_id,
+                    num: stage.num,
+                    plan: Box.new(move r.node),
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move stage.input_stages
+                }
+                TransformedNode.new(
+                    ExecNode.NetworkCoalesce(NetworkCoalesceExec {
+                        properties: move nc.properties,
+                        input_stage: Box.new(move new_stage),
+                        consumer_tasks: nc.consumer_tasks
+                    }),
+                    r.transformed,
+                    r.visit
+                )
+            }
+        }
+        .NetworkShuffle(ns) => {
+            if !ns.input_stage.view().workers.is_empty() {
+                TransformedNode.no(ExecNode.NetworkShuffle(move ns))
+            } else {
+                let stage = ns.input_stage.take()
+                let stage_tc = stage.task_count
+                let old_plan = stage.plan.take()
+                let r = transform_down_with_task_count(move old_plan, stage_tc, f)?
+                let new_stage = ExecutionStage {
+                    query_id: stage.query_id,
+                    num: stage.num,
+                    plan: Box.new(move r.node),
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move stage.input_stages
+                }
+                TransformedNode.new(
+                    ExecNode.NetworkShuffle(NetworkShuffleExec {
+                        properties: move ns.properties,
+                        producer_partition_count: ns.producer_partition_count,
+                        hash_keys: move ns.hash_keys,
+                        input_stage: Box.new(move new_stage),
+                        mode: ns.mode
+                    }),
+                    r.transformed,
+                    r.visit
+                )
+            }
+        }
+        .NetworkBroadcast(nb) => {
+            if !nb.input_stage.view().workers.is_empty() {
+                TransformedNode.no(ExecNode.NetworkBroadcast(move nb))
+            } else {
+                let stage = nb.input_stage.take()
+                let stage_tc = stage.task_count
+                let old_plan = stage.plan.take()
+                let r = transform_down_with_task_count(move old_plan, stage_tc, f)?
+                let new_stage = ExecutionStage {
+                    query_id: stage.query_id,
+                    num: stage.num,
+                    plan: Box.new(move r.node),
+                    task_count: stage.task_count,
+                    workers: move stage.workers,
+                    input_stages: move stage.input_stages
+                }
+                TransformedNode.new(
+                    ExecNode.NetworkBroadcast(NetworkBroadcastExec {
+                        properties: move nb.properties,
+                        input_stage: Box.new(move new_stage)
+                    }),
+                    r.transformed,
+                    r.visit
+                )
+            }
+        }
+    }
+    let visit: TreeVisitResult = if children_res.visit == .Stop { .Stop } else { .Continue }
+    TransformedNode.new(move children_res.node, cur.transformed || children_res.transformed, visit)
+}
+
+// ── StageGraph DAG validation & recursive mapping ────────────────────────────
+
+priv fn rec_dfs_stage_dag(
+    stage_idx: u64,
+    stages: [ExecutionStage],
+    index_by_num: Map<u64, u64>,
+    mut color: Vec<u8>,
+    mut order: Vec<u64>
+) fails { QueryError } {
+    let stage = stages[stage_idx]
+    if color[stage_idx] == 1u8 {
+        fail QueryError { message: "cycle detected in StageGraph at Stage ${stage.num}" }
+    }
+    if color[stage_idx] == 2u8 { return }
+    color[stage_idx] = 1u8
+    for dep_num in stage.input_stages {
+        let .Some(dep_idx) = index_by_num.get_view(dep_num) else {
+            fail QueryError { message: "Stage ${stage.num} references invalid input stage $dep_num" }
+        }
+        rec_dfs_stage_dag(dep_idx.to_owned(), stages, index_by_num, mut color, mut order)?
+    }
+    color[stage_idx] = 2u8
+    order.push(stage_idx)
+}
+
+priv fn rec_validate_embedded_refs(node: ExecNode, owner_stage: u64, index_by_num: Map<u64, u64>)
+    fails { QueryError } {
+    let _ = visit_exec_tree(node, .PreOrder, false) { n =>
+        match n {
+            .NetworkCoalesce(nc) => {
+                let dep = nc.input_stage.view().num
+                if dep != 0 && !index_by_num.contains(dep) {
+                    fail QueryError { message: "Stage $owner_stage NetworkCoalesce references invalid stage $dep" }
+                }
+                .Jump
+            }
+            .NetworkShuffle(ns) => {
+                let dep = ns.input_stage.view().num
+                if dep != 0 && !index_by_num.contains(dep) {
+                    fail QueryError { message: "Stage $owner_stage NetworkShuffle references invalid stage $dep" }
+                }
+                .Jump
+            }
+            .NetworkBroadcast(nb) => {
+                let dep = nb.input_stage.view().num
+                if dep != 0 && !index_by_num.contains(dep) {
+                    fail QueryError { message: "Stage $owner_stage NetworkBroadcast references invalid stage $dep" }
+                }
+                .Jump
+            }
+            _ => .Continue
+        }
+    }?
+}
+
+priv fn rec_sync_embedded_stages(
+    move node: ExecNode,
+    mapped_stages: [Option<ExecutionStage>],
+    index_by_num: Map<u64, u64>
+) -> ExecNode {
+    let res = transform_exec_tree_down(move node, false) { move n =>
+        match move n {
+            .NetworkCoalesce(nc) => {
+                let dep_num = nc.input_stage.view().num
+                if index_by_num.get_view(dep_num) is .Some(dep_idx) {
+                    if mapped_stages[dep_idx.to_owned()] is .Some(ref_stage) {
+                        return TransformedNode.new(
+                            ExecNode.NetworkCoalesce(NetworkCoalesceExec {
+                                properties: move nc.properties,
+                                input_stage: Box.new(ref_stage.clone()),
+                                consumer_tasks: nc.consumer_tasks
+                            }),
+                            true,
+                            .Jump
+                        )
+                    }
+                }
+                TransformedNode.new(ExecNode.NetworkCoalesce(move nc), false, .Jump)
+            }
+            .NetworkShuffle(ns) => {
+                let dep_num = ns.input_stage.view().num
+                if index_by_num.get_view(dep_num) is .Some(dep_idx) {
+                    if mapped_stages[dep_idx.to_owned()] is .Some(ref_stage) {
+                        return TransformedNode.new(
+                            ExecNode.NetworkShuffle(NetworkShuffleExec {
+                                properties: move ns.properties,
+                                producer_partition_count: ns.producer_partition_count,
+                                hash_keys: move ns.hash_keys,
+                                input_stage: Box.new(ref_stage.clone()),
+                                mode: ns.mode
+                            }),
+                            true,
+                            .Jump
+                        )
+                    }
+                }
+                TransformedNode.new(ExecNode.NetworkShuffle(move ns), false, .Jump)
+            }
+            .NetworkBroadcast(nb) => {
+                let dep_num = nb.input_stage.view().num
+                if index_by_num.get_view(dep_num) is .Some(dep_idx) {
+                    if mapped_stages[dep_idx.to_owned()] is .Some(ref_stage) {
+                        return TransformedNode.new(
+                            ExecNode.NetworkBroadcast(NetworkBroadcastExec {
+                                properties: move nb.properties,
+                                input_stage: Box.new(ref_stage.clone())
+                            }),
+                            true,
+                            .Jump
+                        )
+                    }
+                }
+                TransformedNode.new(ExecNode.NetworkBroadcast(move nb), false, .Jump)
+            }
+            other => TransformedNode.no(move other)
+        }
+    }
+    move res.node
+}
+
+/// Validate `graph` (checking stage numbering, task counts, reference validity, and acyclicity)
+/// and recursively map every stage's plan in topological dependency order (leaves before root),
+/// preserving DAG stage references and synchronizing embedded network boundary stages.
+pub fn map_plan_and_stages(
+    move graph: StageGraph,
+    f: (move ExecNode, u64, u64) -> ExecNode fails E
+) -> StageGraph fails { QueryError, E } {
+    if graph.stages.is_empty() {
+        fail QueryError { message: "StageGraph must contain at least one stage" }
+    }
+    let index_by_num = Map.new<u64, u64>()
+    for i in 0..graph.stages.len() {
+        let s = graph.stages[i]
+        if s.num == 0 {
+            fail QueryError { message: "StageGraph contains invalid stage number 0" }
+        }
+        if s.task_count == 0 {
+            fail QueryError { message: "Stage ${s.num} has invalid task_count 0" }
+        }
+        if index_by_num.contains(s.num) {
+            fail QueryError { message: "StageGraph contains duplicate stage number ${s.num}" }
+        }
+        index_by_num.insert(s.num, i)
+    }
+    let .Some(root_idx_view) = index_by_num.get_view(graph.root_stage) else {
+        fail QueryError { message: "StageGraph root_stage ${graph.root_stage} not found" }
+    }
+    let root_idx = root_idx_view.to_owned()
+
+    for i in 0..graph.stages.len() {
+        rec_validate_embedded_refs(graph.stages[i].plan.view(), graph.stages[i].num, index_by_num)?
+    }
+
+    let color: Vec<u8> = Vec.filled(graph.stages.len(), 0u8)
+    let topo_order = Vec.with_capacity<u64>(graph.stages.len())
+    rec_dfs_stage_dag(root_idx, graph.stages.view_of(), index_by_num, mut color, mut topo_order)?
+    for i in 0..graph.stages.len() {
+        if color[i] == 0u8 {
+            rec_dfs_stage_dag(i, graph.stages.view_of(), index_by_num, mut color, mut topo_order)?
+        }
+    }
+
+    let slots: Vec<Option<ExecutionStage>> = Vec.with_capacity(graph.stages.len())
+    for s in move graph.stages { slots.push(.Some(move s)) }
+    let mapped: Vec<Option<ExecutionStage>> = Vec.with_capacity(slots.len())
+    for _ in 0..slots.len() { mapped.push(.None) }
+
+    for idx in topo_order {
+        let .Some(stage) = std.mem.replace(mut slots[idx], .None) else {
+            fail QueryError { message: "internal StageGraph slot error at index $idx" }
+        }
+        let stage_num = stage.num
+        let stage_tc = stage.task_count
+        let old_plan = stage.plan.take()
+        let synced_plan = rec_sync_embedded_stages(move old_plan, mapped.view_of(), index_by_num)
+        let new_plan = f(move synced_plan, stage_num, stage_tc)?
+        let updated = ExecutionStage {
+            query_id: stage.query_id,
+            num: stage_num,
+            plan: Box.new(move new_plan),
+            task_count: stage_tc,
+            workers: move stage.workers,
+            input_stages: move stage.input_stages
+        }
+        mapped[idx] = .Some(move updated)
+    }
+
+    let out_stages = Vec.with_capacity<ExecutionStage>(mapped.len())
+    for slot in move mapped {
+        if slot is .Some(s) { out_stages.push(move s) }
+    }
+    StageGraph {
+        query_id: graph.query_id,
+        root_stage: graph.root_stage,
+        stages: move out_stages
+    }
+}

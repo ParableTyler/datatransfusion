@@ -1,0 +1,7 @@
+key	value
+sha256_before_d827e85	8aa87d379c0f268364f08f4cdb801122b92206affac8f0a5abbc6c58a853008f
+sha256_after_bloodyarrow_53d8fdb	df48542e8ff083295f59dcb551269c22ecb8651eade3dac423f5225a2893d7c0
+start_load_1m	42.32
+end_load_1m	46.73
+cpus	12
+note	internal_ms uses DataTransfusion stderr elapsed_ns (excluding worker process spawn); wall_ms includes full CLI invocation

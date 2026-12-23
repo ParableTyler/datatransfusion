@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of datafusion-distributed 6.0.0:
+//   src/metrics/task_metrics_rewriter.rs
+//   src/metrics/aggregate_by_name.rs
+//   src/metrics/task_metrics_collector.rs
+namespace datatransfusion
+
+/// Format used when re-attaching distributed task metrics onto an operator tree.
+@derive(Copy, Eq)
+pub enum DistributedMetricsFormat {
+    /// Metrics are aggregated across all tasks without task-id labels.
+    Aggregated,
+    /// Metrics are annotated with `task_id=<N>` labels and preserved per task.
+    PerTask,
+}
+
+/// Errors produced when rewriting a distributed plan or stage with metrics.
+@derive(Copy, Eq)
+pub enum RewriterError {
+    MissingTaskMetrics { task_id: u64 },
+    InsufficientOperatorMetrics { task_id: u64, expected: u64, provided: u64 },
+    PlanNotExecuted,
+}
+
+impl std.Show for RewriterError {
+    fn show(e: RewriterError, mut out: str) {
+        match e {
+            .MissingTaskMetrics { task_id } => out.push("missing metrics for task $task_id"),
+            .InsufficientOperatorMetrics { task_id, expected, provided } => {
+                out.push("not enough metrics for task $task_id: expected at least $expected, provided $provided")
+            }
+            .PlanNotExecuted => out.push("metrics were enabled but the plan was not executed"),
+        }
+    }
+}
+
+/// Context controlling whether task-id labels are attached while rewriting metrics.
+@derive(Eq)
+pub struct RewriteCtx {
+    pub task_id_label: Option<MetricLabel> = .None
+}
+
+pub fn RewriteCtx.default() -> RewriteCtx {
+    RewriteCtx { task_id_label: .None }
+}
+
+pub fn RewriteCtx.from_task_id(task_id: u64) -> RewriteCtx {
+    RewriteCtx { task_id_label: .Some(task_id_label(task_id)) }
+}
+
+pub fn DistributedMetricsFormat.to_rewrite_ctx(fmt: DistributedMetricsFormat, task_id: u64) -> RewriteCtx {
+    match fmt {
+        .Aggregated => RewriteCtx.default(),
+        .PerTask => RewriteCtx.from_task_id(task_id),
+    }
+}
+
+/// Builds the `task_id=<N>` label identifying metrics belonging to `task_id`.
+pub fn task_id_label(task_id: u64) -> MetricLabel {
+    MetricLabel { name: DISTRIBUTED_DATAFUSION_TASK_ID_LABEL, value: "$task_id" }
+}
+
+/// Appends every metric in `metrics` to `out`, preserving original labels and appending `label`.
+pub fn extend_with_task_id_label(
+    mut out: Vec<NamedDistributedMetric>,
+    metrics: Vec<NamedDistributedMetric>,
+    label: MetricLabel,
+) {
+    out.reserve(metrics.len())
+    for metric in metrics {
+        let labels = Vec.with_capacity<MetricLabel>(metric.labels.len() + 1)
+        for existing in metric.labels {
+            labels.push(existing.clone())
+        }
+        labels.push(label.clone())
+        out.push(NamedDistributedMetric {
+            name: metric.name.clone(),
+            value: metric.value.clone(),
+            partition: metric.partition,
+            labels: move labels,
+        })
+    }
+}
+
+/// Appends `node_metrics` to `out`, annotating with the context's `task_id` label when set.
+pub fn RewriteCtx.extend_node_metrics(
+    ctx: RewriteCtx,
+    mut out: Vec<NamedDistributedMetric>,
+    node_metrics: Vec<NamedDistributedMetric>,
+) {
+    if ctx.task_id_label is .Some(label) {
+        extend_with_task_id_label(mut out, node_metrics, label)
+    } else {
+        out.reserve(node_metrics.len())
+        for metric in node_metrics {
+            out.push(metric.clone())
+        }
+    }
+}
+
+priv fn rewriter_labels_contain(labels: Vec<MetricLabel>, target: MetricLabel) -> bool {
+    for item in labels {
+        if item == target { return true }
+    }
+    false
+}
+
+priv fn rewriter_retain_shared_labels(current: Vec<MetricLabel>, other: Vec<MetricLabel>) -> Vec<MetricLabel> {
+    let shared: Vec<MetricLabel> = []
+    for label in current {
+        if rewriter_labels_contain(other, label) {
+            shared.push(label.clone())
+        }
+    }
+    shared
+}
+
+/// Aggregates metrics by metric name in first-seen deterministic order, keeping only labels
+/// present with the exact same value across all aggregated instances of each metric name.
+/// Port of `src/metrics/aggregate_by_name.rs`.
+pub fn aggregate_metrics_by_name(metrics: Vec<NamedDistributedMetric>) -> Vec<NamedDistributedMetric> {
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let values: Vec<DistributedMetricValue> = []
+    let shared_labels: Vec<Vec<MetricLabel>> = []
+
+    for metric in metrics {
+        if index.lookup(metric.name) is .Some(pos) {
+            values[pos].aggregate(metric.value)
+            shared_labels[pos] = rewriter_retain_shared_labels(shared_labels[pos], metric.labels)
+        } else {
+            let pos = names.len()
+            let key = metric.name.clone()
+            names.push(key.clone())
+            index.insert(move key, pos)
+            let accum = metric.value.new_empty()
+            accum.aggregate(metric.value)
+            values.push(move accum)
+            shared_labels.push(metric.labels.clone())
+        }
+    }
+
+    let result = Vec.with_capacity<NamedDistributedMetric>(names.len())
+    for i in 0..names.len() {
+        result.push(NamedDistributedMetric {
+            name: names[i].clone(),
+            value: values[i].clone(),
+            partition: .None,
+            labels: shared_labels[i].clone(),
+        })
+    }
+    result
+}
+
+/// Per-operator, per-task recorded metric batch.
+@derive(Eq)
+pub struct OperatorMetricsRecord {
+    pub operator_index: u64
+    pub task_id: u64
+    pub metrics: Vec<NamedDistributedMetric>
+}
+
+/// Complete metrics payload reported by a single worker task.
+@derive(Eq)
+pub struct TaskMetricsCollection {
+    pub task_id: u64
+    pub operator_metrics: Vec<OperatorMetricsRecord>
+    pub task_data_metrics: Option<TaskDataMetricsSnapshot> = .None
+}
+
+/// Operator tree node used to collect and re-attach distributed metrics in pre-order traversal,
+/// stopping at network boundaries and optionally routing active children per task
+/// (matching `ChildrenIsolatorUnionExec`).
+pub struct OperatorNode {
+    pub operator_index: u64
+    pub name: str
+    pub is_network_boundary: bool = false
+    pub active_children_by_task: Map<u64, Vec<u64>> = Map.new()
+    pub metrics: Vec<NamedDistributedMetric> = []
+    pub children: Vec<OperatorNode> = []
+}
+
+pub fn OperatorNode.leaf(operator_index: u64, name: str, move metrics: Vec<NamedDistributedMetric> = []) -> OperatorNode {
+    OperatorNode {
+        operator_index,
+        name: name.clone(),
+        is_network_boundary: false,
+        active_children_by_task: Map.new(),
+        metrics: move metrics,
+        children: [],
+    }
+}
+
+pub fn OperatorNode.network_boundary(
+    operator_index: u64,
+    name: str,
+    move children: Vec<OperatorNode> = [],
+    move metrics: Vec<NamedDistributedMetric> = [],
+) -> OperatorNode {
+    OperatorNode {
+        operator_index,
+        name: name.clone(),
+        is_network_boundary: true,
+        active_children_by_task: Map.new(),
+        metrics: move metrics,
+        children: move children,
+    }
+}
+
+pub fn OperatorNode.with_children(
+    operator_index: u64,
+    name: str,
+    move children: Vec<OperatorNode>,
+    move metrics: Vec<NamedDistributedMetric> = [],
+) -> OperatorNode {
+    OperatorNode {
+        operator_index,
+        name: name.clone(),
+        is_network_boundary: false,
+        active_children_by_task: Map.new(),
+        metrics: move metrics,
+        children: move children,
+    }
+}
+
+priv fn rewriter_collect_preorder(node: OperatorNode, mut out: Vec<Vec<NamedDistributedMetric>>) {
+    out.push(node.metrics.clone())
+    if node.is_network_boundary { return }
+    for child in node.children {
+        rewriter_collect_preorder(child, mut out)
+    }
+}
+
+/// Collects per-node metrics in pre-order traversal, stopping at network boundary nodes
+/// (including the boundary node itself, without descending into its children).
+/// Port of `src/metrics/task_metrics_collector.rs::collect_plan_metrics`.
+pub fn collect_plan_metrics(root: OperatorNode) -> Vec<Vec<NamedDistributedMetric>> {
+    let out: Vec<Vec<NamedDistributedMetric>> = []
+    rewriter_collect_preorder(root, mut out)
+    out
+}
+
+priv fn rewriter_count_nodes(node: OperatorNode) -> u64 {
+    let count: u64 = 1
+    if node.is_network_boundary { return count }
+    for child in node.children {
+        count += rewriter_count_nodes(child)
+    }
+    count
+}
+
+/// Counts the number of plan nodes visited in pre-order up to and including network boundaries.
+pub fn count_plan_nodes_up_to_network_boundary(root: OperatorNode) -> u64 {
+    rewriter_count_nodes(root)
+}
+
+priv fn rewriter_rewrite_local(
+    ctx: RewriteCtx,
+    node: OperatorNode,
+    metrics: Vec<Vec<NamedDistributedMetric>>,
+    mut idx: u64,
+) -> OperatorNode fails { RewriterError } {
+    if idx >= metrics.len() {
+        fail RewriterError.InsufficientOperatorMetrics {
+            task_id: 0,
+            expected: idx + 1,
+            provided: metrics.len(),
+        }
+    }
+    let node_metrics: Vec<NamedDistributedMetric> = []
+    ctx.extend_node_metrics(mut node_metrics, metrics[idx])
+    idx += 1
+
+    let new_children = Vec.with_capacity<OperatorNode>(node.children.len())
+    if node.is_network_boundary {
+        for child in node.children {
+            new_children.push(child.clone())
+        }
+    } else {
+        for child in node.children {
+            new_children.push(rewriter_rewrite_local(ctx, child, metrics, mut idx)?)
+        }
+    }
+    OperatorNode {
+        operator_index: node.operator_index,
+        name: node.name.clone(),
+        is_network_boundary: node.is_network_boundary,
+        active_children_by_task: node.active_children_by_task.clone(),
+        metrics: move node_metrics,
+        children: move new_children,
+    }
+}
+
+/// Rewrites a local operator tree with pre-order metrics, stopping at network boundaries.
+/// Port of `src/metrics/task_metrics_rewriter.rs::rewrite_local_plan_with_metrics`.
+pub fn rewrite_local_plan_with_metrics(
+    ctx: RewriteCtx,
+    plan: OperatorNode,
+    metrics: Vec<Vec<NamedDistributedMetric>>,
+) -> OperatorNode fails { RewriterError } {
+    let idx: u64 = 0
+    rewriter_rewrite_local(ctx, plan, metrics, mut idx)?
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RewriterOpTaskKey {
+    operator_index: u64
+    task_id: u64
+}
+
+priv fn rewriter_has_task_id_label(labels: Vec<MetricLabel>, task_id_str: str) -> bool {
+    for label in labels {
+        if label.name == DISTRIBUTED_DATAFUSION_TASK_ID_LABEL && label.value == task_id_str {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rewriter_append_with_task_id(
+    mut out: Vec<NamedDistributedMetric>,
+    metrics: Vec<NamedDistributedMetric>,
+    task_id: u64,
+) {
+    let label = task_id_label(task_id)
+    out.reserve(metrics.len())
+    for metric in metrics {
+        if rewriter_has_task_id_label(metric.labels, label.value) {
+            out.push(metric.clone())
+        } else {
+            let labels = Vec.with_capacity<MetricLabel>(metric.labels.len() + 1)
+            for existing in metric.labels {
+                labels.push(existing.clone())
+            }
+            labels.push(label.clone())
+            out.push(NamedDistributedMetric {
+                name: metric.name.clone(),
+                value: metric.value.clone(),
+                partition: metric.partition,
+                labels: move labels,
+            })
+        }
+    }
+}
+
+priv fn rewriter_sorted_u64s(move xs: Vec<u64>) -> Vec<u64> {
+    xs.sort()
+    move xs
+}
+
+priv fn rewriter_collect_task_ids_for_op(
+    entries: Map<RewriterOpTaskKey, Vec<NamedDistributedMetric>>,
+    operator_index: u64,
+) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for key in entries.keys_view() {
+        if key.operator_index == operator_index {
+            ids.push(key.task_id)
+        }
+    }
+    rewriter_sorted_u64s(move ids)
+}
+
+/// Collects per-task, per-operator metrics and re-attaches or aggregates them onto
+/// arbitrary operator trees while preserving `task_id` labels and aggregating by `(operator_index, task_id)`.
+pub struct TaskMetricsRewriter {
+    pub format: DistributedMetricsFormat
+    priv by_op_task: Map<RewriterOpTaskKey, Vec<NamedDistributedMetric>>
+    priv task_collections: Map<u64, TaskMetricsCollection>
+    priv task_data_by_task: Map<u64, TaskDataMetricsSnapshot>
+    priv recorded_operators: Set<u64>
+}
+
+pub fn TaskMetricsRewriter.new(format: DistributedMetricsFormat = .PerTask) -> TaskMetricsRewriter {
+    TaskMetricsRewriter {
+        format,
+        by_op_task: Map.new(),
+        task_collections: Map.new(),
+        task_data_by_task: Map.new(),
+        recorded_operators: Set.new(),
+    }
+}
+
+/// Records all operator and task-level metrics collected from one worker task.
+pub fn TaskMetricsRewriter.record_task_metrics(
+    mut r: TaskMetricsRewriter,
+    collection: TaskMetricsCollection,
+) {
+    let task_id = collection.task_id
+    for record in collection.operator_metrics {
+        let key = RewriterOpTaskKey { operator_index: record.operator_index, task_id: record.task_id }
+        let _ = r.recorded_operators.insert(record.operator_index)
+        if r.by_op_task.lookup(key) is .Some(existing) {
+            existing.reserve(record.metrics.len())
+            for metric in record.metrics {
+                existing.push(metric.clone())
+            }
+            r.by_op_task.insert(key, move existing)
+        } else {
+            r.by_op_task.insert(key, record.metrics.clone())
+        }
+    }
+    if collection.task_data_metrics is .Some(snap) {
+        r.task_data_by_task.insert(task_id, snap)
+    }
+    r.task_collections.insert(task_id, collection.clone())
+}
+
+/// Returns all rewritten metrics for `operator_index` across recorded tasks in ascending `task_id`
+/// order, attaching `task_id` labels when `format == .PerTask`.
+pub fn TaskMetricsRewriter.rewrite_metrics_for_node(
+    r: TaskMetricsRewriter,
+    operator_index: u64,
+) -> Vec<NamedDistributedMetric> {
+    let task_ids = rewriter_collect_task_ids_for_op(r.by_op_task, operator_index)
+    let out: Vec<NamedDistributedMetric> = []
+    for task_id in task_ids {
+        let key = RewriterOpTaskKey { operator_index, task_id }
+        if r.by_op_task.get_view(key) is .Some(samples) {
+            match r.format {
+                .PerTask => rewriter_append_with_task_id(mut out, samples.to_owned(), task_id),
+                .Aggregated => {
+                    for metric in samples.view_of() {
+                        out.push(metric.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns aggregated metrics for `operator_index`:
+/// - In `.PerTask` mode: aggregates samples within each `(operator_index, task_id)` bucket by
+///   metric name while preserving each task's `task_id` label.
+/// - In `.Aggregated` mode: aggregates samples across all tasks for `operator_index` by metric name.
+pub fn TaskMetricsRewriter.aggregated_node_metrics(
+    r: TaskMetricsRewriter,
+    operator_index: u64,
+) -> Vec<NamedDistributedMetric> {
+    match r.format {
+        .Aggregated => {
+            let raw = r.rewrite_metrics_for_node(operator_index)
+            aggregate_metrics_by_name(raw)
+        }
+        .PerTask => {
+            let task_ids = rewriter_collect_task_ids_for_op(r.by_op_task, operator_index)
+            let out: Vec<NamedDistributedMetric> = []
+            for task_id in task_ids {
+                let key = RewriterOpTaskKey { operator_index, task_id }
+                if r.by_op_task.get_view(key) is .Some(samples) {
+                    let annotated: Vec<NamedDistributedMetric> = []
+                    rewriter_append_with_task_id(mut annotated, samples.to_owned(), task_id)
+                    let collapsed = aggregate_metrics_by_name(annotated)
+                    for metric in move collapsed {
+                        out.push(move metric)
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Counts how many operator indices in `0..expected_operators` have no recorded metrics.
+pub fn TaskMetricsRewriter.missing_operator_count(r: TaskMetricsRewriter, expected_operators: u64) -> u64 {
+    let missing: u64 = 0
+    for op_idx in 0..expected_operators {
+        if !r.recorded_operators.contains(op_idx) {
+            missing += 1
+        }
+    }
+    missing
+}
+
+priv fn rewriter_count_missing_in_tree(r: TaskMetricsRewriter, node: OperatorNode) -> u64 {
+    let missing: u64 = if r.recorded_operators.contains(node.operator_index) { 0 } else { 1 }
+    if node.is_network_boundary { return missing }
+    for child in node.children {
+        missing += rewriter_count_missing_in_tree(r, child)
+    }
+    missing
+}
+
+/// Counts how many nodes in `root` (up to network boundaries) have no recorded metrics.
+pub fn TaskMetricsRewriter.missing_operators_for_tree(r: TaskMetricsRewriter, root: OperatorNode) -> u64 {
+    rewriter_count_missing_in_tree(r, root)
+}
+
+/// Gathers task-level lifecycle metrics (`plan_added_at`, `plan_executed_at`, `plan_finished_at`)
+/// across tasks `0..expected_tasks`, annotated with each task's `task_id` label.
+/// Port of `src/metrics/task_metrics_rewriter.rs::stage_metrics`.
+pub fn TaskMetricsRewriter.stage_task_metrics(
+    r: TaskMetricsRewriter,
+    expected_tasks: u64,
+) -> Vec<NamedDistributedMetric> fails { RewriterError } {
+    let out: Vec<NamedDistributedMetric> = []
+    for task_id in 0..expected_tasks {
+        if !r.task_collections.contains(task_id) {
+            fail RewriterError.MissingTaskMetrics { task_id }
+        }
+        if r.task_data_by_task.lookup(task_id) is .Some(snap) {
+            extend_with_task_id_label(mut out, snap.to_metrics(), task_id_label(task_id))
+        }
+    }
+    out
+}
+
+priv fn rewriter_phase1_accumulate(
+    node: OperatorNode,
+    task_id: u64,
+    ctx: RewriteCtx,
+    records: Vec<OperatorMetricsRecord>,
+    mut cursor: u64,
+    mut acc: Map<u64, Vec<NamedDistributedMetric>>,
+) fails { RewriterError } {
+    if cursor >= records.len() {
+        fail RewriterError.InsufficientOperatorMetrics {
+            task_id,
+            expected: cursor + 1,
+            provided: records.len(),
+        }
+    }
+    let bucket = acc.lookup(node.operator_index) ?? []
+    ctx.extend_node_metrics(mut bucket, records[cursor].metrics)
+    acc.insert(node.operator_index, move bucket)
+    cursor += 1
+
+    if node.is_network_boundary { return }
+
+    if node.active_children_by_task.get_view(task_id) is .Some(active_indices) {
+        for child_idx in active_indices.view_of() {
+            if child_idx < node.children.len() {
+                rewriter_phase1_accumulate(
+                    node.children[child_idx],
+                    task_id,
+                    ctx,
+                    records,
+                    mut cursor,
+                    mut acc,
+                )?
+            }
+        }
+    } else {
+        for child in node.children {
+            rewriter_phase1_accumulate(child, task_id, ctx, records, mut cursor, mut acc)?
+        }
+    }
+}
+
+priv fn rewriter_phase2_attach(
+    node: OperatorNode,
+    acc: Map<u64, Vec<NamedDistributedMetric>>,
+) -> OperatorNode {
+    let attached = acc.lookup(node.operator_index) ?? []
+    let new_children = Vec.with_capacity<OperatorNode>(node.children.len())
+    if node.is_network_boundary {
+        for child in node.children {
+            new_children.push(child.clone())
+        }
+    } else {
+        for child in node.children {
+            new_children.push(rewriter_phase2_attach(child, acc))
+        }
+    }
+    OperatorNode {
+        operator_index: node.operator_index,
+        name: node.name.clone(),
+        is_network_boundary: node.is_network_boundary,
+        active_children_by_task: node.active_children_by_task.clone(),
+        metrics: move attached,
+        children: move new_children,
+    }
+}
+
+/// Two-phase stage metrics rewriter matching `task_metrics_rewriter.rs::stage_metrics_rewriter`:
+/// - Phase 1 traverses `root` in pre-order for each task `0..expected_tasks` (skipping unexecuted
+///   tasks with empty `operator_metrics`, respecting network boundaries and per-task child routing),
+///   accumulating metrics keyed by `operator_index`.
+/// - Phase 2 rewrites every node top-down stopping at network boundaries, attaching accumulated
+///   metrics (or empty metrics for nodes inactive across all tasks).
+pub fn TaskMetricsRewriter.rewrite_stage_plan(
+    r: TaskMetricsRewriter,
+    root: OperatorNode,
+    expected_tasks: u64,
+) -> OperatorNode fails { RewriterError } {
+    let acc: Map<u64, Vec<NamedDistributedMetric>> = Map.new()
+    for task_id in 0..expected_tasks {
+        let Some(collection) = r.task_collections.lookup(task_id) else {
+            fail RewriterError.MissingTaskMetrics { task_id }
+        }
+        if collection.operator_metrics.is_empty() {
+            continue
+        }
+        let ctx = r.format.to_rewrite_ctx(task_id)
+        let cursor: u64 = 0
+        rewriter_phase1_accumulate(root, task_id, ctx, collection.operator_metrics, mut cursor, mut acc)?
+    }
+    rewriter_phase2_attach(root, acc)
+}
+
+priv fn rewriter_attach_from_index(r: TaskMetricsRewriter, node: OperatorNode) -> OperatorNode {
+    let attached = r.rewrite_metrics_for_node(node.operator_index)
+    let new_children = Vec.with_capacity<OperatorNode>(node.children.len())
+    if node.is_network_boundary {
+        for child in node.children {
+            new_children.push(child.clone())
+        }
+    } else {
+        for child in node.children {
+            new_children.push(rewriter_attach_from_index(r, child))
+        }
+    }
+    OperatorNode {
+        operator_index: node.operator_index,
+        name: node.name.clone(),
+        is_network_boundary: node.is_network_boundary,
+        active_children_by_task: node.active_children_by_task.clone(),
+        metrics: move attached,
+        children: move new_children,
+    }
+}
+
+/// Rewrites `root` (up to network boundaries) by attaching all recorded metrics per `operator_index`.
+pub fn TaskMetricsRewriter.rewrite_plan(r: TaskMetricsRewriter, root: OperatorNode) -> OperatorNode {
+    rewriter_attach_from_index(r, root)
+}
