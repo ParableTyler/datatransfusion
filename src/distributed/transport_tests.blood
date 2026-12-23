@@ -1,0 +1,86 @@
+namespace bloodfusion
+
+// Connect to an ephemeral loopback port without relying on a running worker.
+priv fn test_socket_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound = addr.with_port(std.sys.Net.local_port(listener)?)
+    let client = std.sys.Net.connect(bound, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    let server = std.sys.Net.accept_nonblocking(listener)?
+    (move client, move server)
+}
+
+test "frame lengths count bytes and preserve empty and binary payloads" {
+    provide { std.sys.Host } {
+        let (client, server) = test_socket_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let text: Vec<u8> = b"one\n\xff\x00abc\n"
+        send_frame(client, text)?
+        assert std.bytes.eq(receive_frame(server, FRAME_TIMEOUT_NS)?, text)
+        send_frame(server, "")?
+        assert receive_frame(client, FRAME_TIMEOUT_NS)?.is_empty()
+    }
+}
+
+priv fn frame_error(bytes: [u8]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let (client, server) = test_socket_pair()?
+    defer std.sys.Net.close_quiet(move client)
+    defer std.sys.Net.close_quiet(move server)
+    std.sys.Net.send(client, bytes)?
+    std.sys.Net.shutdown_write(client)?
+    try {
+        receive_frame(server, FRAME_TIMEOUT_NS)?
+        ""
+    } catch {
+        RpcError { message } => message
+        _ => ?
+    }
+}
+
+test "rejects oversized and truncated frames" {
+    provide { std.sys.Host } {
+        check_frame_size(128 * 1024 * 1024)?
+        assert frame_error(b"\x08\x00\x00\x01")?.contains("128 MiB")
+        assert frame_error(b"\x00\x01")?.contains("truncated")
+        assert frame_error(b"\x00\x00\x00\x02a")?.contains("truncated")
+    }
+}
+
+test "an idle client cannot hold a connection indefinitely" {
+    provide { std.sys.Host } {
+        let (client, server) = test_socket_pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.send(client, b"\x00")?
+        let result = try {
+            receive_frame(server, 10_000_000)?
+            ""
+        } catch {
+            RpcError { message } => message
+            _ => ?
+        }
+        assert result.contains("timed out")
+    }
+}
+
+priv fn echo_once(listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RpcError, std.sys.IoError } {
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = receive_frame(fd, FRAME_TIMEOUT_NS)?
+    send_frame(fd, request)?
+}
+
+test "rpc performs one request and response against a loopback listener" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let bound = addr.with_port(std.sys.Net.local_port(listener)?)
+        let (_, answer) = all { echo_once(listener)?, rpc(bound, "hello")? }
+        assert std.bytes.eq(answer, "hello")
+    }
+}

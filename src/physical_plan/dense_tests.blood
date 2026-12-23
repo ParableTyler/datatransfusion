@@ -1,0 +1,22 @@
+namespace bloodfusion
+
+test "dense and generic groups agree for signed keys, filters, overflow and nulls" {
+    let plan = parse_sql("SELECT k, COUNT(*) AS n, SUM(x) FROM events WHERE x > 0 GROUP BY k ORDER BY k")?
+    let scan = Scan { group: 0, filters: [1], aggregates: [std.u64.MAX, 1] }
+    let columns: Vec<bloodarrow.Column> = [
+        bloodarrow.Column { values: [-1, 0, 0, -1], valid: [] },
+        bloodarrow.Column { values: [4, std.i64.MAX, std.i64.MAX, -3], valid: [] },
+    ]
+    let state = DenseCounts { bins: [] }
+    assert accumulate_dense(columns, plan, scan, mut state)
+    let g = Groups.new(plan)
+    merge_dense(state, plan, mut g)
+    let general = Groups.new(plan)
+    aggregate_batch(columns, 3, [0, 1, 2], plan, scan, mut general)
+    assert finish(move g.rows, plan) == finish(move general.rows, plan)
+    columns[1].valid = [false, true, true, true]
+    assert !accumulate_dense(columns, plan, scan, mut state)
+    columns[1].valid.clear()
+    columns[0].values = [std.i64.MIN, 0, 5, std.i64.MAX]
+    assert !accumulate_dense(columns, plan, scan, mut state)
+}

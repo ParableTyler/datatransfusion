@@ -1,0 +1,139 @@
+namespace bloodfusion
+
+pub struct BenchError { pub message: str }
+
+pub struct Sample {
+    pub nanos: u64
+    pub tsv: str
+}
+
+// Each CLI reports elapsed seconds to three decimal places, including a possible 0.000.
+priv fn cli_time(seconds: str) -> u64 fails { BenchError } {
+    let parts = seconds.split(".")
+    if parts.len() == 2 && !parts[0].is_empty() && parts[1].len() == 3 {
+        let ms = std.num.parse_u64(std.text.join(parts, "")) ?? std.u64.MAX
+        if ms <= std.u64.MAX / 1000000 { return ms * 1000000 }
+    }
+    fail BenchError { message: "invalid CLI duration '$seconds'" }
+}
+
+priv fn duck_samples(output: str) -> Vec<Sample> fails { BenchError } {
+    let samples: Vec<Sample> = []
+    let rows: Vec<str> = []
+    for line in output.lines() {
+        if line.starts_with("Run Time (s): real ") {
+            let fields = line.split(" ")
+            samples.push(Sample { nanos: cli_time(fields[4])?, tsv: std.text.join(rows, "\n") })
+            rows.clear()
+        } else {
+            rows.push(line.clone())
+        }
+    }
+    if !rows.is_empty() { fail BenchError { message: "missing DuckDB timer" } }
+    samples
+}
+
+// ClickHouse sends one time per query to stderr. Repeated column headers delimit
+// the corresponding TSV results, including runs that returned no rows.
+priv fn click_samples(output: str, stderr: str) -> Vec<Sample> fails { BenchError } {
+    let times = stderr.lines()
+    let lines = output.lines()
+    let samples: Vec<Sample> = []
+    let start: u64 = 1
+    for i in 1..=lines.len() {
+        if i == lines.len() || lines[i] == lines[0] {
+            let index = samples.len() + 1 // Skip CREATE VIEW.
+            if index >= times.len() { fail BenchError { message: "missing ClickHouse timer" } }
+            let rows = lines.slice(start, i)
+            samples.push(Sample { nanos: cli_time(times[index])?, tsv: std.text.join(rows, "\n") })
+            start = i + 1
+        }
+    }
+    if times.len() != samples.len() + 1 { fail BenchError { message: "unexpected ClickHouse timer count" } }
+    samples
+}
+
+priv fn datafusion_samples(output: str) -> Vec<Sample> fails { BenchError } {
+    let samples: Vec<Sample> = []
+    let blocks = output.split("\n\n")
+    for i in 1..blocks.len() { // First block contains the banner and CREATE EXTERNAL TABLE.
+        if blocks[i].is_empty() { continue }
+        let lines = blocks[i].lines()
+        let n = lines.len()
+        if n < 2 || !lines[n - 1].starts_with("Elapsed ") {
+            fail BenchError { message: "missing DataFusion timer" }
+        }
+        let time = lines[n - 1].split(" ")
+        // Empty results have no header. The CLI writes nulls as empty fields.
+        let rows: Vec<str> = []
+        if n > 2 {
+            for j in 1..(n - 2) {
+                let fields = lines[j].split("\t")
+                for field in mut fields {
+                    if field.is_empty() || field == "\"\"" { field = "NULL" }
+                }
+                rows.push(std.text.join(fields, "\t"))
+            }
+        }
+        if lines[n - 2].trim() != "${rows.len()} row(s) fetched." {
+            fail BenchError { message: "unexpected DataFusion row count" }
+        }
+        samples.push(Sample { nanos: cli_time(time[1])?, tsv: std.text.join(rows, "\n") })
+    }
+    samples
+}
+
+priv fn bench_command(engine: str, dir: str, threads: u64, runs: u64, sql: str) -> std.sys.Command fails { BenchError } {
+    let table = if dir == HITS_DIR { "hits" } else { "events" }
+    let path = dir.replace("'", "''")
+    if engine == "duckdb" {
+        let cmd = std.sys.command(".tools/engines/duckdb")
+        cmd.args = ["-no-agent", "-no-init", "-batch", "-bail", "-noheader", "-list", "-separator", "\t",
+            "-c", "SET threads=$threads; CREATE VIEW $table AS SELECT * FROM read_parquet('$path/*.parquet');",
+            "-c", ".timer on"]
+        for _ in 0..runs {
+            cmd.args.push("-c")
+            cmd.args.push(sql.clone())
+        }
+        return cmd
+    }
+    let queries = ""
+    for _ in 0..runs { queries.push("$sql;\n") }
+    if engine == "clickhouse" {
+        let cmd = std.sys.command(".tools/engines/clickhouse")
+        cmd.args = ["local", "--max_threads=$threads", "--time", "--progress=off", "--format", "TSVWithNames",
+            "--format_tsv_null_representation=NULL", "--aggregate_functions_null_for_empty=1",
+            "--query", "CREATE VIEW $table AS SELECT * FROM file('$path/*.parquet', Parquet);\n$queries"]
+        return cmd
+    }
+    if engine == "datafusion" {
+        let cmd = std.sys.command(".tools/engines/datafusion-cli")
+        cmd.env = .Some(["DATAFUSION_SQL_PARSER_ENABLE_IDENT_NORMALIZATION=false", "TOKIO_WORKER_THREADS=$threads", "DATAFUSION_EXECUTION_TARGET_PARTITIONS=$threads"])
+        cmd.args = ["--format", "tsv", "-c", "CREATE EXTERNAL TABLE $table STORED AS PARQUET LOCATION '$path/';\n$queries"]
+        return cmd
+    }
+    fail BenchError { message: "unknown baseline '$engine'" }
+}
+
+/// Repeat one benchmark query in one CLI session. Exclude table registration and startup.
+pub fn baseline(engine: str, dir: str, threads: u64, runs: u64, sql: str) -> Vec<Sample> needs { std.sys.Process } fails { BenchError } {
+    if threads == 0 || runs == 0 { fail BenchError { message: "threads and runs must be positive" } }
+    let cmd = bench_command(engine, dir, threads, runs, sql)?
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => fail BenchError { message: "$path: ${kind.message()}" }
+        std.sys.Nonzero { output } => {
+            // DataFusion prints planning errors on stdout.
+            let details = if output.stderr.is_empty() { output.stdout.trim() } else { output.stderr.trim() }
+            fail BenchError { message: "$engine failed: $details" }
+        }
+    }
+    let samples = match engine {
+        "duckdb" => duck_samples(out.stdout)?
+        "clickhouse" => click_samples(out.stdout, out.stderr)?
+        _ => datafusion_samples(out.stdout)?
+    }
+    if samples.len() != runs {
+        fail BenchError { message: "$engine returned ${samples.len()} samples, expected $runs" }
+    }
+    samples
+}

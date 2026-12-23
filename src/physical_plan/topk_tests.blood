@@ -1,0 +1,33 @@
+namespace bloodfusion
+
+test "bounded heap keeps earlier rows on ties and handles limits outside the input" {
+    let values: Vec<i64> = [5, -1, 5, 9, 5, 9, -8]
+    let asc = top_k_indices(values.len(), 4) { a, b => values[a] < values[b] }
+    assert asc == [6, 1, 0, 2]
+    let desc = top_k_indices(values.len(), 3) { a, b => values[a] > values[b] }
+    assert desc == [3, 5, 0]
+    let all = top_k_indices(values.len(), std.u64.MAX) { a, b => values[a] > values[b] }
+    assert all == [3, 5, 0, 2, 4, 1, 6]
+    let one = top_k_indices(values.len(), 1) { a, b => values[a] > values[b] }
+    assert one == [3]
+    let empty = top_k_indices(0, 5) { a, b => values[a] > values[b] }
+    assert empty.is_empty()
+    let none = top_k_indices(values.len(), 0) { a, b => values[a] < values[b] }
+    assert none.is_empty()
+}
+
+test "bounded heap matches stable full ordering at every cutoff" (seed: u64) {
+    let keys: Vec<u64> = []
+    let ordered: Vec<u64> = []
+    for i in 0..53 {
+        keys.push(std.hash.mix64(seed ^ i) % 11)
+        ordered.push(i)
+    }
+    ordered.sort_by { a, b =>
+        if keys[a] == keys[b] { a.cmp(b) } else { keys[b].cmp(keys[a]) }
+    }
+    for k in 0..=ordered.len() {
+        let result = top_k_indices(keys.len(), k) { a, b => keys[a] > keys[b] }
+        assert result == ordered.slice(0, k)
+    }
+}

@@ -1,0 +1,62 @@
+namespace bloodfusion
+
+test "scan task count rounds up and caps at available files and workers" {
+    let files: Vec<Part> = []
+    for i in 0..7 { files.push(Part { name: "$i.parquet", size: 5 }) }
+    let tasks = scan_tasks("sql", files, 4, 12)
+    assert tasks.len() == 3
+    let assigned: Vec<str> = []
+    for i in 0..tasks.len() {
+        for part in tasks[i].files { assigned.push(part.name.clone()) }
+    }
+    assert assigned == ["0.parquet", "3.parquet", "6.parquet", "1.parquet", "4.parquet", "2.parquet", "5.parquet"]
+    assert scan_tasks("sql", files, 2, 1).len() == 2
+    assert scan_tasks("sql", files, 12, 1).len() == 7
+    assert scan_tasks("sql", files, 12, 35).len() == 1
+}
+
+priv fn reduce_for_test(sql: str, move replies: Vec<Reply>) -> str needs { std.sys.Fs }
+    fails { RpcError, SqlError, QueryError } {
+    let plan = parse_sql(sql)?
+    let tasks = shuffle(sql, move replies)
+    let rows: Vec<Row> = []
+    for task in tasks {
+        let part = decode_reply(handle_request("unused", encode_task(task)))?
+        if !part.error.is_empty() { fail QueryError { message: part.error.clone() } }
+        for row in move part.rows { rows.push(move row) }
+    }
+    finish(move rows, plan)
+}
+
+test "partial top one is unsafe until after equal keys have met" {
+    provide { std.sys.Fs.Empty } {
+        let parts: Vec<Reply> = [
+            Reply { counts: [Frequency { key: .Some(-2), count: 4 }, Frequency { key: .Some(5), count: 5 }] },
+            Reply { counts: [Frequency { key: .Some(-2), count: 4 }, Frequency { key: .None, count: 6 }] },
+        ]
+        let sql = "SELECT k, COUNT(*) AS n FROM events GROUP BY k ORDER BY n DESC, k LIMIT 1"
+        assert reduce_for_test(sql, move parts)? == "-2\t8"
+    }
+}
+
+test "overlapping distinct values count once per key across workers" {
+    provide { std.sys.Fs.Empty } {
+        let sql = "SELECT k, COUNT(DISTINCT x) AS n, SUM(v) FROM events GROUP BY k ORDER BY n DESC, k"
+        let a = Row { key: .Some(1), cells: [Cell.of(2), Cell.of(3)], distinct: [17, -5] }
+        let b = Row { key: .Some(1), cells: [Cell.of(2), Cell.of(-4)], distinct: [17, 29] }
+        let c = Row { key: .None, cells: [Cell.of(1), Cell.of(4)], distinct: [17] }
+        let parts: Vec<Reply> = [Reply { rows: [a, c] }, Reply { rows: [b] }]
+        assert reduce_for_test(sql, move parts)? == "1\t3\t-1\nNULL\t1\t4"
+    }
+}
+
+test "invalid tasks and missing files fail the request" {
+    provide { std.sys.Fs.Empty } {
+        let sql = "SELECT COUNT(*) FROM events"
+        for name in ["../other.parquet", "no.parquet", "/p.parquet", "table.csv"] {
+            let task = Task { sql: sql.clone(), reduce: false, files: [Part { name: name.clone(), size: 2 }] }
+            assert !decode_reply(handle_request(".", encode_task(task)))?.error.is_empty()
+        }
+        assert !decode_reply(handle_request(".", b"invalid"))?.error.is_empty()
+    }
+}

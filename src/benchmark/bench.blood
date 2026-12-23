@@ -1,0 +1,137 @@
+namespace bloodfusion
+
+priv const HITS_DIR: str = "bench/hits"
+priv const DATA_DIR: str = "bench/data"
+
+priv struct Workload { name: str, sql: str }
+
+// ClickBench one-based query numbers. Aliases and explicit tie breakers make
+// the TSV comparisons deterministic across all four engines.
+priv fn clickbench() -> Vec<Workload> {
+    [
+        Workload { name: "Q2", sql: "SELECT COUNT(*) AS n FROM hits WHERE AdvEngineID <> 0" },
+        Workload { name: "Q5", sql: "SELECT COUNT(DISTINCT UserID) AS u FROM hits" },
+        Workload { name: "Q8", sql: "SELECT AdvEngineID, COUNT(*) AS n FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY n DESC, AdvEngineID" },
+        Workload { name: "Q9", sql: "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 10" },
+        Workload { name: "Q16", sql: "SELECT UserID, COUNT(*) AS n FROM hits GROUP BY UserID ORDER BY n DESC, UserID LIMIT 10" },
+    ]
+}
+
+priv fn workload() -> Vec<Workload> {
+    [
+        Workload { name: "sum", sql: "SELECT SUM(amount) AS total FROM events" },
+        Workload { name: "filter", sql: "SELECT COUNT(*) AS n, SUM(amount) AS total FROM events WHERE score >= 750 AND amount > 0" },
+        Workload { name: "groups", sql: "SELECT category, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY category ORDER BY category" },
+        Workload { name: "top20", sql: "SELECT customer, SUM(amount) AS total FROM events WHERE score >= 500 GROUP BY customer ORDER BY total DESC, customer LIMIT 20" },
+        Workload { name: "range", sql: "SELECT MIN(amount) AS low, MAX(amount) AS high, COUNT(*) AS n FROM events WHERE id < 1000000" },
+    ]
+}
+
+// DuckDB serves only as a deterministic Parquet writer. Generate each file
+// from its own disjoint range, including the remainder in the final shard.
+priv fn generate(rows: u64, files: u64)
+    needs { std.sys.Process, std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    if rows < files { fail BenchError { message: "use at least one row per file" } }
+    if std.sys.Fs.exists(DATA_DIR)? && !std.sys.Fs.list(DATA_DIR)?.is_empty() {
+        fail BenchError { message: "bench/data already contains files. Move that directory to keep the existing dataset." }
+    }
+    std.sys.Fs.make_dir_all(DATA_DIR)?
+    let sql = "SET threads=1;\n"
+    let per = rows / files
+    for i in 0..files {
+        let start = i * per
+        let end = if i + 1 == files { rows } else { start + per }
+        sql.push("COPY (SELECT i AS id, (i % 32)::INTEGER AS category, ")
+        sql.push("((i * 16807 + 179) % 100003 - 10000)::BIGINT AS amount, ")
+        sql.push("((i * 541 + 23) % 1000)::INTEGER AS score, ")
+        sql.push("((i * 28657 + 37) % 8191)::INTEGER AS customer FROM range($start, $end) t(i)) ")
+        sql.push("TO '$DATA_DIR/part-$i.parquet' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, DICTIONARY_SIZE_LIMIT 0, PARQUET_VERSION V1, ROW_GROUP_SIZE 65536);\n")
+    }
+    let cmd = std.sys.command(".tools/engines/duckdb")
+    cmd.args = ["-no-agent", "-no-init", "-batch", "-bail", "-c", sql]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail BenchError { message: "DuckDB COPY failed: ${output.stderr}" }
+        _ => ?
+    }
+}
+
+priv fn median(nanos: Vec<u64>) -> u64 {
+    let values = nanos.clone()
+    values.sort()
+    let hi = values.len() / 2
+    if values.len() % 2 == 1 { return values[hi] }
+    values[hi - 1] + (values[hi] - values[hi - 1]) / 2
+}
+
+priv fn native_samples(dir: str, sql: str, endpoints: Vec<std.sys.SocketAddr>, count: u64) -> Vec<Sample>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    let samples: Vec<Sample> = []
+    for _ in 0..count {
+        let start = std.sys.Clock.now()
+        // Request one task per worker even on a tiny smoke dataset.
+        let result = query(dir, endpoints, sql, 1)?
+        let nanos = std.sys.Clock.now() - start
+        if !endpoints.is_empty() && result.scans != endpoints.len() {
+            fail QueryError { message: "need at least one Parquet file per worker" }
+        }
+        samples.push(Sample { nanos, tsv: move result.tsv })
+    }
+    samples
+}
+
+// Check every repetition, including warmups. All grouped queries specify a
+// total order. Comparing whole TSV strings checks nulls, order and row count.
+priv fn check_samples(samples: Vec<Sample>, expected: str, name: str, engine: str) -> Vec<u64> fails { BenchError } {
+    let times: Vec<u64> = []
+    for i in 0..samples.len() {
+        if samples[i].tsv != expected {
+            fail BenchError { message: "$name mismatch on $engine run $i\nexpected:\n$expected\ngot:\n${samples[i].tsv}" }
+        }
+        if i > 0 { times.push(samples[i].nanos) }
+    }
+    times
+}
+
+priv fn benchmark(dir: str, endpoints: Vec<std.sys.SocketAddr>, reps: u64)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks }
+    fails { BenchError, QueryError, std.sys.IoError } {
+    let threads = endpoints.len()
+    let engines: Vec<str> = ["bloodfusion", "clickhouse", "duckdb", "datafusion"]
+    let report = "query\tengine\tworkers_or_threads\tmedian_ns\tsamples_ns\n"
+    let queries = if dir == HITS_DIR { clickbench() } else { workload() }
+    for q in 0..queries.len() {
+        let name = queries[q].name
+        let sql = queries[q].sql
+        let expected = ""
+        // Split long runs across four sessions, rotating the first engine
+        // so every engine occupies each slot once. Keep each warmup separate.
+        let blocks = std.num.min(reps, engines.len())
+        let timings: Vec<Vec<u64>> = Vec.filled(engines.len(), [])
+        for block in 0..blocks {
+            let count = reps / blocks + (if block < reps % blocks { 1 } else { 0 })
+            for j in 0..engines.len() {
+                let index = (q + block + j) % engines.len()
+                let engine = engines[index]
+                let samples = if engine == "bloodfusion" {
+                    native_samples(dir, sql, endpoints, count + 1)?
+                } else {
+                    baseline(engine, dir, threads, count + 1, sql)?
+                }
+                if block == 0 && j == 0 { expected = samples[0].tsv.clone() }
+                let checked = check_samples(samples, expected, name, engine)?
+                for t in checked { timings[index].push(t) }
+            }
+        }
+        for i in 0..engines.len() {
+            let engine = engines[i]
+            let times = timings[i]
+            let values: Vec<str> = []
+            for t in times { values.push("$t") }
+            let p50 = median(times)
+            report.push("$name\t$engine\t$threads\t$p50\t${std.text.join(values, ",")}\n")
+            std.sys.Stdio.eprintln("$name $engine ${std.text.fmt_f64_fixed(p50.to_f64() / 1000000.0, 2)} ms")
+        }
+    }
+    // No report is emitted for a partial or mismatched comparison.
+    std.sys.Stdio.write_out(report)?
+}

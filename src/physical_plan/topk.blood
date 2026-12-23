@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// Port of Apache DataFusion 55.3.0, datafusion/physical-plan/src/aggregates/topk/heap.rs.
+// Groups are final here, so the heap needs only row indices and no updates by key.
+namespace bloodfusion
+
+// Break equal sort keys by original position. If a is earlier, it wins unless
+// b is strictly better. This needs only one comparison in either direction.
+priv fn top_k_before(a: u64, b: u64, better: (u64, u64) -> bool) -> bool {
+    if a < b { !better(b, a) } else { better(a, b) }
+}
+
+// The root is the worst retained row. Only the first 'size' slots are live.
+priv fn top_k_sift_down(mut heap: Vec<u64>, size: u64, better: (u64, u64) -> bool) {
+    let node: u64 = 0
+    while node < size / 2 {
+        let child = 2 * node + 1
+        if child + 1 < size && top_k_before(heap[child], heap[child + 1], better) {
+            child += 1
+        }
+        if !top_k_before(heap[node], heap[child], better) { break }
+        heap.swap(node, child)
+        node = child
+    }
+}
+
+/// Return the best min(len, limit) row indices, ordered best first.
+/// The strict comparator may read input rows without copying them into the heap.
+priv fn top_k_indices(len: u64, limit: u64, better: (u64, u64) -> bool) -> Vec<u64> {
+    let k = std.num.min(len, limit)
+    if k == 0 { return [] }
+    let heap: Vec<u64> = Vec.with_capacity(k)
+    for i in 0..k {
+        heap.push(i)
+        let node = i
+        while node > 0 {
+            let parent = (node - 1) / 2
+            if !top_k_before(heap[parent], heap[node], better) { break }
+            heap.swap(parent, node)
+            node = parent
+        }
+    }
+    for i in k..len {
+        // Incoming rows always lose ties with rows already retained.
+        if better(i, heap[0]) {
+            heap[0] = i
+            top_k_sift_down(mut heap, k, better)
+        }
+    }
+    // Drain in place, placing each successive worst row at the end.
+    let size = k
+    while size > 1 {
+        size -= 1
+        heap.swap(0, size)
+        top_k_sift_down(mut heap, size, better)
+    }
+    heap
+}

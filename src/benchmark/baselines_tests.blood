@@ -1,0 +1,39 @@
+namespace bloodfusion
+
+test "DuckDB timers follow the result, including empty results" {
+    let samples = duck_samples("2\t-1\nRun Time (s): real 1.023 user 0.002 sys 0.001\nRun Time (s): real 0.000 user 0.0 sys 0.0\n")?
+    assert samples.len() == 2
+    assert samples[0].nanos == 1023000000
+    assert samples[0].tsv == "2\t-1"
+    assert samples[1].nanos == 0 && samples[1].tsv.is_empty()
+}
+
+test "ClickHouse skips DDL time and splits repeated headers" {
+    let samples = click_samples("k\ttotal\n1\t8\n2\t9\nk\ttotal\n", "1.500\n0.125\n0.001\n")?
+    assert samples.len() == 2
+    assert samples[0].nanos == 125000000 && samples[0].tsv == "1\t8\n2\t9"
+    assert samples[1].nanos == 1000000 && samples[1].tsv.is_empty()
+}
+
+test "DataFusion skips registration, checks row counts, and normalizes nulls" {
+    let text = "DataFusion CLI v56.0.0\n0 row(s) fetched. \nElapsed 0.111 seconds.\n\nn\ts\n0\t\n1 row(s) fetched. \nElapsed 0.013 seconds.\n\n0 row(s) fetched. \nElapsed 0.002 seconds.\n\n"
+    let samples = datafusion_samples(text)?
+    assert samples.len() == 2
+    assert samples[0].nanos == 13000000 && samples[0].tsv == "0\tNULL"
+    assert samples[1].nanos == 2000000 && samples[1].tsv.is_empty()
+}
+
+test "fail closed when timers or rows are missing" {
+    assert (try duck_samples("5\t8\n")).is_err()
+    assert (try click_samples("n\n1\nn\n1\n", "0.050\n0.002\n")).is_err()
+    assert (try datafusion_samples("banner\n\nn\n1\n2 row(s) fetched. \nElapsed 0.011 seconds.\n\n")).is_err()
+    assert (try cli_time("oops")).is_err()
+}
+
+test "a successful CLI exit alone does not count as a sample" {
+    provide { std.sys.Process.Test } {
+        for engine in ["duckdb", "clickhouse", "datafusion"] {
+            assert (try baseline(engine, "bench/data", 2, 3, "SELECT COUNT(*) AS n FROM events")).is_err()
+        }
+    }
+}

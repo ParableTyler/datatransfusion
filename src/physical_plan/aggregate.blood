@@ -1,0 +1,145 @@
+namespace bloodfusion
+
+// The same accumulator crosses each stage boundary. COUNT starts at zero,
+// while SUM/MIN/MAX stay NULL until a contributing row is seen.
+@derive(Copy)
+pub struct Cell {
+    pub valid: bool
+    pub hi: i64 = 0
+    pub lo: u64 = 0
+}
+
+pub struct Row {
+    pub key: Option<i64>
+    pub cells: Vec<Cell>
+    pub distinct: Vec<i64> = []
+}
+
+pub fn Cell.of(value: i64) -> Cell {
+    Cell { valid: true, hi: if value < 0 { -1 } else { 0 }, lo: value.to_u64() }
+}
+
+priv fn Cell.wide(c: Cell) -> parquet.I128 {
+    parquet.I128 { hi: c.hi, lo: c.lo }
+}
+
+priv fn less(a: Cell, b: Cell) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+priv fn combine(mut a: Cell, b: Cell, kind: AggKind) {
+    if !b.valid { return }
+    if !a.valid {
+        a = b
+    } else if kind == .Min {
+        if less(b, a) { a = b }
+    } else if kind == .Max {
+        if less(a, b) { a = b }
+    } else {
+        let n = a.wide()
+        n.add_assign(b.wide())
+        a.hi = n.hi
+        a.lo = n.lo
+    }
+}
+
+// Port of datafusion-functions-aggregate-common 55.3.0,
+// aggregate/count_distinct/groups.rs. A single hash set indexes (group,
+// value) pairs. A partial result must ship its values, not just the count.
+@derive(Copy, Eq, Hash)
+priv struct Seen { slot: u64, value: i64 }
+
+pub struct Groups {
+    priv operator: AggregateExec
+    priv seen: Set<Seen>
+    priv freq: Frequencies
+    slots: Map<Option<i64>, u64>
+    rows: Vec<Row>
+}
+
+pub fn Groups.slot(mut g: Groups, plan: Plan, key: Option<i64>) -> u64 {
+    if g.slots.lookup(key) is .Some(i) { return i }
+    let index = g.rows.len()
+    let cells: Vec<Cell> = []
+    for agg in plan.aggregates { cells.push(Cell { valid: agg.kind == .Count || agg.kind == .DistinctCount }) }
+    g.rows.push(Row { key, cells })
+    g.slots.insert(key, index)
+    index
+}
+
+pub fn Groups.new(plan: Plan) -> Groups {
+    let g = Groups { operator: aggregate_exec(plan), slots: Map.new(), rows: [], seen: Set.new(), freq: Frequencies { counts: Map.new() } }
+    if plan.group_by.is_empty() { let _ = g.slot(plan, .None) }
+    g
+}
+
+priv fn add_distinct(mut g: Groups, slot: u64, j: u64, value: i64) {
+    if g.seen.insert(Seen { slot, value }) { g.rows[slot].cells[j].lo += 1 }
+}
+
+priv fn emit_distinct(mut g: Groups) {
+    for item in g.seen.items_view() { g.rows[item.slot].distinct.push(item.value) }
+}
+
+pub fn Groups.merge(mut g: Groups, plan: Plan, row: Row) {
+    let idx = g.slot(plan, row.key)
+    for j in 0..plan.aggregates.len() {
+        if plan.aggregates[j].kind == .DistinctCount {
+            for value in row.distinct { add_distinct(mut g, idx, j, value) }
+        } else {
+            combine(mut g.rows[idx].cells[j], row.cells[j], plan.aggregates[j].kind)
+        }
+    }
+}
+
+priv fn output_cell(row: Row, grouped: bool, index: u64) -> Cell {
+    if !grouped { return row.cells[index] }
+    if index > 0 { return row.cells[index - 1] }
+    if row.key is .Some(k) { return Cell.of(k) }
+    Cell { valid: false }
+}
+
+priv fn compare_rows(a: Row, b: Row, plan: Plan) -> Ordering {
+    for sort in plan.order {
+        let x = output_cell(a, !plan.group_by.is_empty(), sort.index)
+        let y = output_cell(b, !plan.group_by.is_empty(), sort.index)
+        if x.valid != y.valid { return if x.valid == sort.descending { .Greater } else { .Less } }
+        if less(x, y) { return if sort.descending { .Greater } else { .Less } }
+        if less(y, x) { return if sort.descending { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+// A reducer owns complete groups, so its first K rows contain every possible
+// winner from its partition. The coordinator must still enforce the global K.
+priv fn order_and_limit(mut rows: Vec<Row>, plan: Plan) {
+    if !plan.order.is_empty() {
+        if plan.limit < rows.len() / 2 {
+            let indices = top_k_indices(rows.len(), plan.limit) { i, j =>
+                compare_rows(rows[i], rows[j], plan) is .Less
+            }
+            let winners: Vec<Row> = []
+            for i in indices { winners.push(rows[i].clone()) }
+            rows = move winners
+        } else {
+            rows.sort_by { a, b => compare_rows(a, b, plan) }
+        }
+    }
+    if rows.len() > plan.limit { rows.truncate(plan.limit) }
+}
+
+priv fn finish(move rows: Vec<Row>, plan: Plan) -> str {
+    order_and_limit(mut rows, plan)
+    let out = std.bytes.Bytes.new()
+    let grouped = !plan.group_by.is_empty()
+    let width = plan.aggregates.len() + (if grouped { 1 } else { 0 })
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte('\n') }
+        for j in 0..width {
+            if j > 0 { out.push_byte('\t') }
+            let c = output_cell(rows[i], grouped, j)
+            if c.valid { c.wide().push_decimal(mut out) } else { out.push_str("NULL") }
+        }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted for Blood from Apache DataFusion 55.3.0, datafusion/datasource-parquet/
+// src/{access_plan,row_group_filter}.rs, and Apache Arrow Rust 59.3.2,
+// parquet/src/arrow/arrow_reader/selection/algebra.rs.
+namespace bloodfusion
+
+// RowSelector runs cover the original row group, including skipped rows.
+// Adjacent runs of the same kind are coalesced.
+@derive(Copy)
+priv struct RowSelector { skip: bool, row_count: u64 }
+
+priv enum RowGroupAccess {
+    Skip
+    Scan
+    Selection { runs: Vec<RowSelector> }
+}
+
+priv struct AccessGroup {
+    rows: u64
+    access: RowGroupAccess
+    // Independent of access: true only if no predicate needs evaluating.
+    fully_matched: bool
+}
+
+pub struct ParquetAccessPlan {
+    priv groups: Vec<AccessGroup>
+}
+
+pub fn ParquetAccessPlan.should_scan(plan: ParquetAccessPlan, index: u64) -> bool {
+    index < plan.groups.len() && !(plan.groups[index].access is .Skip)
+}
+
+pub fn ParquetAccessPlan.is_fully_matched(plan: ParquetAccessPlan, index: u64) -> bool {
+    plan.should_scan(index) && plan.groups[index].fully_matched
+}
+
+pub fn ParquetAccessPlan.row_group_indexes(plan: ParquetAccessPlan) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for i in 0..plan.groups.len() {
+        if plan.should_scan(i) { result.push(i) }
+    }
+    result
+}
+
+pub fn ParquetAccessPlan.skip(mut plan: ParquetAccessPlan, index: u64) fails { parquet.Error } {
+    if index >= plan.groups.len() { fail .InvalidQuery { msg: "row group index out of range" } }
+    plan.groups[index].access = .Skip
+    plan.groups[index].fully_matched = false
+}
+
+priv fn append_selector(mut runs: Vec<RowSelector>, skip: bool, count: u64) {
+    let n = runs.len()
+    if n > 0 && runs[n - 1].skip == skip {
+        runs[n - 1].row_count += count
+    } else {
+        runs.push(RowSelector { skip, row_count: count })
+    }
+}
+
+// Arrow RowSelection::intersection. Consume the shorter remaining run and
+// retain its rows only when both inputs select them. Both cover the same group.
+priv fn intersect_runs(left: Vec<RowSelector>, right: Vec<RowSelector>) -> Vec<RowSelector> {
+    let result: Vec<RowSelector> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let used_left: u64 = 0
+    let used_right: u64 = 0
+    while i < left.len() && j < right.len() {
+        let count = std.num.min(left[i].row_count - used_left, right[j].row_count - used_right)
+        append_selector(mut result, left[i].skip || right[j].skip, count)
+        used_left += count
+        used_right += count
+        if used_left == left[i].row_count { i += 1; used_left = 0 }
+        if used_right == right[j].row_count { j += 1; used_right = 0 }
+    }
+    result
+}
+
+/// Refine an existing row selection. A mask always addresses the original rows,
+/// even after an earlier selection. An excluded group cannot be re-enabled.
+pub fn ParquetAccessPlan.select(mut plan: ParquetAccessPlan, index: u64, mask: [bool]) fails { parquet.Error } {
+    if index >= plan.groups.len() { fail .InvalidQuery { msg: "row group index out of range" } }
+    if mask.len() != plan.groups[index].rows {
+        fail .InvalidQuery { msg: "selection length differs from row group $index" }
+    }
+    if !plan.should_scan(index) { return }
+    let runs: Vec<RowSelector> = []
+    let start: u64 = 0
+    while start < mask.len() {
+        let end = start + 1
+        while end < mask.len() && mask[end] == mask[start] { end += 1 }
+        runs.push(RowSelector { skip: !mask[start], row_count: end - start })
+        start = end
+    }
+    if plan.groups[index].access is .Selection(existing) {
+        runs = intersect_runs(existing, runs)
+    }
+    // Canonicalize uniform masks as in DataFusion's RowGroupAccessBuilder.
+    if runs.len() == 1 {
+        if runs[0].skip { plan.skip(index)? }
+        else { plan.groups[index].access = .Scan }
+    } else {
+        plan.groups[index].access = .Selection { runs }
+    }
+}
+
+pub fn ParquetAccessPlan.selected_rows(plan: ParquetAccessPlan, index: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    if !plan.should_scan(index) { return result }
+    if plan.groups[index].access is .Selection(runs) {
+        let offset: u64 = 0
+        for run in runs {
+            let end = offset + run.row_count
+            if !run.skip {
+                for row in offset..end { result.push(row) }
+            }
+            offset = end
+        }
+    } else {
+        for row in 0..plan.groups[index].rows { result.push(row) }
+    }
+    result
+}
+
+priv fn possible_in_range(lo: i64, hi: i64, op: parquet.CmpOp, value: i64) -> bool {
+    match op {
+        .Eq => lo <= value && value <= hi
+        .Ne => lo != value || hi != value
+        .Lt => lo < value
+        .Le => lo <= value
+        .Gt => hi > value
+        .Ge => hi >= value
+    }
+}
+
+priv fn invert_comparison(op: parquet.CmpOp) -> parquet.CmpOp {
+    match op {
+        .Eq => .Ne, .Ne => .Eq, .Lt => .Ge, .Le => .Gt, .Gt => .Le, .Ge => .Lt
+    }
+}
+
+@derive(Copy, Eq)
+priv enum GroupMatch { None, Maybe, All }
+
+// Specialize DataFusion's pruning predicate to signed integer comparisons.
+// Missing or unusable bounds keep the group. A full match requires proving
+// both NOT(predicate) and IS NULL impossible.
+priv fn classify_group(group: parquet.RowGroup, leaf: parquet.LeafColumn, pred: parquet.Predicate) -> GroupMatch fails { parquet.Error } {
+    if pred.col_index >= group.columns.len() { fail .InvalidPage }
+    let .Some(chunk) = group.columns[pred.col_index].meta_data else { return .Maybe }
+    if chunk.phys_type != leaf.phys_type || chunk.num_values != group.num_rows { fail .InvalidPage }
+    let .Some(stats) = chunk.statistics else { return .Maybe }
+    if stats.null_count is .Some(n) {
+        if n < 0 || n > group.num_rows { return .Maybe }
+        if n == group.num_rows { return .None }
+    }
+    if !stats.has_min_value || !stats.has_max_value { return .Maybe }
+    let lo: i64 = 0
+    let hi: i64 = 0
+    if leaf.phys_type == .Int32 {
+        if stats.min_value.len() != 4 || stats.max_value.len() != 4 { return .Maybe }
+        lo = std.bytes.load_i32_le(stats.min_value, 0).to_i64()
+        hi = std.bytes.load_i32_le(stats.max_value, 0).to_i64()
+    } else {
+        if stats.min_value.len() != 8 || stats.max_value.len() != 8 { return .Maybe }
+        lo = std.bytes.load_i64_le(stats.min_value, 0)
+        hi = std.bytes.load_i64_le(stats.max_value, 0)
+    }
+    let .Int(value) = pred.value else { fail .InvalidQuery { msg: "expected an integer predicate" } }
+    if lo > hi { return .Maybe }
+    if !possible_in_range(lo, hi, pred.op, value) { return .None }
+    let non_null = stats.null_count == .Some(0) || (leaf.repetition == .Required && stats.null_count.is_none())
+    if non_null && !possible_in_range(lo, hi, invert_comparison(pred.op), value) { return .All }
+    .Maybe
+}
+
+/// Plan the row groups of a flat file for a conjunction of bound predicates.
+/// Aggregate LIMIT applies to output groups, so it cannot prune source rows.
+pub fn access_plan(meta: parquet.FileMetaData, predicates: Vec<parquet.Predicate>) -> ParquetAccessPlan fails { parquet.Error } {
+    for pred in predicates {
+        if pred.col_index >= meta.leaves.len() { fail .InvalidQuery { msg: "predicate column out of range" } }
+        let leaf = meta.leaves[pred.col_index]
+        if leaf.repetition == .Repeated || leaf.is_unsigned || leaf.is_non_lex_bytes ||
+           (leaf.phys_type != .Int32 && leaf.phys_type != .Int64) {
+            fail .UnsupportedSchema { msg: "expected a flat signed integer predicate column" }
+        }
+        if !(pred.value is .Int(_)) { fail .InvalidQuery { msg: "expected an integer predicate" } }
+    }
+    let groups: Vec<AccessGroup> = []
+    for group in meta.row_groups {
+        if group.num_rows < 0 { fail .InvalidPage }
+        let rows = group.num_rows.to_u64()
+        if rows > parquet.MAX_RG_ROWS { fail .SizeLimit }
+        let scan = rows > 0
+        let full = true
+        for pred in predicates {
+            let result = classify_group(group, meta.leaves[pred.col_index], pred)?
+            if result == .None { scan = false; break }
+            if result == .Maybe { full = false }
+        }
+        groups.push(AccessGroup { rows, access: if scan { .Scan } else { .Skip }, fully_matched: scan && full })
+    }
+    ParquetAccessPlan { groups }
+}

@@ -1,0 +1,68 @@
+namespace bloodfusion
+
+// A grouped COUNT(*) needs only one counter per key. Keep keys and counts
+// contiguous in the hash table and in transit. Build general result rows only
+// for the groups that survive the final top-K on each reducer.
+@derive(Copy, Eq)
+priv struct Frequency { key: Option<i64>, count: u64 }
+
+priv struct Frequencies {
+    counts: Map<i64, u64>
+    nulls: u64 = 0
+}
+
+priv fn count_key(mut f: Frequencies, key: i64, n: u64) {
+    let _ = f.counts.update_or_insert(key, { => n }, { mut value => value += n })
+}
+
+priv fn tally(mut f: Frequencies, columns: Vec<bloodarrow.Column>, scan: Scan, plan: Plan, full: bool) {
+    let keys = columns[scan.group].values.view_of()
+    let valid = columns[scan.group].valid.view_of()
+    for i in 0..keys.len() {
+        if !full && !matches_filters(columns, i, plan, scan) { continue }
+        if valid.is_empty() || valid[i] { count_key(mut f, keys[i], 1) }
+        else { f.nulls += 1 }
+    }
+}
+
+priv fn frequencies(f: Frequencies) -> Vec<Frequency> {
+    let keys = f.counts.keys_view()
+    let counts = f.counts.values_view()
+    let out = Vec.with_capacity<Frequency>(keys.len() + 1)
+    for i in 0..keys.len() { out.push(Frequency { key: .Some(keys[i]), count: counts[i] }) }
+    if f.nulls > 0 { out.push(Frequency { key: .None, count: f.nulls }) }
+    out
+}
+
+priv fn frequency_before(a: Frequency, b: Frequency, plan: Plan) -> bool {
+    for sort in plan.order {
+        if sort.index == 1 {
+            if a.count != b.count { return (a.count > b.count) == sort.descending }
+        } else {
+            if a.key.is_none() != b.key.is_none() { return a.key.is_none() == sort.descending }
+            if a.key is .Some(x) {
+                if b.key is .Some(y) {
+                    if x != y { return (x > y) == sort.descending }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn frequency_row(item: Frequency) -> Row {
+    Row { key: item.key, cells: [Cell { valid: true, lo: item.count }] }
+}
+
+priv fn final_counts(items: Vec<Frequency>, plan: Plan) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if plan.limit < items.len() && !plan.order.is_empty() {
+        let indices = top_k_indices(items.len(), plan.limit) { i, j =>
+            frequency_before(items[i], items[j], plan)
+        }
+        for i in indices { rows.push(frequency_row(items[i])) }
+    } else {
+        for i in 0..std.num.min(items.len(), plan.limit) { rows.push(frequency_row(items[i])) }
+    }
+    rows
+}

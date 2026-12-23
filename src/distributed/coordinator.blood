@@ -1,0 +1,91 @@
+namespace bloodfusion
+
+// One local partition per reducer. Every producer sends equal keys to the same
+// partition. The coordinator relays partial states, never source records.
+priv fn shuffle(sql: str, move replies: Vec<Reply>) -> Vec<Task> {
+    let count = replies.len()
+    let tasks: Vec<Task> = []
+    for _ in 0..count { tasks.push(Task { sql: sql.clone(), reduce: true }) }
+    for reply in move replies {
+        for item in reply.counts {
+            let hash = if item.key is .Some(k) { std.hash.mix64(k.to_u64()) } else { 0 }
+            tasks[hash % count].counts.push(item)
+        }
+        for row in move reply.rows {
+            let hash = if row.key is .Some(k) { std.hash.mix64(k.to_u64()) } else { 0 }
+            tasks[hash % count].rows.push(move row)
+        }
+    }
+    tasks
+}
+
+priv fn dispatch(tasks: Vec<Task>, endpoints: Vec<std.sys.SocketAddr>, offset: u64, plan: Plan) -> Vec<Reply>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    let indexes: Vec<u64> = []
+    for i in 0..tasks.len() { indexes.push(i) }
+    let replies: Vec<Reply> = std.tasks.par_map(indexes) { i =>
+        let addr = endpoints[(offset + i) % endpoints.len()]
+        let answer = try rpc(addr, encode_task(tasks[i]))
+        match answer {
+            .Err(e) => Reply { error: "${addr.text()} ${e.message}" },
+            .Ok(text) => decode_reply(text) ?? Reply { error: "invalid reply from ${addr.text()}" },
+        }
+    }
+    for reply in replies {
+        if !reply.error.is_empty() { fail QueryError { message: reply.error.clone() } }
+        if aggregate_exec(plan) == .GroupedCount && !tasks[0].reduce {
+            if !reply.rows.is_empty() { fail QueryError { message: "unexpected row block" } }
+        } else if !reply.counts.is_empty() { fail QueryError { message: "unexpected count block" } }
+        if plan.group_by.is_empty() && reply.rows.len() != 1 { fail QueryError { message: "expected one global aggregate" } }
+        for row in reply.rows {
+            if row.cells.len() != plan.aggregates.len() { fail QueryError { message: "invalid result width" } }
+        }
+    }
+    replies
+}
+
+pub struct Execution {
+    pub tsv: str
+    pub scans: u64
+    pub reducers: u64
+    pub partial_rows: u64
+}
+
+pub fn query(dir: str, endpoints: Vec<std.sys.SocketAddr>, sql: str, bytes_per_task: u64) -> Execution
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {
+    let physical = physical_plan(dir, sql, endpoints.len(), bytes_per_task)?
+    let plan = move physical.logical
+    let tasks = move physical.tasks
+    let scans = tasks.len()
+    let offset = if endpoints.is_empty() { 0 } else { std.sys.Clock.now() % endpoints.len() }
+    let parts: Vec<Reply> = []
+    if endpoints.is_empty() {
+        let local = execute_task(dir, tasks[0])
+        if !local.error.is_empty() { fail QueryError { message: local.error.clone() } }
+        parts.push(move local)
+    } else {
+        parts = dispatch(tasks, endpoints, offset, plan)?
+    }
+    let partial_rows: u64 = 0
+    for part in parts { partial_rows += part.rows.len() + part.counts.len() }
+    let reducers: u64 = 0
+    let rows: Vec<Row> = []
+    if physical.exchange == .Single {
+        for part in move parts {
+            if physical.operator == .GroupedCount { rows = final_counts(part.counts, plan) }
+            else { rows = move part.rows }
+        }
+    } else if physical.exchange == .Coalesce {
+        let g = Groups.new(plan)
+        for part in parts { g.merge(plan, part.rows[0]) }
+        rows = move g.rows
+    } else {
+        let partitions = shuffle(sql, move parts)
+        reducers = partitions.len()
+        let reduced = dispatch(partitions, endpoints, offset + 1, plan)?
+        for part in move reduced {
+            for row in move part.rows { rows.push(move row) }
+        }
+    }
+    Execution { tsv: finish(move rows, plan), scans, reducers, partial_rows }
+}

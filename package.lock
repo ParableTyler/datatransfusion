@@ -1,0 +1,48 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "arrow"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:6f7ab48c55cf0077587518f01686b4b4c43dbebe2f9fd14e87afb8196c02fdbc"
+      path: "pkg/arrow"
+      deps: ["lz4"]
+    }
+    LockedDep {
+      name: "bloodarrow"
+      url: "https://github.com/ParableTyler/bloodarrow.git"
+      version: "0.1.0"
+      commit: "54cde467fa697790ce6c35681dee425d23ad918c"
+      hash: "blake3:93e6cac12e84c73cfa5a0cf6565893c0dcd704fb9d6354bf7939c16c8fbc1f0f"
+      deps: ["arrow", "parquet", "snappy"]
+    }
+    LockedDep {
+      name: "lz4"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:fe27259ce28cfee563059d28dbd7190ae65ae90eb25afdaab985743e94934935"
+      path: "pkg/lz4"
+    }
+    LockedDep {
+      name: "parquet"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:14c9c7694ca4ee4e552b297d2ac449aff22a78c8488b74810886b16584fd4172"
+      path: "pkg/parquet"
+    }
+    LockedDep {
+      name: "snappy"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:726ef39ca49826c5cf5141a1085680fe9bc2918663dd71badff34fa722d85f98"
+      path: "pkg/snappy"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "bloodfusion"
+    entry: "bloodfusion.main"
+    src: "src"
+    deps: [
+        Dep { name: "parquet", source: .Blood }
+        Dep {
+            name: "bloodarrow"
+            source: .Git {
+                url: "https://github.com/ParableTyler/bloodarrow.git"
+                rev: "54cde467fa697790ce6c35681dee425d23ad918c"
+            }
+        }
+    ]
+}

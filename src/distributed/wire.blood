@@ -1,0 +1,179 @@
+namespace bloodfusion
+
+// Version 1 uses little-endian integers inside the TCP frame. Strings are
+// u32-length UTF-8. Both message types end with a rectangular row block.
+priv const TASK_HEADER: str = "BFT\x01"
+priv const REPLY_HEADER: str = "BFR\x01"
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn take_text(mut r: std.bytes.Reader) -> str fails { RpcError } {
+    let .Some(n) = r.u32_le() else { fail RpcError { message: "missing string length" } }
+    let .Some(bytes) = r.take(n.to_u64()) else { fail RpcError { message: "truncated string" } }
+    std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => fail RpcError { message: "invalid UTF-8 in metadata" }
+    }
+}
+
+// Every key has a validity byte and signed i64. Every cell has a validity
+// byte plus the signed high and unsigned low words of its 128-bit accumulator.
+// Each row ends with a u32 count followed by that many signed distinct IDs.
+priv fn fixed_row_bytes(width: u64) -> u64 { 9 + 17 * width + 4 }
+
+// Size the whole buffer once, particularly for high-cardinality DISTINCT.
+priv fn row_block_bytes(rows: Vec<Row>) -> u64 {
+    let size: u64 = 8
+    for row in rows {
+        size += fixed_row_bytes(row.cells.len()) + 8 * row.distinct.len()
+    }
+    size
+}
+
+priv fn put_rows(mut out: std.bytes.Bytes, rows: Vec<Row>) {
+    let width: u64 = if rows.is_empty() { 0 } else { rows[0].cells.len() }
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(width.to_u32())
+    for row in rows {
+        if row.key is .Some(k) {
+            out.push_byte(1)
+            out.push_u64_le(k.to_u64())
+        } else {
+            out.push_byte(0)
+            out.push_u64_le(0)
+        }
+        for cell in row.cells {
+            out.push_byte(if cell.valid { 1 } else { 0 })
+            out.push_u64_le(cell.hi.to_u64())
+            out.push_u64_le(cell.lo)
+        }
+        out.push_u32_le(row.distinct.len().to_u32())
+        for id in row.distinct { out.push_u64_le(id.to_u64()) }
+    }
+}
+
+priv fn take_rows(mut r: std.bytes.Reader) -> Vec<Row> fails { RpcError } {
+    let .Some(n) = r.u32_le() else { fail RpcError { message: "missing row count" } }
+    let .Some(w) = r.u32_le() else { fail RpcError { message: "missing aggregate width" } }
+    let count = n.to_u64()
+    let width = w.to_u64()
+    let stride = fixed_row_bytes(width)
+    // Validate the whole block before allocating either rows or cells. Divide
+    // first because two untrusted u32 counts times the stride can exceed u64.
+    if (count == 0) != (width == 0) || count > r.remaining() / stride {
+        fail RpcError { message: "invalid aggregate block dimensions" }
+    }
+    // Reserve space for the fixed part of all later rows before allowing any
+    // variable-length list to consume the remaining bytes.
+    let extra = r.remaining() - count * stride
+    if extra % 8 != 0 { fail RpcError { message: "invalid distinct ID block length" } }
+    let ids_left = extra / 8
+    let rows = Vec.with_capacity<Row>(count)
+    for _ in 0..count {
+        let .Some(present) = r.bool() else { fail RpcError { message: "invalid key flag" } }
+        let .Some(k) = r.i64_le() else { fail RpcError { message: "truncated key" } }
+        let key: Option<i64> = if present { .Some(k) } else { .None }
+        let cells = Vec.with_capacity<Cell>(width)
+        for _ in 0..width {
+            let .Some(valid) = r.bool() else { fail RpcError { message: "invalid cell flag" } }
+            let .Some(hi) = r.i64_le() else { fail RpcError { message: "truncated cell" } }
+            let .Some(lo) = r.u64_le() else { fail RpcError { message: "truncated cell" } }
+            cells.push(Cell { valid, hi, lo })
+        }
+        let .Some(size) = r.u32_le() else { fail RpcError { message: "missing distinct ID count" } }
+        let nids = size.to_u64()
+        if nids > ids_left { fail RpcError { message: "invalid distinct ID count" } }
+        ids_left -= nids
+        let distinct = Vec.with_capacity<i64>(nids)
+        for _ in 0..nids {
+            let .Some(id) = r.i64_le() else { fail RpcError { message: "truncated distinct ID" } }
+            distinct.push(id)
+        }
+        rows.push(Row { key, cells, distinct })
+    }
+    if !r.is_empty() { fail RpcError { message: "trailing bytes in aggregate block" } }
+    rows
+}
+
+// A count block has no variable-size allocations per key.
+priv fn put_counts(mut out: std.bytes.Bytes, counts: Vec<Frequency>) {
+    out.push_u32_le(counts.len().to_u32())
+    for item in counts {
+        out.push_byte(if item.key.is_some() { 1 } else { 0 })
+        out.push_u64_le((item.key ?? 0).to_u64())
+        out.push_u64_le(item.count)
+    }
+}
+
+priv fn take_counts(mut r: std.bytes.Reader) -> Vec<Frequency> fails { RpcError } {
+    let .Some(n) = r.u32_le() else { fail RpcError { message: "missing frequency count" } }
+    if n.to_u64() > r.remaining() / 17 { fail RpcError { message: "invalid frequency length" } }
+    let counts = Vec.with_capacity<Frequency>(n.to_u64())
+    for _ in 0..n.to_u64() {
+        let .Some(valid) = r.bool() else { fail RpcError { message: "invalid key validity" } }
+        let .Some(k) = r.i64_le() else { fail RpcError { message: "missing frequency key" } }
+        let .Some(count) = r.u64_le() else { fail RpcError { message: "missing frequency" } }
+        let key: Option<i64> = if valid { .Some(k) } else { .None }
+        counts.push(Frequency { key, count })
+    }
+    counts
+}
+
+priv fn encode_task(t: Task) -> std.bytes.Bytes {
+    let size = TASK_HEADER.len() + 1 + 4 + t.sql.len() + 4 + 4 + 17 * t.counts.len() + row_block_bytes(t.rows)
+    for file in t.files { size += 12 + file.name.len() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str(TASK_HEADER)
+    out.push_byte(if t.reduce { 1 } else { 0 })
+    put_text(mut out, t.sql)
+    out.push_u32_le(t.files.len().to_u32())
+    for file in t.files {
+        put_text(mut out, file.name)
+        out.push_u64_le(file.size)
+    }
+    put_counts(mut out, t.counts)
+    put_rows(mut out, t.rows)
+    out
+}
+
+priv fn decode_task(bytes: [u8]) -> Task fails { RpcError } {
+    check_frame_size(bytes.len())?
+    if !std.bytes.starts_with(bytes, TASK_HEADER) { fail RpcError { message: "unsupported task format" } }
+    let r = std.bytes.Reader.new(bytes[TASK_HEADER.len()..bytes.len()])
+    let .Some(reduce) = r.bool() else { fail RpcError { message: "invalid task kind" } }
+    let sql = take_text(mut r)?
+    let .Some(n) = r.u32_le() else { fail RpcError { message: "missing file count" } }
+    // Even an empty file name requires a 4-byte length and 8-byte file size.
+    if n.to_u64() > r.remaining() / 12 { fail RpcError { message: "invalid file count" } }
+    let files = Vec.with_capacity<Part>(n.to_u64())
+    for _ in 0..n.to_u64() {
+        let name = take_text(mut r)?
+        let .Some(size) = r.u64_le() else { fail RpcError { message: "truncated file size" } }
+        files.push(Part { name, size })
+    }
+    let counts = take_counts(mut r)?
+    let rows = take_rows(mut r)?
+    Task { sql, reduce, files, rows, counts }
+}
+
+priv fn encode_reply(reply: Reply) -> std.bytes.Bytes {
+    let size = REPLY_HEADER.len() + 4 + reply.error.len() + 4 + 17 * reply.counts.len() + row_block_bytes(reply.rows)
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str(REPLY_HEADER)
+    put_text(mut out, reply.error)
+    put_counts(mut out, reply.counts)
+    put_rows(mut out, reply.rows)
+    out
+}
+
+priv fn decode_reply(bytes: [u8]) -> Reply fails { RpcError } {
+    check_frame_size(bytes.len())?
+    if !std.bytes.starts_with(bytes, REPLY_HEADER) { fail RpcError { message: "unsupported reply format" } }
+    let r = std.bytes.Reader.new(bytes[REPLY_HEADER.len()..bytes.len()])
+    let error = take_text(mut r)?
+    let counts = take_counts(mut r)?
+    let rows = take_rows(mut r)?
+    Reply { error, rows, counts }
+}

@@ -1,0 +1,122 @@
+// Adapted from datafusion-distributed 6.0.0's scan task sizing, whole-file
+// round robin, stage-contiguous routing and network exchanges. See NOTICE.
+namespace bloodfusion
+
+pub struct QueryError { pub message: str }
+
+priv struct Part { name: str, size: u64 }
+
+priv struct Task {
+    sql: str
+    reduce: bool
+    files: Vec<Part> = []
+    rows: Vec<Row> = []
+    counts: Vec<Frequency> = []
+}
+
+priv struct Reply {
+    error: str = ""
+    rows: Vec<Row> = []
+    counts: Vec<Frequency> = []
+}
+
+priv fn files_in(dir: str) -> Vec<Part> needs { std.sys.Fs } fails { QueryError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail QueryError { message: "cannot list $dir" }
+    }
+    let files: Vec<Part> = []
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".parquet") { continue }
+        let path = std.path.join(dir, entry.name)
+        let st = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { .. } => fail QueryError { message: "cannot stat $path" }
+        }
+        files.push(Part { name: entry.name.clone(), size: st.len })
+    }
+    if files.is_empty() { fail QueryError { message: "no .parquet files in $dir" } }
+    files.sort_by { a, b => a.name.cmp(b.name) }
+    files
+}
+
+// The upstream estimator divides by bytes per partition and target partitions.
+// A worker here has one scan thread. Whole files are the smallest work unit.
+priv fn scan_tasks(sql: str, files: Vec<Part>, workers: u64, budget: u64) -> Vec<Task> {
+    let total: u64 = 0
+    for part in files { total += part.size }
+    let wanted = if total == 0 { 1 } else { 1 + (total - 1) / std.num.max(1, budget) }
+    let count = std.num.min(wanted, std.num.min(workers, files.len()))
+    let tasks: Vec<Task> = []
+    for _ in 0..count { tasks.push(Task { sql: sql.clone(), reduce: false }) }
+    for i in 0..files.len() { tasks[i % count].files.push(files[i].clone()) }
+    tasks
+}
+
+priv fn can_push_down(plan: Plan) -> bool {
+    if !plan.group_by.is_empty() { return false }
+    for a in plan.aggregates {
+        if a.kind != .Sum && !a.column.is_empty() { return false }
+    }
+    true
+}
+
+priv fn frequencies_only(plan: Plan) -> bool {
+    !plan.group_by.is_empty() && plan.aggregates.len() == 1 &&
+        plan.aggregates[0].kind == .Count && plan.aggregates[0].column.is_empty()
+}
+
+@derive(Copy, Eq, Show)
+priv enum AggregateExec { PushedSum, GroupedCount, HashAggregate }
+
+@derive(Copy, Eq, Show)
+priv enum Exchange { Single, Coalesce, HashShuffle }
+
+priv struct PhysicalPlan {
+    logical: Plan
+    operator: AggregateExec
+    exchange: Exchange
+    tasks: Vec<Task>
+}
+
+// Physical choices depend on the expression shape, never the input table or
+// benchmark name. Each worker derives the same operator from the task SQL.
+priv fn aggregate_exec(plan: Plan) -> AggregateExec {
+    if can_push_down(plan) { return .PushedSum }
+    if frequencies_only(plan) { return .GroupedCount }
+    .HashAggregate
+}
+
+priv fn physical_plan(dir: str, sql: str, workers: u64, budget: u64) -> PhysicalPlan
+    needs { std.sys.Fs } fails { QueryError } {
+    let logical = parse_sql(sql) catch { SqlError { message } => fail QueryError { message } }
+    let files = files_in(dir)?
+    validate_columns(dir, files, logical)?
+    let tasks = scan_tasks(sql, files, std.num.max(1, workers), budget)
+    let operator = aggregate_exec(logical)
+    let exchange: Exchange = if tasks.len() == 1 { .Single }
+        else if logical.group_by.is_empty() { .Coalesce }
+        else { .HashShuffle }
+    PhysicalPlan { logical, operator, exchange, tasks }
+}
+
+/// Inspect the same stage plan used by query without starting workers or decoding pages.
+pub fn explain(dir: str, sql: str, workers: u64, budget: u64) -> str
+    needs { std.sys.Fs } fails { QueryError } {
+    let plan = physical_plan(dir, sql, workers, budget)?
+    let text = "ParquetScan tasks=${plan.tasks.len()} predicates=${plan.logical.filters.len()}\n"
+    for i in 0..plan.tasks.len() {
+        let names: Vec<str> = []
+        for part in plan.tasks[i].files { names.push(part.name.clone()) }
+        text.push("  $i  ${std.text.join(names, ", ")}\n")
+    }
+    text.push("PartialAggregate ${plan.operator}\n")
+    if plan.exchange == .HashShuffle {
+        text.push("HashShuffle key=${plan.logical.group_by} partitions=${plan.tasks.len()}\n")
+        text.push("FinalAggregate per partition\n")
+        if plan.logical.limit < std.u64.MAX { text.push("LocalLimit ${plan.logical.limit}\n") }
+    }
+    if plan.exchange != .Single { text.push("Coalesce\n") }
+    if plan.exchange == .Coalesce { text.push("FinalAggregate\n") }
+    if !plan.logical.order.is_empty() { text.push("Sort keys=${plan.logical.order.len()}\n") }
+    if plan.logical.limit < std.u64.MAX { text.push("Limit ${plan.logical.limit}\n") }
+    text
+}

@@ -1,0 +1,131 @@
+namespace bloodfusion
+
+priv fn plan_fixture(phys: parquet.PhysicalType, sizes: Vec<i64>) -> parquet.FileMetaData {
+    let meta = parquet.FileMetaData {
+        version: 1, schema: [], num_rows: 0, row_groups: [], key_value_metadata: [], created_by: .None,
+        leaves: [parquet.LeafColumn {
+            col_index: 0, name: "n", phys_type: phys, repetition: .Optional, type_length: 0,
+            is_unsigned: false, is_non_lex_bytes: false, has_type_defined_order: true
+        }]
+    }
+    for n in sizes {
+        let chunk = parquet.ColumnMetaData {
+            phys_type: phys, encodings: [], path_in_schema: ["n"], codec: .Uncompressed, num_values: n,
+            total_uncompressed_size: 0, total_compressed_size: 0, data_page_offset: 4,
+            index_page_offset: .None, dictionary_page_offset: .None, statistics: .None
+        }
+        meta.row_groups.push(parquet.RowGroup {
+            columns: [parquet.ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(chunk) }],
+            total_byte_size: 0, num_rows: n, file_offset: .None, total_compressed_size: .None
+        })
+        meta.num_rows += n
+    }
+    meta
+}
+
+priv fn plan_bounds(mut meta: parquet.FileMetaData, index: u64, lo: i64, hi: i64, nulls: Option<i64>) {
+    let .Some(existing) = meta.row_groups[index].columns[0].meta_data else { return }
+    let chunk = existing.clone()
+    let stats = parquet.Statistics.empty()
+    stats.has_min_value = true
+    stats.has_max_value = true
+    stats.null_count = nulls
+    let width: u64 = if chunk.phys_type == .Int32 { 4 } else { 8 }
+    for i in 0..width {
+        stats.min_value.push((lo.to_u64() >> (8 * i)).to_u8())
+        stats.max_value.push((hi.to_u64() >> (8 * i)).to_u8())
+    }
+    chunk.statistics = .Some(stats)
+    meta.row_groups[index].columns[0].meta_data = .Some(chunk)
+}
+
+priv fn plan_predicate(op: parquet.CmpOp, v: i64) -> parquet.Predicate {
+    parquet.Predicate { col_index: 0, op, value: .Int { v } }
+}
+
+test "row selections are independent and cannot revive skipped groups" {
+    let plan = access_plan(plan_fixture(.Int32, [3, 4, 2, 0]), [])?
+    assert plan.row_group_indexes() == [0, 1, 2]
+    assert plan.selected_rows(1) == [0, 1, 2, 3]
+    assert plan.is_fully_matched(1)
+    plan.skip(1)?
+    plan.select(0, [false, true, true])?
+    plan.select(1, [true, true, true, true])?
+    plan.select(2, [true, false])?
+    assert plan.row_group_indexes() == [0, 2]
+    assert plan.selected_rows(0) == [1, 2]
+    assert plan.selected_rows(1).is_empty()
+    assert !plan.is_fully_matched(1)
+    assert plan.selected_rows(2) == [0]
+    assert (try plan.select(0, [true, true])).is_err()
+    assert (try plan.select(4, [])).is_err()
+    assert !plan.should_scan(4)
+    assert plan.selected_rows(0) == [1, 2]
+}
+
+test "intersect row selectors at original offsets, including staggered runs" {
+    let plan = access_plan(plan_fixture(.Int64, [9]), [])?
+    plan.select(0, [false, true, true, true, false, true, false, true, true])?
+    plan.select(0, [true, true, false, true, true, false, false, true, false])?
+    assert plan.selected_rows(0) == [1, 3, 7]
+    plan.select(0, [true, true, true, true, true, true, true, true, true])?
+    assert plan.selected_rows(0) == [1, 3, 7]
+    plan.select(0, [true, false, true, false, true, true, true, false, true])?
+    assert !plan.should_scan(0)
+    assert !plan.is_fully_matched(0)
+}
+
+test "signed min/max pruning and full matches agree with each comparison" {
+    for phys in [parquet.PhysicalType.Int32, parquet.PhysicalType.Int64] {
+        let meta = plan_fixture(phys, [5, 5, 5])
+        plan_bounds(mut meta, 0, -10, -2, .Some(0))
+        plan_bounds(mut meta, 1, -1, -1, .Some(0))
+        plan_bounds(mut meta, 2, 0, 3, .Some(0))
+        let eq = access_plan(meta, [plan_predicate(.Eq, -1)])?
+        assert eq.row_group_indexes() == [1] && eq.is_fully_matched(1)
+        let ne = access_plan(meta, [plan_predicate(.Ne, -1)])?
+        assert ne.row_group_indexes() == [0, 2] && ne.is_fully_matched(0)
+        assert access_plan(meta, [plan_predicate(.Lt, -1)])?.row_group_indexes() == [0]
+        assert access_plan(meta, [plan_predicate(.Le, -1)])?.row_group_indexes() == [0, 1]
+        assert access_plan(meta, [plan_predicate(.Gt, -1)])?.row_group_indexes() == [2]
+        assert access_plan(meta, [plan_predicate(.Ge, -1)])?.row_group_indexes() == [1, 2]
+        let range = access_plan(meta, [plan_predicate(.Ge, -2), plan_predicate(.Lt, 0)])?
+        assert range.row_group_indexes() == [0, 1]
+        assert !range.is_fully_matched(0) && range.is_fully_matched(1)
+    }
+}
+
+test "all-null groups are skipped but incomplete statistics never prove full matches" {
+    let meta = plan_fixture(.Int64, [4, 4, 4, 4, 4, 4])
+    plan_bounds(mut meta, 0, 0, 0, .Some(4))
+    plan_bounds(mut meta, 1, 0, 3, .Some(1))
+    plan_bounds(mut meta, 2, 0, 3, .None)
+    plan_bounds(mut meta, 3, 0, std.i64.MAX, .Some(0))
+    plan_bounds(mut meta, 4, 10, -10, .Some(0))
+    // Group 5 has no statistics at all.
+    let plan = access_plan(meta, [plan_predicate(.Ge, 0)])?
+    assert plan.row_group_indexes() == [1, 2, 3, 4, 5]
+    for i in 0..6 { assert plan.is_fully_matched(i) == (i == 3) }
+    let invalid = plan_predicate(.Ge, 0)
+    invalid.col_index = 1
+    assert (try access_plan(meta, [invalid])).is_err()
+    meta.leaves[0].is_unsigned = true
+    assert (try access_plan(meta, [plan_predicate(.Lt, 0)])).is_err()
+}
+
+test "selector intersections agree with elementwise AND" (seed: u64) {
+    let meta = plan_fixture(.Int64, [127])
+    let plan = access_plan(meta, [])?
+    let expected: Vec<u64> = []
+    let a: Vec<bool> = []
+    let b: Vec<bool> = []
+    for i in 0..127 {
+        let bits = std.hash.mix64(seed ^ i)
+        a.push((bits & 1) == 0)
+        b.push((bits & 2) == 0)
+        if a[i] && b[i] { expected.push(i) }
+    }
+    plan.select(0, a)?
+    plan.select(0, b)?
+    assert plan.selected_rows(0) == expected
+}

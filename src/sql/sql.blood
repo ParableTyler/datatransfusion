@@ -1,0 +1,211 @@
+namespace bloodfusion
+
+pub struct SqlError { pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum AggKind { Count, DistinctCount, Sum, Min, Max }
+
+@derive(Eq)
+pub struct Aggregate {
+    pub kind: AggKind
+    pub column: str // Empty only for COUNT(*).
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge }
+
+pub struct Filter {
+    pub column: str
+    pub op: Compare
+    pub value: i64
+}
+
+@derive(Copy)
+pub struct SortKey {
+    pub index: u64 // Zero-based position in the SELECT list.
+    pub descending: bool
+}
+
+pub struct Plan {
+    pub group_by: str // Empty for a global aggregate.
+    pub aggregates: Vec<Aggregate>
+    pub filters: Vec<Filter>
+    pub order: Vec<SortKey>
+    pub limit: u64
+}
+
+priv struct SqlParser {
+    tokens: Vec<str>
+    pos: u64 = 0
+}
+
+priv fn sql_tokens(input: str) -> Vec<str> fails { SqlError } {
+    let sql = std.text.ascii_lower_str(input)
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < sql.len() {
+        let start = i
+        let ch = sql.byte(i)
+        i += 1
+        if std.text.is_ascii_space(ch) { continue }
+        if std.text.is_ascii_alnum(ch) || ch == '_' {
+            while i < sql.len() && (std.text.is_ascii_alnum(sql.byte(i)) || sql.byte(i) == '_') {
+                i += 1
+            }
+        } else if ch == '!' || ch == '<' || ch == '>' {
+            if i < sql.len() && (sql.byte(i) == '=' || (ch == '<' && sql.byte(i) == '>')) {
+                i += 1
+            }
+        } else if ch != '(' && ch != ')' && ch != ',' && ch != '*' &&
+                  ch != '=' && ch != '-' && ch != '+' && ch != ';' {
+            fail SqlError { message: "unexpected character at byte $start" }
+        }
+        tokens.push(sql[start..i].clone())
+    }
+    tokens
+}
+
+priv fn SqlParser.consume(mut p: SqlParser, text: str) -> bool {
+    if p.pos >= p.tokens.len() || p.tokens[p.pos] != text { return false }
+    p.pos += 1
+    true
+}
+
+priv fn SqlParser.expect(mut p: SqlParser, text: str) fails { SqlError } {
+    if !p.consume(text) {
+        fail SqlError { message: "expected '$text' at token ${p.pos + 1}" }
+    }
+}
+
+priv fn SqlParser.take(mut p: SqlParser) -> str fails { SqlError } {
+    if p.pos == p.tokens.len() { fail SqlError { message: "unexpected end of query" } }
+    p.pos += 1
+    p.tokens[p.pos - 1].clone()
+}
+
+priv fn SqlParser.identifier(mut p: SqlParser) -> str fails { SqlError } {
+    let name = p.take()?
+    let reserved = match name {
+        "select" | "from" | "as" | "where" | "and" | "or" | "group" | "by" |
+        "order" | "asc" | "desc" | "limit" | "distinct" | "null" => true
+        _ => false
+    }
+    if reserved || !(std.text.is_ascii_alpha(name.byte(0)) || name.byte(0) == '_') {
+        fail SqlError { message: "expected identifier, found '$name'" }
+    }
+    name
+}
+
+priv fn SqlParser.aggregate(mut p: SqlParser) -> Aggregate fails { SqlError } {
+    let name = p.take()?
+    let kind: AggKind = match name {
+        "count" => .Count
+        "sum" => .Sum
+        "min" => .Min
+        "max" => .Max
+        _ => fail SqlError { message: "expected COUNT, SUM, MIN or MAX, found '$name'" }
+    }
+    p.expect("(")?
+    if kind == .Count && p.consume("distinct") { kind = .DistinctCount }
+    let column = if kind == .Count && p.consume("*") { "" } else { p.identifier()? }
+    p.expect(")")?
+    Aggregate { kind, column }
+}
+
+priv fn SqlParser.filter(mut p: SqlParser) -> Filter fails { SqlError } {
+    let column = p.identifier()?
+    let operator = p.take()?
+    let op: Compare = match operator {
+        "=" => .Eq
+        "!=" | "<>" => .Ne
+        "<" => .Lt
+        "<=" => .Le
+        ">" => .Gt
+        ">=" => .Ge
+        _ => fail SqlError { message: "unsupported comparison '$operator'" }
+    }
+    let sign = if p.consume("-") { "-" } else if p.consume("+") { "+" } else { "" }
+    let digits = p.take()?
+    let value = std.num.parse_i64("$sign$digits") catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail SqlError { message: "expected a signed 64-bit integer" }
+    }
+    Filter { column, op, value }
+}
+
+priv fn SqlParser.order_index(mut p: SqlParser, names: Map<str, u64>, plan: Plan) -> u64 fails { SqlError } {
+    if p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] == "(" {
+        let agg = p.aggregate()?
+        for i in 0..plan.aggregates.len() {
+            if plan.aggregates[i] == agg { return if plan.group_by.is_empty() { i } else { i + 1 } }
+        }
+        fail SqlError { message: "ORDER BY aggregate must be in the SELECT list" }
+    }
+    let name = p.identifier()?
+    names.get(name) catch {
+        NotFound {} => fail SqlError { message: "unknown ORDER BY name '$name'" }
+    }
+}
+
+/// Parse a single aggregate query on events. All unquoted identifiers fold to ASCII lowercase.
+pub fn parse_sql(sql: str) -> Plan fails { SqlError } {
+    let p = SqlParser { tokens: sql_tokens(sql)? }
+    let plan = Plan { group_by: "", aggregates: [], filters: [], order: [], limit: std.u64.MAX }
+    let names: Map<str, u64> = Map.new()
+    p.expect("select")?
+    let grouped = p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] == ","
+    if grouped {
+        plan.group_by = p.identifier()?
+        names.insert(plan.group_by.clone(), 0)
+        p.expect(",")?
+    }
+    let distinct = false
+    loop {
+        let agg = p.aggregate()?
+        if agg.kind == .DistinctCount {
+            if distinct { fail SqlError { message: "only one COUNT(DISTINCT ...) is supported" } }
+            distinct = true
+        }
+        if p.consume("as") {
+            let name = p.identifier()?
+            if names.contains(name) { fail SqlError { message: "duplicate output name '$name'" } }
+            let index = plan.aggregates.len()
+            names.insert(move name, if grouped { index + 1 } else { index })
+        }
+        plan.aggregates.push(move agg)
+        if !p.consume(",") { break }
+    }
+    p.expect("from")?
+    if !p.consume("hits") { p.expect("events")? }
+    if p.consume("where") {
+        loop {
+            plan.filters.push(p.filter()?)
+            if !p.consume("and") { break }
+        }
+    }
+    if grouped {
+        p.expect("group")?
+        p.expect("by")?
+        p.expect(plan.group_by)?
+    }
+    if p.consume("order") {
+        p.expect("by")?
+        loop {
+            let index = p.order_index(names, plan)?
+            let descending = p.consume("desc")
+            if !descending { p.consume("asc") }
+            plan.order.push(SortKey { index, descending })
+            if !p.consume(",") { break }
+        }
+    }
+    if p.consume("limit") {
+        let digits = p.take()?
+        plan.limit = std.num.parse_u64(digits) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail SqlError { message: "expected a nonnegative LIMIT" }
+        }
+    }
+    p.consume(";")
+    if p.pos < p.tokens.len() {
+        fail SqlError { message: "unexpected token '${p.tokens[p.pos]}'" }
+    }
+    plan
+}

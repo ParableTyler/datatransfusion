@@ -1,0 +1,93 @@
+namespace bloodfusion
+
+test "global aggregates" {
+    let p = parse_sql("SELECT COUNT(*), sum(Amount), Min(a), MAX(b), count(c) FROM events;")?
+    assert p.group_by == ""
+    assert p.filters.is_empty()
+    assert p.order.is_empty()
+    assert p.limit == std.u64.MAX
+    assert p.aggregates.len() == 5
+    assert p.aggregates[0].kind == .Count && p.aggregates[0].column.is_empty()
+    assert p.aggregates[1].kind == .Sum && p.aggregates[1].column == "amount"
+    assert p.aggregates[2].kind == .Min
+    assert p.aggregates[3].kind == .Max
+    assert p.aggregates[4].kind == .Count && p.aggregates[4].column == "c"
+}
+
+test "group key and aliases resolve to output positions" {
+    let p = parse_sql("""
+        SeLeCt User_ID, count(*) AS visits, SUM(amount) as Total FROM Events
+        WHERE age >= 18 AND amount < -2 GROUP BY user_id
+        ORDER BY TOTAL desc, User_ID ASC, visits LIMIT 20;
+    """)?
+    assert p.group_by == "user_id"
+    assert p.filters.len() == 2
+    assert p.filters[0].column == "age" && p.filters[0].op == .Ge && p.filters[0].value == 18
+    assert p.filters[1].column == "amount" && p.filters[1].op == .Lt && p.filters[1].value == -2
+    assert p.order.len() == 3
+    assert p.order[0].index == 2 && p.order[0].descending
+    assert p.order[1].index == 0 && !p.order[1].descending
+    assert p.order[2].index == 1 && !p.order[2].descending
+    assert p.limit == 20
+}
+
+test "aggregate expressions resolve in ORDER BY with and without grouping" {
+    let p = parse_sql("SELECT a, count(*), SUM(n) FROM events GROUP BY a ORDER BY SUM(n) DESC, count(*)")?
+    assert p.order[0].index == 2 && p.order[0].descending
+    assert p.order[1].index == 1
+    let q = parse_sql("select sum(n) as s, count(*) from events order by s, count(*) limit 0")?
+    assert q.order[0].index == 0 && q.order[1].index == 1
+    assert q.limit == 0
+}
+
+test "comparison tokens and integer bounds" {
+    let p = parse_sql("""
+        select max(_x2) from events where a=0 and b!=1 AND c<>2 AND d < - 1
+        AND e<=-9223372036854775808 AND f>+3 AND g>=9223372036854775807
+        limit 18446744073709551615
+    """)?
+    assert p.aggregates[0].column == "_x2"
+    assert p.filters.len() == 7
+    assert p.filters[0].op == .Eq && p.filters[0].value == 0
+    assert p.filters[1].op == .Ne && p.filters[2].op == .Ne
+    assert p.filters[3].op == .Lt && p.filters[3].value == -1
+    assert p.filters[4].op == .Le && p.filters[4].value == std.i64.MIN
+    assert p.filters[5].op == .Gt && p.filters[5].value == 3
+    assert p.filters[6].op == .Ge && p.filters[6].value == std.i64.MAX
+    assert p.limit == std.u64.MAX
+}
+
+priv fn invalid_sql(sql: str) -> bool {
+    try {
+        parse_sql(sql)?
+        false
+    } catch {
+        SqlError { message } => !message.is_empty()
+    }
+}
+
+test "malformed and unsupported queries fail with a diagnostic" {
+    for sql in [
+        "", "select", "select count(", "select count() from events",
+        "select * from events", "select sum(*) from events", "select count(distinct a), count(distinct b) from events",
+        "select min(1) from events", "select avg(x) from events", "select sum(amount) total from events",
+        "select count(*) from other", "select count(*) from events join x",
+        "select user_id from events group by user_id", "select x, count(*) from events",
+        "select x, count(*) from events group by y", "select count(*) from events group by x",
+        "select x, y, sum(n) from events group by x,y",
+        "select count(*) as n, min(x) as N from events",
+        "select x, min(n) as x from events group by x",
+        "select count(*) from events order by x", "select count(*) from events order by sum(x)",
+        "select count(*) from events order by count(*) desc asc", "select count(*) from events limit",
+        "select count(*) from events limit -1", "select count(*) from events limit 18446744073709551616",
+        "select count(*) from events where x < 9223372036854775808",
+        "select count(*) from events where x > -9223372036854775809",
+        "select count(*) from events where x<1 or y=2",
+        "select count(*) from events where x==0", "select count(*) from events where x=1.2",
+        "select count(*) from events where x = 0and y=2", "select count(*) from events where x>0 and",
+        "select count(*) from events where x='text'", "select min(é) from events",
+        "select count(*) from events;;", "select count(*) from events; select count(*) from events"
+    ] {
+        assert invalid_sql(sql)
+    }
+}

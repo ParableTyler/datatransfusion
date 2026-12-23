@@ -1,0 +1,59 @@
+namespace bloodfusion
+
+priv fn scan_part(dir: str, part: Part, plan: Plan, mut g: Groups) needs { std.sys.Fs } fails { QueryError } {
+    let name = part.name
+    if !name.ends_with(".parquet") || name.contains("/") || name.contains("\\") || name.contains("\0") {
+        fail QueryError { message: "expected a Parquet file name" }
+    }
+    let path = std.path.join(dir, name)
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => fail QueryError { message: "cannot stat $path" }
+    }
+    if st.kind != .File || st.len != part.size {
+        fail QueryError { message: "$path differs from coordinator file listing" }
+    }
+    let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => fail QueryError { message: "cannot map $path" }
+    }
+    defer { let _ = try std.ReadMap.close(move mapping) }
+    let scanned = try scan_parquet(mapping.view_of(), plan, mut g)
+    if scanned is .Err(e) { fail QueryError { message: "$path: $e" } }
+}
+
+priv fn execute_task(dir: str, task: Task) -> Reply needs { std.sys.Fs } {
+    let plan = parse_sql(task.sql) catch { SqlError { message } => return Reply { error: message } }
+    let g = Groups.new(plan)
+    if task.reduce {
+        if !task.files.is_empty() { return Reply { error: "unexpected files in reduce task" } }
+        if g.operator == .GroupedCount {
+            if !task.rows.is_empty() { return Reply { error: "unexpected aggregate rows" } }
+            g.freq.counts.reserve(task.counts.len())
+            for item in task.counts {
+                if item.key is .Some(k) { count_key(mut g.freq, k, item.count) }
+                else { g.freq.nulls += item.count }
+            }
+            return Reply { rows: final_counts(frequencies(g.freq), plan) }
+        }
+        if !task.counts.is_empty() { return Reply { error: "unexpected count block" } }
+        for row in task.rows {
+            if row.cells.len() != plan.aggregates.len() { return Reply { error: "invalid aggregate width" } }
+            g.merge(plan, row)
+        }
+        if plan.limit < g.rows.len() { order_and_limit(mut g.rows, plan) }
+    } else {
+        if task.files.is_empty() || !task.rows.is_empty() || !task.counts.is_empty() { return Reply { error: "invalid scan task" } }
+        for part in task.files {
+            scan_part(dir, part, plan, mut g) catch { QueryError { message } => return Reply { error: message } }
+        }
+        if g.operator == .GroupedCount { return Reply { counts: frequencies(g.freq) } }
+        emit_distinct(mut g)
+    }
+    Reply { rows: move g.rows }
+}
+
+priv fn handle_request(dir: str, request: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let task = decode_task(request) catch {
+        RpcError { message } => return encode_reply(Reply { error: message })
+    }
+    encode_reply(execute_task(dir, task))
+}

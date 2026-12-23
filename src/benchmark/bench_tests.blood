@@ -1,0 +1,17 @@
+namespace bloodfusion
+
+test "benchmark checks warmups, order and every repetition before reporting" {
+    let a = Sample { tsv: "1\n2", nanos: 100 }
+    let b = Sample { tsv: "2\n1", nanos: 3 }
+    assert (try check_samples([a.clone(), b.clone()], a.tsv, "x", "db")).is_err()
+    assert (try check_samples([b.clone(), a.clone()], a.tsv, "x", "db")).is_err()
+    assert check_samples([a.clone(), a.clone()], a.tsv, "x", "db")? == [100]
+    assert median([8, 2, 4]) == 4
+    assert median([10, 7, 2, 3]) == 5
+}
+
+test "all published workloads are accepted by the Blood planner" {
+    for suite in [workload(), clickbench()] {
+        for q in suite { assert (try parse_sql(q.sql)).is_ok() }
+    }
+}

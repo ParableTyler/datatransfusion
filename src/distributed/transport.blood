@@ -1,0 +1,148 @@
+namespace bloodfusion
+
+pub struct RpcError { pub message: str }
+
+// One request and one reply per TCP connection. Each binary payload starts with
+// an unsigned, big-endian 32-bit byte count. Neither endpoint trusts the count.
+priv const MAX_FRAME: u64 = 128 * 1024 * 1024
+priv const FRAME_TIMEOUT_NS: u64 = 15_000_000_000
+priv const REPLY_TIMEOUT_NS: u64 = 120_000_000_000
+
+priv fn check_frame_size(size: u64) fails { RpcError } {
+    if size > MAX_FRAME { fail RpcError { message: "RPC frame exceeds 128 MiB" } }
+}
+
+priv fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } fails { RpcError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail RpcError { message: "RPC frame timed out" } }
+    deadline - now
+}
+
+// Poll only on backpressure. Partial reads and writes share a deadline across
+// the entire frame so a peer cannot reset the timeout by trickling bytes.
+priv fn wait_socket(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Clock, std.sys.Poll } fails { RpcError, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        let timeout = remaining_ns(deadline)?
+        if std.sys.Poll.wait(mut poll, mut ready, .Some(timeout))? != 0 { return }
+    }
+}
+
+priv fn send_frame(fd: std.os.Fd, payload: [u8])
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError, std.sys.IoError } {
+    check_frame_size(payload.len())?
+    let deadline = std.sys.Clock.now() + FRAME_TIMEOUT_NS
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(payload.len().to_u32())
+    let sent: u64 = 0
+    while sent < 4 + payload.len() {
+        remaining_ns(deadline)?
+        let offset = std.num.min(sent, 4)
+        let n = std.sys.Net.send_vectored2(fd, header.view_range(offset, 4), payload[sent - offset..payload.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_socket(fd, .Writable, deadline)?
+                continue
+            }
+            _ => ?
+        }
+        if n == 0 { fail RpcError { message: "peer closed during RPC send" } }
+        sent += n
+    }
+}
+
+priv fn read_exact(fd: std.os.Fd, size: u64, deadline: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < size {
+        remaining_ns(deadline)?
+        let left = size - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, left) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                wait_socket(fd, .Readable, deadline)?
+                continue
+            }
+            _ => ?
+        }
+        if n == 0 { fail RpcError { message: "truncated RPC frame" } }
+    }
+    buf
+}
+
+priv fn receive_frame(fd: std.os.Fd, timeout_ns: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let header = read_exact(fd, 4, deadline)?
+    let size = std.bytes.load_u32_be(header, 0).to_u64()
+    check_frame_size(size)?
+    read_exact(fd, size, deadline)?
+}
+
+pub fn rpc(addr: std.sys.SocketAddr, request: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { RpcError } {
+    try {
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        send_frame(fd, request)?
+        receive_frame(fd, REPLY_TIMEOUT_NS)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail RpcError { message: "RPC: ${kind.message()}" }
+        _ => ?
+    }
+}
+
+priv fn serve_one(fd: std.os.Fd, dir: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { RpcError, std.sys.IoError } {
+    let request = receive_frame(fd, FRAME_TIMEOUT_NS)?
+    let reply = handle_request(dir, request)
+    send_frame(fd, reply)?
+}
+
+pub fn serve(addr: std.sys.SocketAddr, dir: str, managed: bool)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { RpcError } {
+    try {
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let read = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, read)?
+        // Only auto-spawned workers have a dedicated pipe from the coordinator.
+        // A closed pipe ends the worker even when the coordinator died abruptly.
+        if managed { std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 0 }, read)? }
+        let ready: Vec<std.sys.PollEvent> = []
+        let bound = addr.with_port(std.sys.Net.local_port(listener)?)
+        std.sys.Stdio.write_out("${bound.text()}\n")?
+        while true {
+            std.sys.Poll.wait(mut poll, mut ready, .None)?
+            let incoming = false
+            for event in ready {
+                if event.token.raw == 0 {
+                    let discard = std.bytes.Bytes.new()
+                    if event.hangup || event.error || std.sys.Stdio.read_in(mut discard)? == 0 { return }
+                } else {
+                    incoming = true
+                }
+            }
+            if !incoming { continue }
+            let fd = std.sys.Net.accept_nonblocking(listener) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => continue
+                std.sys.IoError { kind: .Other(code), .. } if code == std.os.ECONNABORTED || code == std.os.ECONNRESET => continue
+                _ => ?
+            }
+            defer std.sys.Net.close_quiet(move fd)
+            // A malformed frame or a disconnected client affects only this request.
+            serve_one(fd, dir) catch {
+                RpcError { message } => std.sys.Stdio.eprintln(message)
+                std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln(kind.message())
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail RpcError { message: "server on ${addr.text()}: ${kind.message()}" }
+    }
+}

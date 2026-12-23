@@ -1,0 +1,33 @@
+namespace bloodfusion
+
+// Adapted from DataFusion 55.3.0's schema_rewriter.rs and Parquet opener.
+// The table schema is the union of the files' fields. Stop looking at footers
+// once every SQL reference has a witness. An unknown name must still fail.
+priv fn validate_columns(dir: str, files: Vec<Part>, plan: Plan)
+    needs { std.sys.Fs } fails { QueryError } {
+    let unresolved = Set.new<str>()
+    if !plan.group_by.is_empty() { unresolved.insert(plan.group_by.clone()) }
+    for agg in plan.aggregates {
+        if !agg.column.is_empty() { unresolved.insert(agg.column.clone()) }
+    }
+    for filter in plan.filters { unresolved.insert(filter.column.clone()) }
+    for part in files {
+        if unresolved.is_empty() { return }
+        let path = std.path.join(dir, part.name)
+        let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+            std.sys.IoError { .. } => fail QueryError { message: "cannot map $path" }
+        }
+        defer { let _ = try std.ReadMap.close(move mapping) }
+        let meta = parquet.read_metadata_slice(mapping.view_of()) catch {
+            e => fail QueryError { message: "$path: $e" }
+        }
+        for leaf in meta.leaves { unresolved.remove(std.text.ascii_lower_str(leaf.name)) }
+    }
+    if !unresolved.is_empty() {
+        fail QueryError { message: "unknown column '${unresolved.items_view()[0]}'" }
+    }
+}
+
+// A missing physical column is a typed NULL in this file. The file scan
+// separately uses an empty column name for COUNT(*), which counts every row.
+priv const MISSING: u64 = std.u64.MAX

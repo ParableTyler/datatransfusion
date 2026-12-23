@@ -1,0 +1,68 @@
+namespace bloodfusion
+
+// Use compact direct indexing for small integer domains. Keep the table for
+// the whole file, and send batches that don't fit to the general hash path.
+@derive(Copy)
+priv struct Bin {
+    sum: parquet.I128
+    count: u64 = 0
+}
+
+priv struct DenseCounts {
+    base: i64 = 0
+    bins: Vec<Bin>
+}
+
+priv fn accumulate_dense(cols: Vec<bloodarrow.Column>, plan: Plan, scan: Scan, mut state: DenseCounts) -> bool {
+    if plan.group_by.is_empty() { return false }
+    let value = std.u64.MAX
+    for j in 0..plan.aggregates.len() {
+        let kind = plan.aggregates[j].kind
+        if kind == .Sum && value == std.u64.MAX { value = scan.aggregates[j] }
+        else if kind != .Count { return false }
+    }
+    if value == std.u64.MAX { return false }
+    for col in cols { if !col.valid.is_empty() { return false } }
+
+    let keys = cols[scan.group].values.view_of()
+    if keys.is_empty() { return true }
+    let lo = keys[0]
+    let hi = keys[0]
+    for x in keys {
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+    }
+    // Bound both memory and the cost of walking mostly empty slots. Check
+    // before subtracting so even MIN..MAX never overflows.
+    let max_span = std.num.min(16384, keys.len()).to_i64()
+    if lo <= std.i64.MAX - max_span && hi >= lo + max_span { return false }
+    if state.bins.is_empty() {
+        state.base = lo
+        state.bins = Vec.filled((hi - lo).to_u64() + 1, Bin { sum: parquet.I128.zero() })
+    } else if lo < state.base || hi > state.base + (state.bins.len() - 1).to_i64() {
+        return false
+    }
+    let values = cols[value].values.view_of()
+    for i in 0..keys.len() {
+        if !plan.filters.is_empty() && !matches_filters(cols, i, plan, scan) { continue }
+        let idx = (keys[i] - state.base).to_u64()
+        state.bins[idx].count += 1
+        state.bins[idx].sum.add_i64(values[i])
+    }
+    true
+}
+
+priv fn merge_dense(state: DenseCounts, plan: Plan, mut g: Groups) {
+    for i in 0..state.bins.len() {
+        let bin = state.bins[i]
+        if bin.count == 0 { continue }
+        let slot = g.slot(plan, .Some(state.base + i.to_i64()))
+        for j in 0..plan.aggregates.len() {
+            let agg = plan.aggregates[j].kind
+            let c = if agg == .Sum {
+                Cell { valid: true, hi: bin.sum.hi, lo: bin.sum.lo }
+            } else { Cell { valid: true, lo: bin.count } }
+            combine(mut g.rows[slot].cells[j], c, agg)
+        }
+    }
+}

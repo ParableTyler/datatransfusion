@@ -1,0 +1,109 @@
+namespace bloodfusion
+
+priv fn usage() -> str {
+    let text = "Usage: bloodfusion query DIR local|N|HOST:PORT,... 'SQL' [BYTES_PER_TASK]\n"
+    text.push("       bloodfusion explain DIR N 'SQL' [BYTES_PER_TASK]\n")
+    text.push("       bloodfusion worker DIR HOST:PORT\n")
+    text.push("       bloodfusion generate ROWS FILES\n")
+    text.push("       bloodfusion bench|clickbench THREADS REPETITIONS")
+    text
+}
+
+priv fn positive(value: str, max: u64) -> u64 fails { QueryError } {
+    let n = std.num.parse_u64(value) ?? 0
+    if n == 0 || n > max { fail QueryError { message: "expected a number from 1 to $max, got '$value'" } }
+    n
+}
+
+priv fn address(value: str) -> std.sys.SocketAddr fails { QueryError } {
+    std.sys.SocketAddr.parse(value) catch {
+        std.Malformed { .. } => fail QueryError { message: "expected IP:port, got '$value'" }
+    }
+}
+
+priv fn ready(mut child: std.sys.PipeChild) -> std.sys.SocketAddr
+    needs { std.sys.Process } fails { std.sys.IoError, QueryError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 128 {
+        if child.read_within(mut buf, 10_000_000_000)? == 0 { break }
+        let line = buf.to_str() ?? ""
+        if line.ends_with("\n") { return address(line.trim())? }
+    }
+    fail QueryError { message: "worker failed to report a listening address" }
+}
+
+priv fn cluster(dir: str, spec: str, mut children: Vec<std.sys.PipeChild>) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Process } fails { std.sys.IoError, QueryError } {
+    let endpoints: Vec<std.sys.SocketAddr> = []
+    if spec == "local" { return endpoints }
+    if spec.contains(":") {
+        for host in spec.split(",") {
+            let addr = address(host)?
+            if addr.port() == 0 || endpoints.contains(addr) { fail QueryError { message: "invalid or duplicate worker $host" } }
+            endpoints.push(addr)
+        }
+    } else {
+        let count = positive(spec, 64)?
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args = ["managed-worker", dir.clone(), "127.0.0.1:0"]
+        cmd.stderr = .Inherit
+        for _ in 0..count {
+            children.push_linear(std.sys.spawn_stdin(cmd)?)
+            let i = children.len() - 1
+            endpoints.push(ready(mut children[i])?)
+        }
+    }
+    endpoints
+}
+
+priv fn cleanup(move children: Vec<std.sys.PipeChild>) needs { std.sys.Process } {
+    Vec.drain_with(move children) { move child => std.sys.PipeChild.abort(move child) }
+}
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { QueryError, RpcError, BenchError, std.sys.IoError } {
+    let children = Vec.new_linear<std.sys.PipeChild>()
+    defer cleanup(move children)
+    if args.len() == 3 && (args[0] == "worker" || args[0] == "managed-worker") {
+        serve(address(args[2])?, args[1], args[0] == "managed-worker")?
+    } else if (args.len() == 4 || args.len() == 5) && (args[0] == "query" || args[0] == "explain") {
+        let budget = if args.len() == 5 { positive(args[4], std.u64.MAX)? } else { 16 * 1024 * 1024 }
+        if args[0] == "explain" {
+            std.sys.Stdio.write_out(explain(args[1], args[3], positive(args[2], 64)?, budget)?)?
+            return
+        }
+        let endpoints = cluster(args[1], args[2], mut children)?
+        let start = std.sys.Clock.now()
+        let result = query(args[1], endpoints, args[3], budget)?
+        let elapsed = std.sys.Clock.now() - start
+        if !result.tsv.is_empty() { std.sys.Stdio.write_out("${result.tsv}\n")? }
+        std.sys.Stdio.eprintln("scans=${result.scans} partial_rows=${result.partial_rows} reducers=${result.reducers} elapsed_ns=$elapsed")
+    } else if args.len() == 3 && args[0] == "generate" {
+        generate(positive(args[1], 100_000_000_000)?, positive(args[2], 256)?)?
+    } else if args.len() == 3 && (args[0] == "bench" || args[0] == "clickbench") {
+        let count = positive(args[1], 64)?
+        let reps = positive(args[2], 100)?
+        let dir = if args[0] == "clickbench" { HITS_DIR } else { DATA_DIR }
+        let endpoints = cluster(dir, "$count", mut children)?
+        benchmark(dir, endpoints, reps)?
+    } else {
+        fail QueryError { message: usage() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args()) catch {
+            QueryError { message } | RpcError { message } | BenchError { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                return 1
+            }
+        }
+        0
+    }
+}

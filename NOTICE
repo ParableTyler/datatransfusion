@@ -1,0 +1,20 @@
+Apache DataFusion
+Copyright 2019-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+The file scan task sizing, round-robin file grouping, stage routing, shuffle,
+coalesce and fetch propagation in src/distributed/ and src/physical_plan/
+are Blood adaptations of datafusion-contrib/datafusion-distributed 6.0.0
+(f20232f5a3ce0ccd724366339ef2466f87e94245), Apache License 2.0.
+The query plan and transport differ from the original Rust implementation.
+
+The Parquet access plan, pruning, schema adaptation, grouped distinct counts
+and top-K heap are adapted from Apache DataFusion 55.3.0
+(datafusion-datasource-parquet, datafusion-functions-aggregate-common,
+datafusion-physical-expr-adapter and datafusion-physical-plan).
+Row selections are adapted from Apache Arrow Rust parquet 59.3.2.
+
+Apache Arrow
+Copyright 2016-2026 The Apache Software Foundation

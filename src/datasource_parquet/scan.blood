@@ -1,0 +1,155 @@
+namespace bloodfusion
+
+// Bind once per file. Producers can read files with a different column order.
+// For a vector scan, each entry in projection is decoded once per row group.
+priv struct Scan {
+    projection: Vec<u64> = []
+    excluded: bool = false
+    predicates: Vec<parquet.Predicate> = []
+    filters: Vec<u64> = []
+    aggregates: Vec<u64> = []
+    group: u64 = 0
+}
+
+priv fn Scan.project(mut scan: Scan, meta: parquet.FileMetaData, name: str) -> u64 fails { parquet.Error } {
+    let col = std.u64.MAX
+    for i in 0..meta.leaves.len() {
+        if std.text.ascii_lower_str(meta.leaves[i].name) == name {
+            if col != std.u64.MAX { fail .InvalidQuery { msg: "ambiguous name $name" } }
+            col = i
+        }
+    }
+    if col == MISSING {
+        scan.projection.push(MISSING)
+        return scan.projection.len() - 1
+    }
+    bloodarrow.check_integer_annotation(meta, col)?
+    let leaf = meta.leaves[col]
+    if (leaf.phys_type != .Int32 && leaf.phys_type != .Int64) || leaf.is_unsigned || leaf.is_non_lex_bytes {
+        fail .UnsupportedSchema { msg: "expected a signed integer for $name" }
+    }
+    for i in 0..scan.projection.len() {
+        if scan.projection[i] == col { return i }
+    }
+    scan.projection.push(col)
+    scan.projection.len() - 1
+}
+
+priv fn bind_scan(meta: parquet.FileMetaData, plan: Plan) -> Scan fails { parquet.Error } {
+    let scan = Scan {}
+    if !plan.group_by.is_empty() { scan.group = scan.project(meta, plan.group_by)? }
+    for f in plan.filters {
+        let i = scan.project(meta, f.column)?
+        // A comparison against NULL cannot be true in a WHERE clause.
+        if scan.projection[i] == MISSING { scan.excluded = true; return scan }
+        scan.filters.push(i)
+        let op: parquet.CmpOp = match f.op {
+            .Eq => .Eq, .Ne => .Ne, .Lt => .Lt, .Le => .Le, .Gt => .Gt, .Ge => .Ge,
+        }
+        scan.predicates.push(parquet.Predicate {
+            col_index: scan.projection[i], op, value: .Int { v: f.value }
+        })
+    }
+    for a in plan.aggregates {
+        scan.aggregates.push(if a.column.is_empty() { std.u64.MAX } else { scan.project(meta, a.column)? })
+    }
+    scan
+}
+
+priv fn pushed_aggregate(file: [u8], meta: parquet.FileMetaData, scan: Scan, plan: Plan, mut g: Groups) fails { parquet.Error } {
+    let sums: Vec<u64> = []
+    for i in scan.aggregates {
+        if i != std.u64.MAX && scan.projection[i] != MISSING { sums.push(scan.projection[i]) }
+    }
+    let part = parquet.filter_sum_slice(file, meta, scan.predicates, sums)?
+    let j: u64 = 0
+    for i in 0..plan.aggregates.len() {
+        if plan.aggregates[i].kind == .Count {
+            combine(mut g.rows[0].cells[i], Cell { valid: true, lo: part.count }, .Count)
+        } else if scan.projection[scan.aggregates[i]] != MISSING {
+            let c = Cell { valid: part.has_val[j], hi: part.sums[j].hi, lo: part.sums[j].lo }
+            combine(mut g.rows[0].cells[i], c, .Sum)
+            j += 1
+        }
+    }
+}
+
+priv fn present(c: bloodarrow.Column, i: u64) -> bool {
+    c.valid.is_empty() || c.valid[i]
+}
+
+priv fn matches_filters(columns: Vec<bloodarrow.Column>, i: u64, plan: Plan, scan: Scan) -> bool {
+    for j in 0..plan.filters.len() {
+        let col = scan.filters[j]
+        if !present(columns[col], i) { return false }
+        let x = columns[col].values[i]
+        let target = plan.filters[j].value
+        let ok = match plan.filters[j].op {
+            .Eq => x == target, .Ne => x != target, .Lt => x < target,
+            .Le => x <= target, .Gt => x > target, .Ge => x >= target,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn aggregate_batch(columns: Vec<bloodarrow.Column>, n: u64, selected: [u64], plan: Plan, scan: Scan, mut g: Groups) {
+    for offset in 0..n {
+        let i = if selected.is_empty() { offset } else { selected[offset] }
+        let slot: u64 = 0
+        if !plan.group_by.is_empty() {
+            let key: Option<i64> = if present(columns[scan.group], i) {
+                .Some(columns[scan.group].values[i])
+            } else { .None }
+            slot = g.slot(plan, key)
+        }
+        for j in 0..plan.aggregates.len() {
+            let col = scan.aggregates[j]
+            if col != std.u64.MAX && !present(columns[col], i) { continue }
+            let kind = plan.aggregates[j].kind
+            let x: i64 = if kind == .Count { 1 } else { columns[col].values[i] }
+            if kind == .DistinctCount {
+                add_distinct(mut g, slot, j, x)
+            } else {
+                combine(mut g.rows[slot].cells[j], Cell.of(x), kind)
+            }
+        }
+    }
+}
+
+priv fn scan_parquet(file: [u8], plan: Plan, mut g: Groups) fails { parquet.Error } {
+    let meta = parquet.read_metadata_slice(file)?
+    let scan = bind_scan(meta, plan)?
+    if scan.excluded { return }
+    if g.operator == .PushedSum {
+        pushed_aggregate(file, meta, scan, plan, mut g)?
+        return
+    }
+    let dense = DenseCounts { bins: [] }
+    let access = access_plan(meta, scan.predicates)?
+    for rg in access.row_group_indexes() {
+        let columns: Vec<bloodarrow.Column> = []
+        let rows = meta.row_groups[rg].num_rows.to_u64()
+        for col in scan.projection {
+            if col == MISSING {
+                columns.push(bloodarrow.Column { values: Vec.filled(rows, 0), valid: Vec.filled(rows, false) })
+            } else {
+                columns.push(bloodarrow.read_column(file, meta, rg, col)?)
+            }
+        }
+        if g.operator == .GroupedCount {
+            tally(mut g.freq, columns, scan, plan, access.is_fully_matched(rg))
+        } else if !accumulate_dense(columns, plan, scan, mut dense) {
+            if access.is_fully_matched(rg) {
+                aggregate_batch(columns, rows, [], plan, scan, mut g)
+            } else {
+                let mask: Vec<bool> = Vec.with_capacity(rows)
+                for row in 0..rows { mask.push(matches_filters(columns, row, plan, scan)) }
+                access.select(rg, mask)?
+                let selected = access.selected_rows(rg)
+                aggregate_batch(columns, selected.len(), selected, plan, scan, mut g)
+            }
+        }
+    }
+    merge_dense(dense, plan, mut g)
+}

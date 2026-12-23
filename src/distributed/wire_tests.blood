@@ -1,0 +1,86 @@
+namespace bloodfusion
+
+test "scan task preserves SQL, file metadata and sizes" {
+    let t = Task { sql: "select count(*) from events", reduce: false, files: [
+        Part { name: "météo.parquet", size: std.u64.MAX },
+        Part { name: "tiny.parquet", size: 0 }
+    ] }
+    let copy = decode_task(encode_task(t))?
+    assert !copy.reduce && copy.sql == t.sql
+    assert copy.files.len() == 2 && copy.rows.is_empty()
+    assert copy.files[0].name == "météo.parquet" && copy.files[0].size == std.u64.MAX
+    assert copy.files[1].name == "tiny.parquet" && copy.files[1].size == 0
+}
+
+test "row blocks preserve nulls, negative keys and wide sums" {
+    let rows: Vec<Row> = [
+        Row { key: .None, distinct: [std.i64.MIN, -1, 0, std.i64.MAX], cells: [Cell { valid: false }, Cell { valid: true, hi: std.i64.MIN, lo: 47 }] },
+        Row { key: .Some(std.i64.MIN), cells: [
+            Cell { valid: true, hi: std.i64.MAX, lo: std.u64.MAX },
+            Cell { valid: true, hi: -1, lo: std.u64.MAX }
+        ] }
+    ]
+    let t = Task { sql: "select k, sum(a), min(b) from events group by k", reduce: true, rows }
+    let task = decode_task(encode_task(t))?
+    assert task.reduce && task.files.is_empty()
+    let encoded = encode_reply(Reply { rows: move task.rows })
+    let result = decode_reply(encoded)?
+    assert result.error.is_empty() && result.rows.len() == 2
+    assert result.rows[0].key.is_none() && !result.rows[0].cells[0].valid
+    assert result.rows[0].cells[1].valid && result.rows[0].cells[1].hi == std.i64.MIN
+    assert result.rows[0].cells[1].lo == 47
+    assert result.rows[0].distinct.len() == 4 && result.rows[1].distinct.is_empty()
+    assert result.rows[0].distinct[0] == std.i64.MIN && result.rows[0].distinct[1] == -1
+    assert result.rows[0].distinct[2] == 0 && result.rows[0].distinct[3] == std.i64.MAX
+    assert result.rows[1].key == .Some(std.i64.MIN)
+    assert result.rows[1].cells[0].hi == std.i64.MAX && result.rows[1].cells[0].lo == std.u64.MAX
+    assert result.rows[1].cells[1].hi == -1 && result.rows[1].cells[1].lo == std.u64.MAX
+}
+
+test "reply carries worker errors and empty results" {
+    let failure = decode_reply(encode_reply(Reply { error: "bad column\nπ" }))?
+    assert failure.error == "bad column\nπ" && failure.rows.is_empty()
+    let empty = decode_reply(encode_reply(Reply {}))?
+    assert empty.error.is_empty() && empty.rows.is_empty()
+}
+
+test "wire decoders reject truncated, misdirected and oversized messages" {
+    let t = encode_task(Task { sql: "select count(*) from events", reduce: false,
+        files: [Part { name: "a.parquet", size: 2 }] })
+    let r = encode_reply(Reply { rows: [
+        Row { key: .Some(42), cells: [Cell { valid: false }], distinct: [3, 4] }
+    ] })
+    for i in 0..t.len() { assert (try decode_task(t.view_range(0, i))).is_err() }
+    for i in 0..r.len() { assert (try decode_reply(r.view_range(0, i))).is_err() }
+    assert (try decode_task(r)).is_err()
+    assert (try decode_reply(t)).is_err()
+    r.push_u64_le(0)
+    assert (try decode_reply(r)).is_err()
+    assert (try decode_task(b"BFT\x02")).is_err()
+    assert (try decode_reply(b"BFR\x01\x01\0\0\0\xff\0\0\0\0\0\0\0\0")).is_err()
+    let bad = std.bytes.Bytes.new()
+    bad.push_str(TASK_HEADER)
+    bad.push_byte(0)
+    bad.push_u32_le(0)
+    bad.push_u32_le(std.u32.MAX)
+    assert (try decode_task(bad)).is_err()
+    bad.clear()
+    bad.push_str(REPLY_HEADER)
+    bad.push_u32_le(0)
+    bad.push_u32_le(std.u32.MAX)
+    bad.push_u32_le(std.u32.MAX)
+    assert (try decode_reply(bad)).is_err()
+}
+
+test "wire rows reject invalid validity flags and out-of-bounds distinct counts" {
+    let r = encode_reply(Reply { rows: [Row { key: .None, cells: [Cell { valid: false }] }] })
+    // Empty error, one row. Header + four u32 fields puts the key at 20.
+    r.set(20, 2)
+    assert (try decode_reply(r)).is_err()
+    r.set(20, 0)
+    r.set(29, 2)
+    assert (try decode_reply(r)).is_err()
+    r.set(29, 0)
+    r.put_u32_le(r.len() - 4, std.u32.MAX)
+    assert (try decode_reply(r)).is_err()
+}

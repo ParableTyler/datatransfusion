@@ -1,0 +1,31 @@
+namespace bloodfusion
+
+test "missing file fields are null when another file provides the column" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("schema-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        // Two complete DuckDB 2.0.1 files, one with a = [-1, NULL, 4],
+        // the other with the same values in b and no field named a.
+        let file: Vec<u8> = []
+        for line in [
+            "504152311500155a155a2c15061500150615060000210000004105000000",
+            "00000000000000000000000000000000000000000000000000000000ffff",
+            "ffff040000001502192c3500180d6475636b64625f736368656d61150200",
+            "150225021801612522001606191c191c26001c1502191500191801611500",
+            "1606167c167c26083c1804040000001804ffffffff160228040400000018",
+            "04ffffffff111100191c150015001502000000167c16062608167c002828",
+            "4475636b44422076657273696f6e2076322e302e3120286275696c642038",
+            "64373831313465393029191c1c000000a000000050415231",
+        ] { let _ = file.push_hex_decoded(line)? }
+        std.sys.Fs.write(tmp.join("a.parquet"), file)?
+        file[96] = 'b' // SchemaElement.name
+        file[117] = 'b' // ColumnMetaData.path_in_schema
+        std.sys.Fs.write(tmp.join("b.parquet"), file)?
+        let result = query(tmp.path(), [], "SELECT COUNT(*), COUNT(a), SUM(a), COUNT(DISTINCT b) FROM events", 1)?
+        assert result.tsv == "6\t2\t3\t2"
+        assert query(tmp.path(), [], "SELECT SUM(a), SUM(b), COUNT(*) FROM events", 1)?.tsv == "3\t3\t6"
+        assert query(tmp.path(), [], "SELECT SUM(a), COUNT(*) FROM events WHERE b > 0", 1)?.tsv == "NULL\t1"
+        assert query(tmp.path(), [], "SELECT a, COUNT(*) FROM events GROUP BY a ORDER BY a DESC", 1)?.tsv == "NULL\t4\n4\t1\n-1\t1"
+        assert (try query(tmp.path(), [], "SELECT SUM(nosuch) FROM events", 1)).is_err()
+    }
+}
