@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // A grouped COUNT(*) needs only one counter per key. Keep keys and counts
 // contiguous in the hash table and in transit. Build general result rows only

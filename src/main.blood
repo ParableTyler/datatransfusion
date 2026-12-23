@@ -1,10 +1,10 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn usage() -> str {
-    let text = "Usage: bloodfusion query DIR local|local:N|N|HOST:PORT,... 'SQL' [BYTES_PER_TASK]\n"
-    text.push("       bloodfusion explain DIR N 'SQL' [BYTES_PER_TASK]\n")
-    text.push("       bloodfusion analyze DIR local|local:N|N|HOST:PORT,... 'SQL' [BYTES_PER_TASK]\n")
-    text.push("       bloodfusion worker DIR HOST:PORT\n")
+    let text = "Usage: datatransfusion query DIR local|local:N|N|HOST:PORT,... 'SQL' [BYTES_PER_TASK]\n"
+    text.push("       datatransfusion explain DIR N 'SQL' [BYTES_PER_TASK]\n")
+    text.push("       datatransfusion analyze DIR local|local:N|N|HOST:PORT,... 'SQL' [BYTES_PER_TASK]\n")
+    text.push("       datatransfusion worker DIR HOST:PORT\n")
     text.push(BENCH_USAGE)
     text
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from Apache DataFusion 55.3.0, physical-optimizer/src/aggregate_statistics.rs,
 // functions-aggregate/src/{count,min_max}.rs and datasource-parquet/src/metadata.rs.
-namespace bloodfusion
+namespace datatransfusion
 
 // Require a flat signed column with consistent physical and logical types.
 // ConvertedType INT_8/16/32 use INT32 storage and INT_64 uses INT64.

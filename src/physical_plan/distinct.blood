@@ -1,12 +1,12 @@
 // Adapted from Apache DataFusion 55.3.0, datafusion-functions-aggregate-common
 // src/aggregate/count_distinct/native.rs, PrimitiveDistinctCountAccumulator.
-namespace bloodfusion
+namespace datatransfusion
 
 // A global aggregate has only one group. Its state is the set of non-null
 // values, with no group index. The set is shared across batches and files.
 priv struct PrimitiveDistinct { values: Set<i64> }
 
-priv fn update_distinct_batch(mut acc: PrimitiveDistinct, column: bloodarrow.Column, selected: [u64]) {
+priv fn update_distinct_batch(mut acc: PrimitiveDistinct, column: bloodyarrow.Column, selected: [u64]) {
     let values = column.values.view_of()
     let valid = column.valid.view_of()
     if !selected.is_empty() {

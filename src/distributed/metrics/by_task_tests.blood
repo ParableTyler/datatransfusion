@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // datafusion-distributed 6.0.0, src/stage.rs, mod tests. The first three
 // examples use the upstream counts and task labels verbatim.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn output_rows(rows: u64, task_id: Option<u64>) -> Metric {
     Metric { name: "output_rows", value: rows, task_id }

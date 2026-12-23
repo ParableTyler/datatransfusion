@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "missing file fields are null when another file provides the column" {
     provide { std.sys.Host, std.tasks.PoolTasks } {

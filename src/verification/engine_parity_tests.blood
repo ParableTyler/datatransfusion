@@ -1,10 +1,10 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Use the source-row oracle for every engine. The CLI adapter runs each SQL
 // statement once and only its complete result enters the comparison.
 test "external engines agree with local and distributed queries over generated row groups" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if (std.sys.Env.var_non_empty("BLOODFUSION_TEST_ENGINES") ?? "") != "1" { return }
+        if (std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_ENGINES") ?? "") != "1" { return }
         let tmp = std.r#test.TempDir.with_prefix("engine-parity-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let rng = std.rand.seeded(73_409)
@@ -49,7 +49,7 @@ test "external engines agree with local and distributed queries over generated r
 
 test "external engines agree on multiple distinct aggregates over nullable inputs" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if (std.sys.Env.var_non_empty("BLOODFUSION_TEST_ENGINES") ?? "") != "1" { return }
+        if (std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_ENGINES") ?? "") != "1" { return }
         let tmp = std.r#test.TempDir.with_prefix("engine-distinct-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         check_generated_cases(tmp.path(), multi_distinct_cases(tmp.path(), 85_071, true)?)?
@@ -58,7 +58,7 @@ test "external engines agree on multiple distinct aggregates over nullable input
 
 test "external engines agree on nullable projections and overlapping UNION ALL inputs" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if (std.sys.Env.var_non_empty("BLOODFUSION_TEST_ENGINES") ?? "") != "1" { return }
+        if (std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_ENGINES") ?? "") != "1" { return }
         let tmp = std.r#test.TempDir.with_prefix("engine-projection-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let high: Vec<str> = []
@@ -105,7 +105,7 @@ priv fn check_generated_cases(dir: str, cases: Vec<(str, str)>)
     let workers: Vec<std.sys.SocketAddr> = []
     let children = Vec.new_linear<std.sys.PipeChild>()
     defer cleanup(move children)
-    if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+    if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
         let cmd = std.sys.command(bin)
         cmd.args = ["managed-worker", dir.clone(), "127.0.0.1:0"]
         cmd.stderr = .Inherit

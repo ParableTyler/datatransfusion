@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-namespace bloodfusion
+namespace datatransfusion
 
 priv const PROJECT_ROWS: str = "SELECT k,v,k FROM t"
 priv const PROJECT_HIGH: str = "SELECT k,v,k FROM t WHERE invisible > 3"
@@ -149,7 +149,7 @@ test "SQL projection explain and managed TCP workers preserve duplicate columns 
         let plan = explain(tmp.path(), sql, 4, 1)?
         assert plan.contains("DistributedUnionExec") && plan.contains("skip=1 fetch=9")
         assert plan.contains("projection=[k, v, k]") && plan.contains("invisible")
-        let .Some(bin) = std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") else { return }
+        let .Some(bin) = std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") else { return }
         let children = Vec.new_linear<std.sys.PipeChild>()
         defer cleanup(move children)
         let workers = projection_workers(bin, tmp.path(), 4, mut children)?
@@ -203,7 +203,7 @@ test "SQL projection stops before invalid later pages and files but propagates e
         let children = Vec.new_linear<std.sys.PipeChild>()
         defer cleanup(move children)
         let targets: Vec<Vec<std.sys.SocketAddr>> = [[]]
-        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+        if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
             targets.push(projection_workers(bin, tmp.path(), 1, mut children)?)
         }
         let sql = PROJECT_ROWS

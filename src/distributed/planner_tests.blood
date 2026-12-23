@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn physical_plan(dir: str, sql: str, workers: u64, budget: u64) -> PhysicalPlan
     needs { std.sys.Fs } fails { QueryError } {

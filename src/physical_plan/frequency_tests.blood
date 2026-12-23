@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "frequency reducer matches a full sort for ties, NULL and signed keys" {
     let f = Frequencies { counts: Map.new(), nulls: 7 }

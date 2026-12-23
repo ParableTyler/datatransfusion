@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-namespace bloodfusion
+namespace datatransfusion
 
 // Annotation cases from datafusion-distributed 6.0.0's
 // codec/distributed_codec.rs::test_roundtrip_children_isolator_union.

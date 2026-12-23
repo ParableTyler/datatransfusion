@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // One local partition per reducer. Every producer sends equal keys to the same
 // partition. The coordinator relays partial states, never source records.

@@ -2,7 +2,7 @@
 // Adapted from Apache DataFusion 55.3.0, expr/src/utils.rs (find_aggregate_exprs),
 // optimizer/src/common_subexpr_eliminate.rs (try_optimize_aggregate) and
 // sql/src/select.rs (aggregate). Bound aliases here are positional.
-namespace bloodfusion
+namespace datatransfusion
 
 // Each distinct (function, input) needs one accumulator. Keep first-use order
 // and map each requested aggregate to its compact slot. Empty means identity.

@@ -2,7 +2,7 @@
 // datafusion-distributed 6.0.0, src/explain_analyze.rs and src/stage.rs.
 // This executor has one operator pipeline per task. Metrics arrive in the
 // reply for that pipeline rather than an asynchronous operator tree.
-namespace bloodfusion
+namespace datatransfusion
 
 /// Worker counters and the actual request/reply payload sizes measured at
 /// the coordinator. In-process tasks never send bytes over the transport.

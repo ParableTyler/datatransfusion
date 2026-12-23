@@ -8,7 +8,7 @@ the same rows.
 
 ## Run the checks
 
-From the repository root with Blood 0.0.19 and access to BloodArrow, run
+From the repository root with Blood 0.0.19 and access to BloodyArrow, run
 
 ```sh
 blood pkg fetch
@@ -32,13 +32,13 @@ run the whole suite with the two integration switches set.
 
 ```sh
 mkdir -p target
-blood build --release -o target/bloodfusion
-BLOOD_NO_VERDICT_CACHE=1 BLOODFUSION_TEST_BIN="$PWD/target/bloodfusion" \
-  BLOODFUSION_TEST_ENGINES=1 blood test --release
+blood build --release -o target/datatransfusion
+BLOOD_NO_VERDICT_CACHE=1 DATATRANSFUSION_TEST_BIN="$PWD/target/datatransfusion" \
+  DATATRANSFUSION_TEST_ENGINES=1 blood test --release
 ```
 
-`BLOODFUSION_TEST_BIN` starts managed workers for the transport, routing
-and plan reuse tests. `BLOODFUSION_TEST_ENGINES=1` runs the [differential
+`DATATRANSFUSION_TEST_BIN` starts managed workers for the transport, routing
+and plan reuse tests. `DATATRANSFUSION_TEST_ENGINES=1` runs the [differential
 test](../src/verification/engine_parity_tests.blood). It writes fresh
 Parquet files with skewed signed values and unequal groups. Five aggregate
 queries and six more with [independently nullable columns](../src/verification/multi_distinct_tests.blood)
@@ -46,7 +46,7 @@ compare full ordered rows against a source-row oracle. The latter exercise
 separate and repeated distinct counts, alias ordering and partial-state merges.
 Two more cases compare projected rows and overlapping UNION ALL inputs.
 For unordered output the test sorts complete rows and retains duplicates.
-With both switches set, the paths are DuckDB, ClickHouse, DataFusion and BloodFusion
+With both switches set, the paths are DuckDB, ClickHouse, DataFusion and DataTransfusion
 at widths one and four locally and over TCP. Without the switches the
 regular tests run in-process and use loopback sockets.
 
@@ -54,7 +54,7 @@ regular tests run in-process and use loopback sockets.
 
 * [Source checks](../src/verification/independence_tests.blood) inspect the
   production Blood files under `src/`, including the native timing loop,
-  and the BloodArrow source selected by `package.lock`. The check fails if
+  and the BloodyArrow source selected by `package.lock`. The check fails if
   that exact package is absent. It ignores stale copies in the local cache.
   They derive column names and query IDs from the suites, look for fixture
   paths and known numeric literals in decimal, binary, octal and hexadecimal,

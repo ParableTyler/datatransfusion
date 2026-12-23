@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from Apache DataFusion 55.3.0, datasource-parquet/src/{metrics,
 // row_group_filter}.rs and physical-expr-common/src/metrics/elapsed_compute.rs.
-namespace bloodfusion
+namespace datatransfusion
 
 /// Counters for a completed worker task. elapsed_compute is worker time
 /// in nanoseconds, excluding request decoding and reply encoding.

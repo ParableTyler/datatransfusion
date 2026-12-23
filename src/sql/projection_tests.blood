@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "projection SELECT preserves column order, repeated fields and hidden filters" {
     let sql = """

@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // The same accumulator crosses each stage boundary. COUNT starts at zero,
 // while SUM/MIN/MAX stay NULL until a contributing row is seen.
@@ -104,7 +104,7 @@ priv fn add_distinct(mut g: Groups, slot: u64, j: u64, value: i64) {
     if g.seen[index].insert(Seen { slot, value }) { g.rows[slot].cells[j].lo += 1 }
 }
 
-priv fn aggregate_batch(columns: Vec<bloodarrow.Column>, n: u64, selected: [u64], plan: Plan, scan: Scan, mut g: Groups) {
+priv fn aggregate_batch(columns: Vec<bloodyarrow.Column>, n: u64, selected: [u64], plan: Plan, scan: Scan, mut g: Groups) {
     if n == 0 { return }
     if plan.group_by.is_empty() {
         for j in 0..plan.aggregates.len() {

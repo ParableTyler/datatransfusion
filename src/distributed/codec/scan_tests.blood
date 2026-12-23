@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Specialized scan round trips for datafusion-distributed's physical plan codec.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn codec_test_scan() -> ParquetExec {
     let schema = arrow.Schema.new([arrow.Field.new("x", .Int64, true)])

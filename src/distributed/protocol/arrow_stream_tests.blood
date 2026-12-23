@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Apache Arrow IPC streaming format. Each TCP payload is independently readable.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn ipc_example() -> arrow.RecordBatch fails { arrow.Error } {
     let schema = arrow.Schema.new([arrow.Field.new("id", .Int64, false), arrow.Field.new("value", .Int64, true)])

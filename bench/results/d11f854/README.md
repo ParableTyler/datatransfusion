@@ -10,8 +10,8 @@ speedup. See the [verified medians and counts](verified.tsv).
 
 The [four-engine run](suite-samples.tsv) used width four. Five queries
 ran in each of five configurations, with five warmups and five timed
-observations each. The configurations were BloodFusion in-process,
-BloodFusion TCP, DuckDB, ClickHouse local and stock Rust DataFusion CLI.
+observations each. The configurations were DataTransfusion in-process,
+DataTransfusion TCP, DuckDB, ClickHouse local and stock Rust DataFusion CLI.
 All 250 results agreed. See [installation and timing scopes](../../README.md)
 and the [runner](../../lane/README.md). Run from the repository root with
 the eight original shards and the saved release.
@@ -46,7 +46,7 @@ COPY (
 ```
 
 The [one-scan](rowgroups-local1-samples.tsv) and [four-scan](rowgroups-local4-samples.tsv)
-runs compared local BloodFusion against DataFusion CLI 56.0.0 at the same
+runs compared local DataTransfusion against DataFusion CLI 56.0.0 at the same
 width. Both engines ran eight queries at each width. Each had one warmup
 and four measured runs, alternating which engine went first. Empty DataFusion
 metrics fields are marked `n/a`. All 160 results
@@ -54,7 +54,7 @@ agreed. The two widths were measured separately. See the
 [width-four environment](rowgroups-local4-metadata.tsv). File layout, timing
 scope and process reuse differ from the eight-shard run.
 
-BloodFusion used a fresh `query DIR local:N SQL 1` process per observation.
+DataTransfusion used a fresh `query DIR local:N SQL 1` process per observation.
 The last argument requested maximum scan parallelism. The timer excludes
 process startup. DataFusion used a fresh CLI, set Tokio worker threads and
 target partitions to the requested width, registered the same Parquet

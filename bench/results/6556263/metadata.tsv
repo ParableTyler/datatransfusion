@@ -1,0 +1,78 @@
+run	key	value
+first-local	command	compare 216ca89-vs-e63c6e1-local4 216ca89 candidate-e63c6e1 local:4 6 Q2 Q5 Q8 Q9 Q16
+first-local	sha256/216ca89	dbd96bf34da011dcc20e4a71256f85a99ce88b7a9bb332f12dc5096bcb7a04b9
+first-local	sha256/candidate-e63c6e1	e63c6e1ead74357a487cf3e8f8bf1df5365d997e01a6cf8c8ae5d954013a3134
+first-local	start	2026-12-23T08:58:33.983251Z
+first-local	start_cpus	12
+first-local	start_load_1m	49.91943359375
+first-local	start_warning	high load, repeat on a quiet host before inferring a performance change
+first-local	end	2026-12-23T08:58:42.050304Z
+first-local	end_cpus	12
+first-local	end_load_1m	50.40234375
+first-local	end_warning	high load, repeat on a quiet host before inferring a performance change
+first-tcp	command	compare 216ca89-vs-e63c6e1-tcp4 216ca89 candidate-e63c6e1 4 4 Q8 Q9
+first-tcp	sha256/216ca89	dbd96bf34da011dcc20e4a71256f85a99ce88b7a9bb332f12dc5096bcb7a04b9
+first-tcp	sha256/candidate-e63c6e1	e63c6e1ead74357a487cf3e8f8bf1df5365d997e01a6cf8c8ae5d954013a3134
+first-tcp	start	2026-12-23T08:58:42.297672Z
+first-tcp	start_cpus	12
+first-tcp	start_load_1m	50.40234375
+first-tcp	start_warning	high load, repeat on a quiet host before inferring a performance change
+first-tcp	end	2026-12-23T08:58:44.688101Z
+first-tcp	end_cpus	12
+first-tcp	end_load_1m	50.40234375
+first-tcp	end_warning	high load, repeat on a quiet host before inferring a performance change
+repeat-local	command	compare 6556263-repeat-local 216ca89 6556263 local:4 8
+repeat-local	sha256/216ca89	dbd96bf34da011dcc20e4a71256f85a99ce88b7a9bb332f12dc5096bcb7a04b9
+repeat-local	sha256/6556263	e63c6e1ead74357a487cf3e8f8bf1df5365d997e01a6cf8c8ae5d954013a3134
+repeat-local	start	2026-12-23T09:01:09.364537Z
+repeat-local	start_cpus	12
+repeat-local	start_load_1m	30.3583984375
+repeat-local	start_warning	high load, repeat on a quiet host before inferring a performance change
+repeat-local	end	2026-12-23T09:01:16.152581Z
+repeat-local	end_cpus	12
+repeat-local	end_load_1m	32.2822265625
+repeat-local	end_warning	high load, repeat on a quiet host before inferring a performance change
+repeat-tcp	command	compare 6556263-repeat-tcp 216ca89 6556263 4 6 Q8 Q9
+repeat-tcp	sha256/216ca89	dbd96bf34da011dcc20e4a71256f85a99ce88b7a9bb332f12dc5096bcb7a04b9
+repeat-tcp	sha256/6556263	e63c6e1ead74357a487cf3e8f8bf1df5365d997e01a6cf8c8ae5d954013a3134
+repeat-tcp	start	2026-12-23T09:01:17.41339Z
+repeat-tcp	start_cpus	12
+repeat-tcp	start_load_1m	32.2822265625
+repeat-tcp	start_warning	high load, repeat on a quiet host before inferring a performance change
+repeat-tcp	end	2026-12-23T09:01:19.368316Z
+repeat-tcp	end_cpus	12
+repeat-tcp	end_load_1m	32.2822265625
+repeat-tcp	end_warning	high load, repeat on a quiet host before inferring a performance change
+projection-local	command	compare 6556263 early-projection 6556263 local:4 4 project
+projection-local	sha256/early-projection	527266675a51531ff65a96480f38207ec32cab02af6b1ada3eeeb6e70f0de33b
+projection-local	sha256/6556263	e63c6e1ead74357a487cf3e8f8bf1df5365d997e01a6cf8c8ae5d954013a3134
+projection-local	start	2026-12-23T09:00:03.145974Z
+projection-local	start_cpus	12
+projection-local	start_load_1m	32.51171875
+projection-local	start_warning	high load, repeat on a quiet host before inferring a performance change
+projection-local	end	2026-12-23T09:00:31.067369Z
+projection-local	end_cpus	12
+projection-local	end_load_1m	30.794921875
+projection-local	end_warning	high load, repeat on a quiet host before inferring a performance change
+projection-tcp	command	compare 6556263-project-tcp early-projection 6556263 4 4 project
+projection-tcp	sha256/early-projection	527266675a51531ff65a96480f38207ec32cab02af6b1ada3eeeb6e70f0de33b
+projection-tcp	sha256/6556263	e63c6e1ead74357a487cf3e8f8bf1df5365d997e01a6cf8c8ae5d954013a3134
+projection-tcp	start	2026-12-23T09:00:31.201685Z
+projection-tcp	start_cpus	12
+projection-tcp	start_load_1m	30.794921875
+projection-tcp	start_warning	high load, repeat on a quiet host before inferring a performance change
+projection-tcp	end	2026-12-23T09:00:54.101555Z
+projection-tcp	end_cpus	12
+projection-tcp	end_load_1m	29.0166015625
+projection-tcp	end_warning	high load, repeat on a quiet host before inferring a performance change
+cell-access	command	compare 6556263-cell-access owned-cells 6556263 local:4 2 project
+cell-access	sha256/owned-cells	9ff554589e1d0b8188d22a63a1b6e43184a8ad84f92db6be276ca4601be00143
+cell-access	sha256/6556263	e63c6e1ead74357a487cf3e8f8bf1df5365d997e01a6cf8c8ae5d954013a3134
+cell-access	start	2026-12-23T09:01:19.461302Z
+cell-access	start_cpus	12
+cell-access	start_load_1m	32.2822265625
+cell-access	start_warning	high load, repeat on a quiet host before inferring a performance change
+cell-access	end	2026-12-23T09:01:34.317801Z
+cell-access	end_cpus	12
+cell-access	end_load_1m	34.783203125
+cell-access	end_warning	high load, repeat on a quiet host before inferring a performance change

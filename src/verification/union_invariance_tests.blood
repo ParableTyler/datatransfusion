@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "only the first UNION ALL input binds outer names and all inputs must agree on width" {
     let a = "SELECT bucket, SUM(x) AS total FROM t GROUP BY bucket"

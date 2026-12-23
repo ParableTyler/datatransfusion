@@ -2,7 +2,7 @@
 // datafusion-distributed 6.0.0, src/distributed_planner/push_fetch_into_network_coalesce.rs.
 // Blood's planner applies the GlobalLimitExec rule at its aggregate and union
 // boundaries. MAX represents both absent fetch and checked_add overflow.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn fetch_required_from_child(skip: u64, fetch: u64) -> u64 {
     skip.saturating_add(fetch)

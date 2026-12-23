@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "bounded heap keeps earlier rows on ties and handles limits outside the input" {
     let values: Vec<i64> = [5, -1, 5, 9, 5, 9, -8]

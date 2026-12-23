@@ -1,6 +1,8 @@
 # Benchmark report
 
-**Latest correctness run** · [Native Blood build 1c2bea0](results/1c2bea0/README.md)
+**Distributed leaf and projection** · [Blood build 6556263](results/6556263/README.md) sped up projection against an early development build. Aggregate timings were mixed under high load.
+
+**Aggregate correctness run** · [Native Blood build 1c2bea0](results/1c2bea0/README.md)
 passed 144 full-result checks on aggregate unions and multiple distinct
 counts. Four engines ran nine queries on eight million rows. The host was
 under heavy load.
@@ -16,6 +18,9 @@ The original four-engine tables used
 `551f4ca`.
 Both predate the later plan codec. The [standalone runner](lane/README.md) compares saved release builds.
 See [physical plans and comparison scope](PLANS.md) for what the engines do.
+
+The tables use the current DataTransfusion name. Archived TSVs retain the
+original `bloodfusion` and `bloodfusion-local` engine keys.
 
 All runs shared one Apple M4 Pro (12 CPU cores, 64 GiB) running macOS 27.0
 arm64 and Blood 0.0.19 in release mode. **The Mac's load average exceeded
@@ -37,9 +42,9 @@ full ClickBench suite nor workloads such as joins and text search.
 ### Worker counts on one host · `07a1ed7`
 
 The [scaling samples](results/scaling.tsv) cover 1, 2, 4 and 8 workers or
-threads. The input stayed fixed at eight files. BloodFusion used either
-worker processes over loopback TCP (`bloodfusion`) or parallel tasks in
-the coordinator (`bloodfusion-local`). The other engines used the indicated
+threads. The input stayed fixed at eight files. DataTransfusion used either
+worker processes over loopback TCP (`datatransfusion`) or parallel tasks in
+the coordinator (`datatransfusion-local`). The other engines used the indicated
 thread or target partition settings. These settings do not enforce equal CPU
 budgets. The run cannot establish how adding machines would affect latency.
 
@@ -48,7 +53,7 @@ that run. The raw file includes every width. For example, Q16 over TCP
 recorded 148.91, 372.52, 97.04 and 84.40 ms at successive widths. This
 variation makes a single scaling factor misleading.
 
-| Query | BloodFusion TCP | BloodFusion in process | ClickHouse | DuckDB | DataFusion |
+| Query | DataTransfusion TCP | DataTransfusion in process | ClickHouse | DuckDB | DataFusion |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Q2 · Filtered count | 2.23 | 1.50 | 11.00 | 9.00 | 8.00 |
 | Q5 · Distinct users | 101.68 | 66.05 | 44.00 | 43.00 | 114.00 |
@@ -58,10 +63,10 @@ variation makes a single scaling factor misleading.
 
 ### Original four-engine run · `551f4ca`
 
-Median milliseconds with four BloodFusion TCP workers. Each comparison
+Median milliseconds with four DataTransfusion TCP workers. Each comparison
 engine used four threads or target partitions. [Original samples](results/clickbench.tsv)
 
-| Query | BloodFusion | ClickHouse | DuckDB | DataFusion |
+| Query | DataTransfusion | ClickHouse | DuckDB | DataFusion |
 | --- | ---: | ---: | ---: | ---: |
 | Q2 · Filtered count | **2.04** | 13.50 | 7.50 | 9.50 |
 | Q5 · Distinct users | 115.36 | 89.50 | 75.00 | **64.00** |
@@ -71,7 +76,7 @@ engine used four threads or target partitions. [Original samples](results/clickb
 
 ## Reproduce
 
-Build the [BloodFusion executable](../README.md#run-a-query) at the revision
+Build the [DataTransfusion executable](../README.md#run-a-query) at the revision
 of interest. Running these commands at HEAD produces a new measurement.
 Place native binaries at the following locations relative to the
 repository root. The output parsers target these versions.
@@ -111,7 +116,7 @@ mkdir -p bench/hits
 for i in 0 1 2 3 4 5 6 7; do
   curl -fL --retry 3 "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_${i}.parquet" -o "bench/hits/hits_${i}.parquet" || break
 done
-shasum -a 256 -c bench/hits.sha256 && target/bloodfusion scale 8 15 > target/scaling.tsv
+shasum -a 256 -c bench/hits.sha256 && target/datatransfusion scale 8 15 > target/scaling.tsv
 ```
 
 ## Synthetic checks
@@ -123,15 +128,15 @@ to 65,536 rows.
 The generator refuses to overwrite a non-empty `bench/data`.
 
 ```sh
-target/bloodfusion generate 10000000 16
-target/bloodfusion bench 4 15 > target/synthetic-v2.tsv
+target/datatransfusion generate 10000000 16
+target/datatransfusion bench 4 15 > target/synthetic-v2.tsv
 ```
 
 ### Second synthetic run · `07a1ed7`
 
 Median milliseconds at four workers or threads. [All samples](results/synthetic-v2.tsv)
 
-| Query | BloodFusion TCP | BloodFusion in process | ClickHouse | DuckDB | DataFusion |
+| Query | DataTransfusion TCP | DataTransfusion in process | ClickHouse | DuckDB | DataFusion |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Sum | 4.73 | 4.57 | 27.00 | 12.00 | 19.00 |
 | Filtered count and sum | 7.60 | 8.08 | 47.00 | 16.00 | 46.00 |
@@ -141,10 +146,10 @@ Median milliseconds at four workers or threads. [All samples](results/synthetic-
 
 ### Original synthetic run · `551f4ca`
 
-Median milliseconds with four BloodFusion TCP workers. Each comparison
+Median milliseconds with four DataTransfusion TCP workers. Each comparison
 engine used four threads or target partitions. [Original samples](results/synthetic.tsv)
 
-| Query | BloodFusion | ClickHouse | DuckDB | DataFusion |
+| Query | DataTransfusion | ClickHouse | DuckDB | DataFusion |
 | --- | ---: | ---: | ---: | ---: |
 | Sum | **3.12** | 7.00 | 9.00 | 11.00 |
 | Filtered count and sum | **4.95** | 31.00 | 10.00 | 14.50 |
@@ -154,18 +159,17 @@ engine used four threads or target partitions. [Original samples](results/synthe
 
 ## Timing and correctness
 
-* [The harness at `07a1ed7`](https://github.com/ParableTyler/bloodfusion/blob/07a1ed72438fd64ef7db9f8c2a95479a806454c5/src/benchmark/bench.blood#L105-L157)
+* [The harness at `07a1ed7`](https://github.com/ParableTyler/datatransfusion/blob/07a1ed72438fd64ef7db9f8c2a95479a806454c5/src/benchmark/bench.blood#L105-L157)
   ran one engine at a time and rotated the order of engines and widths.
   Each query, mode and width got five blocks, each with one excluded warmup
   and three measured runs. The scaling file contains 1,500 timed samples
   and the synthetic file contains 375. Including warmups, the harness
-  checked 2,500 results. BloodFusion workers stayed up for the suite. Each
+  checked 2,500 results. DataTransfusion workers stayed up for the suite. Each
   external engine used a fresh CLI session per block.
-* At `551f4ca`, the commands were `target/bloodfusion clickbench 4 12` and
-  `target/bloodfusion bench 4 12`. Each used four blocks of one warmup and
-  three timed runs across four engines. Both suites together recorded
+* At `551f4ca`, the runner used `clickbench 4 12` and `bench 4 12`. Each used
+  four blocks of one warmup and three timed runs across four engines. Both suites together recorded
   480 timed samples and checked 640 results including warmups.
-* BloodFusion measures wall time from SQL parsing through TSV construction,
+* DataTransfusion measures wall time from SQL parsing through TSV construction,
   including file listing, schema resolution, worker RPC and merging. Worker
   startup and printing are outside the timer. The external engines report
   their own query times after table registration. Those clocks cover
@@ -208,5 +212,5 @@ versioned.
 
 The synthetic comparison spans dense grouping, binary exchange and top-K
 changes. The ClickBench comparison isolates the revision with compact grouped
-counts and bounded top-K. Q16 improved by 6.4× between the two BloodFusion
+counts and bounded top-K. Q16 improved by 6.4× between the two DataTransfusion
 builds. Q8 had no consistent improvement.

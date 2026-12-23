@@ -2,7 +2,7 @@
 // DataFusion 56, physical-plan/src/execution_plan.rs, PlanProperties and
 // datasource-physical-plan's file groups. Only bounded Parquet inputs are
 // supported here. An empty projection still has an explicit row count.
-namespace bloodfusion
+namespace datatransfusion
 
 pub struct PlanProperties {
     pub schema: arrow.Schema

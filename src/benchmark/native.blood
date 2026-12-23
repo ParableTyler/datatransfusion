@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn native_samples(dir: str, sql: str, endpoints: Vec<std.sys.SocketAddr>, width: u64, count: u64) -> Vec<Sample>
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { QueryError } {

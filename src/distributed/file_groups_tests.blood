@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "scan width respects the bytes budget before capping by available row groups" {
     let a = Part { name: "a", size: 16 }

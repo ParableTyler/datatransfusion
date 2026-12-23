@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Use compact direct indexing for small integer domains. Keep the table for
 // the whole file, and send batches that don't fit to the general hash path.
@@ -13,7 +13,7 @@ priv struct DenseCounts {
     bins: Vec<Bin>
 }
 
-priv fn accumulate_dense(cols: Vec<bloodarrow.Column>, plan: Plan, scan: Scan, mut state: DenseCounts, first_candidate: u64 = 0) -> bool {
+priv fn accumulate_dense(cols: Vec<bloodyarrow.Column>, plan: Plan, scan: Scan, mut state: DenseCounts, first_candidate: u64 = 0) -> bool {
     if plan.group_by.is_empty() { return false }
     let value = std.u64.MAX
     for j in 0..plan.aggregates.len() {

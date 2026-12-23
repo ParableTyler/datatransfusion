@@ -2,7 +2,7 @@
 // datafusion-distributed 6.0.0, src/stage.rs, aggregate_by_task_id through
 // metrics_by_task_id. Blood keeps the numeric task label directly on each
 // sample. A Vec<Metric> is a snapshot of the operator's scalar metrics.
-namespace bloodfusion
+namespace datatransfusion
 
 priv struct Metric {
     name: str

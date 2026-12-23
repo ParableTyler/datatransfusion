@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 @derive(Copy)
 priv struct BoundFilter { slot: u64, op: Compare, value: i64 }
@@ -27,7 +27,7 @@ priv fn project_column(mut scan: Scan, meta: parquet.FileMetaData, name: str) ->
         scan.projection.push(MISSING)
         return scan.projection.len() - 1
     }
-    bloodarrow.check_integer_annotation(meta, col)?
+    bloodyarrow.check_integer_annotation(meta, col)?
     let leaf = meta.leaves[col]
     if (leaf.phys_type != .Int32 && leaf.phys_type != .Int64) || leaf.is_unsigned || leaf.is_non_lex_bytes {
         fail .UnsupportedSchema { msg: "expected a signed integer for $name" }
@@ -86,11 +86,11 @@ priv fn pushed_aggregate(file: [u8], meta: parquet.FileMetaData, scan: Scan, pla
     }
 }
 
-priv fn present(c: bloodarrow.Column, i: u64) -> bool {
+priv fn present(c: bloodyarrow.Column, i: u64) -> bool {
     c.valid.is_empty() || c.valid[i]
 }
 
-priv fn matches_filters(columns: Vec<bloodarrow.Column>, i: u64, filters: [BoundFilter]) -> bool {
+priv fn matches_filters(columns: Vec<bloodyarrow.Column>, i: u64, filters: [BoundFilter]) -> bool {
     for filter in filters {
         let col = filter.slot
         if !present(columns[col], i) { return false }

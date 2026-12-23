@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "timing bars share a scale and align names and milliseconds" {
     let chart = timing_chart("Q8", ["duckdb", "clickhouse"], [5_000_000, 10_000_000])

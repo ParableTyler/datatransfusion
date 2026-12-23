@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from Apache DataFusion 56, datasource/src/file_stream/{mod,scan_state}.rs.
 // Synchronous FileStream with a single current Parquet reader and OnError::Fail.
-namespace bloodfusion
+namespace datatransfusion
 
 // Own the footer, physical scan slots and access plan across pulls. The
 // decoder borrows the map and slots only for the duration of next().

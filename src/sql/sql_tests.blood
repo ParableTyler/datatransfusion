@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "global aggregates" {
     let p = parse_sql("SELECT COUNT(*), sum(Amount), Min(a), MAX(b), count(c) FROM events;")?

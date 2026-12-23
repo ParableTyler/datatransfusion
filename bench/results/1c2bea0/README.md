@@ -1,6 +1,6 @@
 # Aggregate unions and distinct counts on eight million rows
 
-BloodFusion `1c2bea0e6da59937d0f3ccd41f8b7437bed7fd2e` passed all nine
+DataTransfusion `1c2bea0e6da59937d0f3ccd41f8b7437bed7fd2e` passed all nine
 queries locally and over loopback TCP. Every ordered result matched DuckDB
 2.0.1, ClickHouse local 26.8.73.10 with `uniqExact` and DataFusion CLI 56.0.0.
 Each query and mode had one warmup and one timed observation per engine.
@@ -31,7 +31,7 @@ eight shards. They do not measure a complete DataFusion port.
 - [Exact queries](queries.sql) and [quartiles](quartiles.tsv) use the
   same Q2, Q5, Q8, Q9 and Q16 identifiers as the [scaling report](../../README.md).
   The two runs use different process lifetimes. The external engines
-  report milliseconds on their own query timers. BloodFusion measures
+  report milliseconds on their own query timers. DataTransfusion measures
   from SQL parsing through TSV construction, excluding worker startup
   and printing. No outliers were removed.
 
@@ -56,9 +56,9 @@ plans produced four. For example, after setting `sql` to a query below, run
 
 ```sh
 shasum -a 256 -c bench/hits.sha256
-target/bloodfusion explain bench/hits 4 "$sql" 1
-target/bloodfusion query bench/hits local:4 "$sql" 1
-target/bloodfusion query bench/hits 4 "$sql" 1
+target/datatransfusion explain bench/hits 4 "$sql" 1
+target/datatransfusion query bench/hits local:4 "$sql" 1
+target/datatransfusion query bench/hits 4 "$sql" 1
 ```
 
 For the comparison engines register the same shards as `hits` and use

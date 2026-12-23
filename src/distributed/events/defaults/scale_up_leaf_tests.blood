@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // datafusion-distributed 6.0.0, src/events/defaults/file_scan_config.rs.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn scale_test_scan(sizes: Vec<Vec<u64>>, ordered: bool) -> ParquetExec {
     let schema = arrow.Schema.new([arrow.Field.new("k", .Int64, false)])

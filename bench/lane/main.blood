@@ -18,7 +18,15 @@ priv fn label(value: str) -> str fails { LaneError } {
     value.clone()
 }
 
-priv fn binary(rev: str) -> str { "$ROOT/snapshots/$rev/bloodfusion" }
+priv fn binary(rev: str) -> str { "$ROOT/snapshots/$rev/datatransfusion" }
+
+// Keep archived releases usable without changing the original snapshot.
+priv fn saved_binary(rev: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = binary(rev)
+    let legacy = "$ROOT/snapshots/$rev/bloodfusion"
+    if !std.sys.Fs.exists(path)? && std.sys.Fs.exists(legacy)? { return legacy }
+    path
+}
 
 priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let data = std.sys.Fs.read(path)?
@@ -49,8 +57,8 @@ priv fn load_note(when: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.
 }
 
 priv fn execute(rev: str, args: Vec<str>, context: str) -> std.sys.Output
-    needs { std.sys.Process } fails { LaneError, std.sys.IoError } {
-    let cmd = std.sys.command(binary(rev))
+    needs { std.sys.Process, std.sys.Fs } fails { LaneError, std.sys.IoError } {
+    let cmd = std.sys.command(saved_binary(rev)?)
     cmd.args = args.clone()
     std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => fail LaneError { message: "$context failed:\n${output.stderr}\n${output.stdout}" }
@@ -88,30 +96,55 @@ priv fn workload(names: Vec<str>) -> Vec<str> fails { LaneError } {
     selected
 }
 
-priv fn run(args: Vec<str>)
+priv fn paired_width(mode: str) -> u64 fails { LaneError } {
+    if mode.starts_with("local:") { return positive(mode[6..mode.len()], 8)? }
+    positive(mode, 8)?
+}
+
+// A single command for an already built candidate. Keep the same result
+// gate, warmup, execution order and files as an explicit comparison.
+priv fn quick_args(args: Vec<str>) -> Vec<str> fails { LaneError } {
+    if args.len() < 4 { fail LaneError { message: "usage: lane quick RUN BASE BINARY [N|local:N [QUERY ...]]" } }
+    let run_name = label(args[1])?
+    let base = label(args[2])?
+    if base == run_name { fail LaneError { message: "quick comparison needs a new snapshot name" } }
+    let mode = if args.len() > 4 { args[4].clone() } else { "local:4" }
+    let _ = paired_width(mode)?
+    let command: Vec<str> = ["compare", run_name.clone(), base, run_name, mode, "4"]
+    if args.len() > 5 { command.append_move(workload(args.slice(5, args.len()))?) }
+    command
+}
+
+priv fn run(request: Vec<str>)
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc }
     fails { LaneError, std.sys.IoError } {
+    let quick = !request.is_empty() && request[0] == "quick"
+    let args = if quick { quick_args(request)? } else { request.clone() }
     if args.len() == 3 && args[0] == "snapshot" {
         snapshot(label(args[1])?, args[2])?
         return
     }
     let paired = args.len() >= 6 && args[0] == "compare"
     if !paired && !(args.len() == 5 && args[0] == "clickbench") {
-        fail LaneError { message: "usage: lane snapshot REV BINARY\n       lane compare RUN BASE CANDIDATE N|local:N PAIRS [Q2 Q5 Q8 Q9 Q16]\n       lane clickbench RUN REV N REPS" }
+        fail LaneError { message: "usage: lane snapshot REV BINARY\n       lane quick RUN BASE BINARY [N|local:N [QUERY ...]]\n       lane compare RUN BASE CANDIDATE N|local:N PAIRS [QUERY ...]\n       lane clickbench RUN REV N REPS" }
     }
     let dir = "$ROOT/runs/${label(args[1])?}"
     if std.sys.Fs.exists(dir)? { fail LaneError { message: "run already exists: $dir" } }
     let revisions: Vec<str> = [label(args[2])?]
     if paired { revisions.push(label(args[3])?) }
     let mode = if paired { args[4] } else { args[3] }
-    let width = if paired && mode.starts_with("local:") { positive(mode[6..mode.len()], 8)? } else { positive(mode, 8)? }
+    let width = if paired { paired_width(mode)? } else { positive(mode, 8)? }
     let reps = positive(if paired { args[5] } else { args[4] }, 100)?
     let names = if paired { workload(args.slice(6, args.len()))? } else { [] }
     verify_inputs()?
+    if quick {
+        if !std.sys.Fs.exists(saved_binary(revisions[0])?)? { fail LaneError { message: "missing baseline snapshot" } }
+        snapshot(revisions[1], request[3])?
+    }
     let hashes: Vec<str> = []
     let metadata = "key\tvalue\ncommand\t${std.text.join(args, " ")}\n"
     for rev in revisions {
-        let hash = digest(binary(rev))?
+        let hash = digest(saved_binary(rev)?)?
         hashes.push(hash.clone())
         metadata.push("sha256/$rev\t$hash\n")
     }
@@ -127,7 +160,7 @@ priv fn run(args: Vec<str>)
     }
     metadata.push(load_note("end"))
     for i in 0..revisions.len() {
-        if digest(binary(revisions[i]))? != hashes[i] { fail LaneError { message: "binary changed during run" } }
+        if digest(saved_binary(revisions[i])?)? != hashes[i] { fail LaneError { message: "binary changed during run" } }
     }
     // A failed query or changed executable must never publish partial timing data.
     std.sys.Fs.make_dir_all("$ROOT/runs")?

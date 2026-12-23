@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // datafusion-distributed 6.0.0, src/execution_plans/distributed_leaf.rs.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn leaf_test_scan(first: u64, count: u64) -> ParquetExec {
     let schema = arrow.Schema.new([arrow.Field.new("temperature", .Int64, true), arrow.Field.new("day", .Int64, false)])

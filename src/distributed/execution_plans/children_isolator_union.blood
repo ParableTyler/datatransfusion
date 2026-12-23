@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Port of datafusion-distributed 6.0.0,
 // src/execution_plans/children_isolator_union.rs (split_children and child_task_counts).
-namespace bloodfusion
+namespace datatransfusion
 
 /// One input of a distributed union, with task numbering local to that input.
 @derive(Copy, Eq)

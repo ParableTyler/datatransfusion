@@ -106,6 +106,6 @@ rev=f20232f5a3ce0ccd724366339ef2466f87e94245
 mkdir -p .tools/upstream
 curl -fLsS "https://codeload.github.com/datafusion-contrib/datafusion-distributed/tar.gz/$rev" -o ".tools/upstream/$rev.tar.gz"
 tar -xzf ".tools/upstream/$rev.tar.gz" -C .tools/upstream
-export BLOODFUSION_DISTRIBUTED_SRC="$PWD/.tools/upstream/datafusion-distributed-$rev/datafusion/distributed"
+export DATATRANSFUSION_DISTRIBUTED_SRC="$PWD/.tools/upstream/datafusion-distributed-$rev/datafusion/distributed"
 BLOOD_NO_VERDICT_CACHE=1 blood test src/verification/port_index_tests.blood
 ```

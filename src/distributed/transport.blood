@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 pub struct RpcError { pub message: str }
 

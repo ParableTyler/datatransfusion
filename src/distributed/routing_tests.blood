@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Hold a loopback TCP port without listening. No other process can claim it
 // between discovery and the connection attempt.
@@ -118,7 +118,7 @@ test "a typed task reaches a loopback or managed worker after connection failove
             accept_task(listener)?, dispatch("unused", [task.clone()], [down, up], 0)?
         }
         assert replies.len() == 1 && format_rows(replies[0].rows, p) == "-2\t8"
-        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+        if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
             let tmp = std.r#test.TempDir.with_prefix("routing-")?
             defer { let _ = try std.r#test.TempDir.close(move tmp) }
             let cmd = std.sys.command(bin)

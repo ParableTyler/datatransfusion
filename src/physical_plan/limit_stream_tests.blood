@@ -2,7 +2,7 @@
 // Adapted from DataFusion 56, physical-plan/src/limit.rs, mod tests.
 // Each batch is a real Parquet row group with a sequential and a nullable
 // column. Checking the values catches off-by-one errors at both slice ends.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn limit_source(dir: str, layout: Vec<u64>, empty_projection: bool = false) -> ParquetExec
     needs { std.sys.Fs } fails { std.sys.IoError } {

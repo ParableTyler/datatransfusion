@@ -1,10 +1,10 @@
-namespace bloodfusion
+namespace datatransfusion
 
-// Keep the port index auditable without requiring Rust to build BloodFusion.
+// Keep the port index auditable without requiring Rust to build DataTransfusion.
 // When the reference is present, check every recorded declaration location.
 test "distributed port mappings name production Blood functions and unique Rust declarations" {
     provide { std.sys.Host } {
-        let root = std.sys.Env.var_non_empty("BLOODFUSION_DISTRIBUTED_SRC")
+        let root = std.sys.Env.var_non_empty("DATATRANSFUSION_DISTRIBUTED_SRC")
         let table = std.sys.Fs.read_text("docs/distributed-functions.tsv")?
         let lines = table.lines()
         assert lines[0] == "path\tline\tfunction\tcategory\tstatus\tblood_path\tblood_symbol"

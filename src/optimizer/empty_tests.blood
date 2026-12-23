@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "empty input keeps global aggregate identities and avoids all worker requests" {
     provide { std.sys.Host, std.tasks.PoolTasks } {

@@ -2,7 +2,7 @@
 // Bounds follow datafusion-distributed 6.0.0, src/codec/distributed_codec.rs,
 // parse_task_count_annotation. The typed API supplies the fields directly,
 // without a protobuf or a worker round trip.
-namespace bloodfusion
+namespace datatransfusion
 
 /// Optional per-input sizing for UNION ALL. A missing soft estimate requests
 /// all available capacity. A zero estimate contributes no soft load. Hard

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ported from datafusion-distributed 6.0.0,
 // src/execution_plans/children_isolator_union.rs, mod tests.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn assigned(child_index: u64, task_index: u64 = 0, task_count: u64 = 1) -> ChildTask {
     ChildTask { child_index, context: DistributedTaskContext { task_index, task_count } }

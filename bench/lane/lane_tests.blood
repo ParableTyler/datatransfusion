@@ -30,7 +30,7 @@ test "run names stay in the lane and query selection is explicit" {
 }
 
 test "a successful process with empty output cannot pass the warmup" {
-    provide { std.sys.Process.Test } {
+    provide { std.sys.Process.Test, std.sys.MemFs } {
         let report = Report {}
         let failed = try {
             compare("Q5", ["a", "b"], "local:2", 2, 2, mut report)?
@@ -45,11 +45,14 @@ test "a successful process with empty output cannot pass the warmup" {
 test "the competitor report needs all engines and consistent raw samples" {
     let tsv = "query\tengine\tworkers_or_threads\tmedian_ns\tsamples_ns\n"
     for name in queries() {
-        for engine in ["bloodfusion", "bloodfusion-local", "duckdb", "datafusion", "clickhouse"] {
+        for engine in ["datatransfusion", "datatransfusion-local", "duckdb", "datafusion", "clickhouse"] {
             tsv.push("$name\t$engine\t2\t4\t2,7\n")
         }
     }
     check_suite(tsv, 2, 2)?
+    check_suite(tsv.replace("datatransfusion", "bloodfusion"), 2, 2)?
+    assert (try check_suite(tsv.replace("datatransfusion-local", "bloodfusion-local"), 2, 2)).is_err()
+    assert (try check_suite("${tsv}Q2\tbloodfusion\t2\t4\t2,7\n", 2, 2)).is_err()
     assert (try check_suite(tsv, 1, 2)).is_err()
     assert (try check_suite(tsv, 2, 3)).is_err()
     assert (try check_suite(tsv.replace("2,7", "2,9"), 2, 2)).is_err()
@@ -61,6 +64,12 @@ test "snapshot copies survive source changes and cannot be overwritten" {
     provide { std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.write_text("release", "first")?
         snapshot("a", "release")?
+        assert binary("a") == "$ROOT/snapshots/a/datatransfusion"
+        std.sys.Fs.make_dir_all("$ROOT/snapshots/old")?
+        std.sys.write_text("$ROOT/snapshots/old/bloodfusion", "archived")?
+        assert std.sys.Fs.read_text(saved_binary("old")?)? == "archived"
+        std.sys.write_text("$ROOT/snapshots/a/bloodfusion", "legacy")?
+        assert saved_binary("a")? == binary("a")
         std.sys.write_text("release", "second")?
         let failed = try {
             snapshot("a", "release")?
@@ -69,4 +78,19 @@ test "snapshot copies survive source changes and cannot be overwritten" {
         assert failed
         assert std.sys.Fs.read_text(binary("a"))? == "first"
     }
+}
+
+test "quick comparisons use balanced pairs and support a separately selected projection" {
+    assert quick_args(["quick", "after", "before", "target/datatransfusion"])? ==
+        ["compare", "after", "before", "after", "local:4", "4"]
+    assert quick_args(["quick", "b", "a", "target/new", "4", "project", "Q8"])? ==
+        ["compare", "b", "a", "b", "4", "4", "project", "Q8"]
+    for mode in ["", "0", "9", "local:-1", "bad"] {
+        assert (try quick_args(["quick", "b", "a", "target/new", mode.clone()])).is_err()
+    }
+    assert (try quick_args(["quick", "a", "a", "target/new"])).is_err()
+    assert (try quick_args(["quick", "b", "a", "target/new", "1", "missing"])).is_err()
+    assert !queries().contains("project")
+    assert workload(["project"])? == ["project"]
+    assert sql("project")?.starts_with("SELECT RegionID, UserID FROM hits WHERE ")
 }

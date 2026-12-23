@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // The payload marks a row's identity even when its entire ORDER BY key ties.
 priv fn merge_fixture(key: Option<i64>, value: Cell, id: i64) -> Row {

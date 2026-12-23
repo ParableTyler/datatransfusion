@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-namespace bloodfusion
+namespace datatransfusion
 
 // Give each branch a distinct result so slot order differs from SQL order
 // when the third branch wraps around the end of a two-task assignment.

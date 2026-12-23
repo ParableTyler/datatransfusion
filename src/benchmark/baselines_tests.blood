@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "DuckDB timers follow the result, including empty results" {
     let samples = duck_samples("2\t-1\nRun Time (s): real 1.023 user 0.002 sys 0.001\nRun Time (s): real 0.000 user 0.0 sys 0.0\n")?

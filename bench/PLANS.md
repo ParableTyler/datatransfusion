@@ -1,7 +1,7 @@
 # What the engine comparison measures
 
 The local test uses the DuckDB 2.0.1 CLI, stock Apache DataFusion 56.0.0,
-ClickHouse local 26.8.73.10 and two modes of BloodFusion. Each reads the same
+ClickHouse local 26.8.73.10 and two modes of DataTransfusion. Each reads the same
 eight files. The reference engine is stock DataFusion. The test does not run
 DataFusion Distributed, DuckDB Scales or Hardcharger.
 
@@ -20,20 +20,20 @@ DATAFUSION_SQL_PARSER_ENABLE_IDENT_NORMALIZATION=false TOKIO_WORKER_THREADS=4 \
   DATAFUSION_EXECUTION_TARGET_PARTITIONS=4 .tools/engines/datafusion-cli --format tsv -c "
   CREATE EXTERNAL TABLE hits STORED AS PARQUET LOCATION 'bench/hits/';
   EXPLAIN $sql;"
-target/bloodfusion explain bench/hits 4 "$sql" 1
-target/bloodfusion query bench/hits local:4 "$sql" 1
-target/bloodfusion query bench/hits 4 "$sql" 1
+target/datatransfusion explain bench/hits 4 "$sql" 1
+target/datatransfusion query bench/hits local:4 "$sql" 1
+target/datatransfusion query bench/hits 4 "$sql" 1
 ```
 
-* **Filtered count (Q2).** BloodFusion calls Blood's
+* **Filtered count (Q2).** DataTransfusion calls Blood's
   [Parquet filter and sum kernel](https://github.com/anomalyco/blood/blob/2d107f137191b2c89b36998034017627a48fbf34/pkg/parquet/reader.blood#L185).
   It prunes row groups, applies predicates to a bitset and counts set bits.
   This avoids building full result columns. The grouping queries exercise
-  BloodArrow instead. The small SQL surface gives BloodFusion opportunities
+  BloodyArrow instead. The small SQL surface gives DataTransfusion opportunities
   to specialize. The Q2 result tells us little about joins or string queries.
 * **Distinct users (Q5).** DuckDB groups the IDs, then counts them. Stock
   DataFusion also groups IDs, hash repartitions, finalizes groups in parallel
-  and combines partial counts. BloodFusion uses DataFusion's primitive
+  and combines partial counts. DataTransfusion uses DataFusion's primitive
   accumulator algorithm. It merges worker sets at the coordinator. That
   final merge is serial and its cost grows with distinct values. This is a
   difference in the physical plan even though the results match.
@@ -43,7 +43,7 @@ target/bloodfusion query bench/hits 4 "$sql" 1
   aggregation, hash repartition, final aggregation, per-partition TopK
   and a sort-preserving merge. Both engines bound the sort, so the presence
   of a Top K operator alone cannot explain a timing difference.
-* **BloodFusion's exchange.** Both modes compute partial groups, repartition
+* **DataTransfusion's exchange.** Both modes compute partial groups, repartition
   them by user ID and merge complete counts before selecting the ten best
   entries per partition. The in-process mode passes typed data in memory.
   The TCP mode sends 17 bytes for each partial count to the coordinator,

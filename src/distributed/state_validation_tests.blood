@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn distinct_state_plan() -> Plan {
     Plan { group_by: "k", aggregates: [

@@ -3,7 +3,7 @@
 // merge.rs (is_gt, init_loser_tree, update_loser_tree). Use the stable
 // SortPreservingMergeExec mode, with_round_robin_repartition(false).
 // Each cursor addresses an in-memory run of Rows in place of an Arrow stream.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn cursor_is_gt(parts: Vec<Vec<Row>>, cursors: Vec<u64>, a: u64, b: u64, plan: Plan) -> bool {
     if cursors[a] == parts[a].len() { return true }

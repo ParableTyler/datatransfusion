@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from datafusion-distributed 6.0.0, tests/distributed_unions.rs
 // and src/distributed_planner/inject_network_boundaries.rs, mod tests.
-namespace bloodfusion
+namespace datatransfusion
 
 // Use the two- and three-child grouped queries and independent row oracle
 // from distributed_unions_tests. Their three files have seven row groups.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-namespace bloodfusion
+namespace datatransfusion
 
 // Read the two frames independently. An eager worker that failed before
 // sending any output would otherwise also pass the RPC error assertion.
@@ -40,7 +40,7 @@ test "TCP scan discards an Arrow prefix on a late error and reuses the worker fo
         let .Err(problem) = try local.next() else { assert false; return }
         assert problem.message.contains("damaged.parquet") && local.next()?.is_none()
 
-        let .Some(bin) = std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") else { return }
+        let .Some(bin) = std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") else { return }
         let cmd = std.sys.command(bin)
         cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
         cmd.stderr = .Inherit

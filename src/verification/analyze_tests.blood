@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from datafusion-distributed 6.0.0, tests/metrics_collection.rs
 // (aggregation, UNION, per-task display and failure) and src/stage.rs.
-namespace bloodfusion
+namespace datatransfusion
 
 priv const ANALYZE_GROUPS: str = "SELECT bucket, COUNT(DISTINCT reading), SUM(reading) AS total FROM observations WHERE reading >= 0 GROUP BY bucket ORDER BY total DESC, bucket LIMIT 2 OFFSET 1"
 priv const ANALYZE_UNION: str = "SELECT bucket, COUNT(*) AS n FROM observations WHERE reading >= 0 GROUP BY bucket UNION ALL SELECT bucket, COUNT(*) FROM observations WHERE reading < 0 GROUP BY bucket ORDER BY bucket, n LIMIT 6 OFFSET 1"
@@ -91,7 +91,7 @@ test "analyze reports pruning and post-offset rows on reused local and TCP plans
         let endpoints: Vec<std.sys.SocketAddr> = []
         let children = Vec.new_linear<std.sys.PipeChild>()
         defer cleanup(move children)
-        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+        if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
             for spec in ["local:2", "2"] {
                 let cmd = std.sys.command(bin)
                 cmd.args = ["analyze", tmp.path().clone(), spec.clone(), ANALYZE_GROUPS, "1"]

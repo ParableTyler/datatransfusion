@@ -1,4 +1,4 @@
-# BloodFusion release comparisons
+# DataTransfusion release comparisons
 
 Run from the repository root. The standalone Blood 0.0.19 package uses only
 the standard library and saved release executables. It has its own compiler
@@ -27,19 +27,50 @@ mkdir -p "$lane/tmp"
 )
 ```
 
+## Quick before-and-after check
+
+After a release build, compare it with a saved baseline. This command
+snapshots the new binary under the run name and runs four alternating
+pairs after an excluded warmup. It uses the same complete-result checks
+and timing scope as `compare`. Pick a fresh run name for each new build.
+The default is the five aggregate queries with four in-process slots.
+
+```sh
+lane="$PWD/.tools/benchmark-lane/lane"
+"$lane" snapshot before target/datatransfusion-before
+"$lane" quick after before target/datatransfusion
+"$lane" compare after-tcp before after 4 4 Q8 Q9
+```
+
+To reduce the work, select just the queries affected by an edit, for example
+`quick next after target/datatransfusion local:4 Q8 Q9`. The optional `project`
+query reads two integer fields with a predicate on a third. Use it only
+when both binaries support projections and the same partition order.
+SQL leaves that order unspecified. The runner compares the entire TSV
+byte for byte, so a layout change can cause a mismatch even if both row
+multisets are correct. The projection is excluded from the default suite.
+
+```sql
+SELECT RegionID, UserID FROM hits WHERE AdvEngineID <> 0
+```
+
+A timing run uses existing builds and requires the eight shards. It stays
+separate from unit tests and does not launch other database engines.
+Use the timed pair wins and host load alongside the median times.
+
 ## Save a release and compare
 
 `snapshot REV BINARY` copies a finished release into
-`.tools/benchmark-lane/snapshots/REV/bloodfusion` and verifies its SHA-256.
-Use a fresh label for each build. The known-good `07a1ed7` is already saved
-in the shared checkout. On a new checkout, first run
-`"$lane/lane" snapshot 07a1ed7 /path/to/known-good/bloodfusion` with a release
-built at that revision. Labels are supplied by the caller.
+`.tools/benchmark-lane/snapshots/REV/datatransfusion` and verifies its SHA-256.
+Use a fresh label for each build. The runner can still read snapshots saved
+under the old `bloodfusion` filename. On a new checkout, save a release
+built at `07a1ed7` with `"$lane/lane" snapshot 07a1ed7 /path/to/known-good/datatransfusion`
+before using that label in the examples below.
 
 ```sh
 lane="$PWD/.tools/benchmark-lane"
 rev=integrated-01
-"$lane/lane" snapshot "$rev" target/bloodfusion
+"$lane/lane" snapshot "$rev" target/datatransfusion
 "$lane/lane" compare "$rev-tcp" 07a1ed7 "$rev" 4 10
 "$lane/lane" compare "$rev-local" 07a1ed7 "$rev" local:4 10 Q5 Q9 Q16
 ```
@@ -82,8 +113,11 @@ lane="$PWD/.tools/benchmark-lane"
 "$lane/lane" clickbench integrated-01-suite integrated-01 4 15
 ```
 
-The suite checks full results across BloodFusion TCP and local, ClickHouse,
+The suite checks full results across DataTransfusion TCP and local, ClickHouse,
 DuckDB and stock DataFusion. It uses its own warmup blocks and persistent
-BloodFusion workers. The lane checks coverage, sample counts and medians,
-then saves the native `samples.tsv`, `charts.txt` and run metadata. Keep
-these measurements separate from paired runs. Use fresh run names to repeat.
+DataTransfusion workers. The lane checks coverage, sample counts and medians,
+then saves the native `samples.tsv`, `charts.txt` and run metadata.
+Archived binaries may still report `bloodfusion` and `bloodfusion-local`.
+The runner requires consistent keys across all five queries and preserves
+the original names. Keep these measurements separate from paired runs.
+Use fresh run names to repeat.

@@ -2,7 +2,7 @@
 // datafusion-distributed 6.0.0, src/distributed_planner/inject_network_boundaries.rs.
 // The ChildrenIsolatorUnionExec arms of _inject_network_boundaries and
 // propagate_task_count_until_network_boundaries, for aggregate inputs.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn union_task_count(children: Vec<TaskCountAnnotation>) -> TaskCountAnnotation fails { QueryError } {
     let load = 0.0

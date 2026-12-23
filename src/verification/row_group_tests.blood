@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Exercise Compact Thrift's extended list length, multi-byte page sizes and
 // absolute data offsets. Read every column of every group independently.
@@ -21,8 +21,8 @@ test "generated Parquet preserves unequal row groups across the short list bound
     for i in 0..sizes.len() {
         let end = start + sizes[i]
         assert meta.row_groups[i].num_rows == sizes[i].to_i64()
-        assert bloodarrow.read_column(file, meta, i, 0)?.values == xs.slice(start, end)
-        assert bloodarrow.read_column(file, meta, i, 1)?.values == ys.slice(start, end)
+        assert bloodyarrow.read_column(file, meta, i, 0)?.values == xs.slice(start, end)
+        assert bloodyarrow.read_column(file, meta, i, 1)?.values == ys.slice(start, end)
         start = end
     }
 }

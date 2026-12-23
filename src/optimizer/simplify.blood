@@ -2,7 +2,7 @@
 // Adapted from Apache DataFusion 55.3.0, datafusion-optimizer's
 // simplify_expressions/simplify_predicates.rs and datafusion-expr-common's
 // interval_arithmetic.rs (Interval::intersect and satisfy_greater).
-namespace bloodfusion
+namespace datatransfusion
 
 // The SQL subset is a conjunction of column-to-i64 comparisons. Group by
 // column as in DataFusion, sorting indices to avoid copying input expressions.

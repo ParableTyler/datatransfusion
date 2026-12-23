@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn ParquetAccessPlan.row_group_indexes(plan: ParquetAccessPlan) -> Vec<u64> {
     let result: Vec<u64> = []

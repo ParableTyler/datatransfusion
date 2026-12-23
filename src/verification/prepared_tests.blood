@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Both requests bypass SQL entirely. Rank by count, breaking ties by the key.
 priv fn prepared_request(distinct: bool) -> Plan {
@@ -144,7 +144,7 @@ test "prepared execution rechecks inputs, propagates failure and recovers on res
         let endpoints: Vec<std.sys.SocketAddr> = []
         let children = Vec.new_linear<std.sys.PipeChild>()
         defer cleanup(move children)
-        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+        if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
             let cmd = std.sys.command(bin)
             cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
             cmd.stderr = .Inherit

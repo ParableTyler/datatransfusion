@@ -3,7 +3,7 @@
 // Blood accepts f64 estimates directly and checks u64 bounds in place of
 // Rust's NonZeroUsize. Handler registration requires an ExecutionPlan tree
 // and is separate from the estimate and restriction logic below.
-namespace bloodfusion
+namespace datatransfusion
 
 @derive(Copy, Eq)
 priv enum TaskCountRestriction { None, Exact(u64), Min(u64), Max(u64), Range(u64, u64) }

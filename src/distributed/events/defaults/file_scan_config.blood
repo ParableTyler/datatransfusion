@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // datafusion-distributed 6.0.0, src/events/defaults/file_scan_config.rs.
-namespace bloodfusion
+namespace datatransfusion
 
 // Fractional estimates survive until the stage has collected all its
 // children. Do not ceil each scan individually before adding their loads.

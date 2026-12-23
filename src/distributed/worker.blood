@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn scan_part(dir: str, part: Part, plan: Plan, mut g: Groups, analyze: bool = false)
     -> TaskMetrics needs { std.sys.Fs } fails { QueryError } {

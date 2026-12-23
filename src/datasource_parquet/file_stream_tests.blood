@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from Apache DataFusion 56, datasource/src/file_stream/mod.rs.
 // Use real Parquet files and Arrow batches in place of mock file openers.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn file_stream_scan(move groups: Vec<Vec<Part>>, names: [str], move filters: Vec<Filter>) -> ParquetExec {
     let fields: Vec<arrow.Field> = []

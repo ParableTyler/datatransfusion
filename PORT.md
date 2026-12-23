@@ -1,6 +1,6 @@
 # What has been ported
 
-BloodFusion implements projected scans and the scan–aggregate–exchange path. The table
+DataTransfusion implements projected scans and the scan–aggregate–exchange path. The table
 distinguishes code adapted from upstream from code specific to this project.
 The [function index](docs/DISTRIBUTED.md) identifies specific Rust to Blood
 translations. The [upstream inventory](docs/UPSTREAM.md) tracks remaining
@@ -11,8 +11,8 @@ dependencies and integration tests.
 | SQL and logical planning | DataFusion SQL, logical expressions | [Handwritten parser](src/sql/sql.blood) for one directory, integer predicates, projected and aggregate SELECTs and flat UNION ALL. The [optimizer](src/optimizer/) intersects signed integer ranges, removes redundant predicates and detects contradictions. No general logical optimizer. |
 | Physical planning | [DataFusion Distributed 6.0.0](https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/src) · `events/defaults/file_scan_config.rs`, `routing.rs`, `distributed_planner` | [Planner](src/distributed/planner.blood) adapts the scan size estimator, round-robin file assignment and stage boundaries. SQL scans use one partition per child task. The typed scan API supports several. [File partitioning](src/distributed/file_groups.blood) adapts DataFusion 56.0.0 `datasource/src/file_groups.rs` to row-group boundaries. A shared stage offset rotates assignments. |
 | Schema and scan | [DataFusion 55.3.0](https://docs.rs/crate/datafusion-datasource-parquet/55.3.0/source/src/) · `access_plan.rs`, `row_group_filter.rs`, `opener/mod.rs`, [schema rewriter](https://docs.rs/crate/datafusion-physical-expr-adapter/55.3.0/source/src/schema_rewriter.rs) | [File binding, pruning and selection](src/datasource_parquet/). Missing nullable fields, signed min/max bounds, skip/scan/selection and full-match proofs. No type-coercion engine or page index. |
-| Columnar reader | [Arrow Rust Parquet 59.3.2](https://docs.rs/crate/parquet/59.3.2/source/src/) · `file/serialized_reader.rs`, `column/reader.rs`, `arrow/record_reader`, `arrow/arrow_reader/selection/algebra.rs` | [BloodArrow](https://github.com/ParableTyler/bloodarrow/tree/54cde467fa697790ce6c35681dee425d23ad918c) adapts page handling, dictionary decoding and null padding. BloodFusion consumes the integer vectors directly. BloodArrow can also return Arrow RecordBatch values. [Access plan](src/datasource_parquet/access_plan.blood) implements run intersection. |
-| Aggregation | DataFusion [primitive](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/native.rs) and [grouped](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/groups.rs) distinct accumulators and [top-K heap](https://docs.rs/crate/datafusion-physical-plan/55.3.0/source/src/aggregates/topk/heap.rs) | [Physical operators](src/physical_plan/) adapt both distinct states and the bounded heap. The compact integer counters and dense sum table are BloodFusion-specific. |
+| Columnar reader | [Arrow Rust Parquet 59.3.2](https://docs.rs/crate/parquet/59.3.2/source/src/) · `file/serialized_reader.rs`, `column/reader.rs`, `arrow/record_reader`, `arrow/arrow_reader/selection/algebra.rs` | [BloodyArrow](https://github.com/ParableTyler/bloodyarrow/tree/7e8bbdfcdfc50e9f43e28919d29613f9e9069947) adapts page handling, dictionary decoding and null padding. DataTransfusion consumes the integer vectors directly. BloodyArrow can also return Arrow RecordBatch values. [Access plan](src/datasource_parquet/access_plan.blood) implements run intersection. |
+| Aggregation | DataFusion [primitive](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/native.rs) and [grouped](https://docs.rs/crate/datafusion-functions-aggregate-common/55.3.0/source/src/aggregate/count_distinct/groups.rs) distinct accumulators and [top-K heap](https://docs.rs/crate/datafusion-physical-plan/55.3.0/source/src/aggregates/topk/heap.rs) | [Physical operators](src/physical_plan/) adapt both distinct states and the bounded heap. The compact integer counters and dense sum table are DataTransfusion-specific. |
 | Exchange and execution | DataFusion Distributed · `execution_plans/network_shuffle.rs`, `network_coalesce.rs`, `distributed_planner/push_fetch_into_network_coalesce.rs` | [Coordinator](src/distributed/coordinator.blood) and [workers](src/distributed/worker.blood) implement partial and final stages. The coordinator relays states over a [custom binary protocol](src/distributed/wire.blood). The [stage codec](src/distributed/plan_codec.blood) implements the aggregate subset in a private binary format. Peer-to-peer streaming and upstream protobuf compatibility are outstanding. |
 | Physical optimization | DataFusion 55.3.0 · `physical-optimizer/src/aggregate_statistics.rs`, `physical-plan/src/sorts/merge.rs` | [Metadata aggregation](src/physical_plan/statistics.blood) requires exact information for the entire projection. [Ordered merge](src/physical_plan/sort_preserving_merge.blood) uses a stable loser tree over materialized partitions. |
 
@@ -121,7 +121,7 @@ upstream protobuf plans.
    disables the local bound. The coordinator skips rows once after the
    global merge. LIMIT 0 still binds all referenced columns.
 
-Use `bloodfusion explain` to inspect file assignment, aggregate selection,
+Use `datatransfusion explain` to inspect file assignment, aggregate selection,
 exchange and limit placement. It reads metadata without executing a worker.
 The coordinator uses the same physical plan and task handler for both
 `local:N` and `N`. In-process tasks share memory and return typed results.
@@ -140,7 +140,7 @@ after connection ends the request without replaying it.
 
 ## Boundaries for future work
 
-Keep Parquet decoding and Arrow interchange in the Blood packages and BloodArrow. Keep the logical
+Keep Parquet decoding and Arrow interchange in the Blood packages and BloodyArrow. Keep the logical
 plan, physical operators and worker scheduler here. The current partial-state
 protocol and coordinator relay constrain large distinct sets and groups.
 Streaming exchanges and memory limits are the next major execution gap.

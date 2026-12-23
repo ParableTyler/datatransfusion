@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv const HITS_DIR: str = "bench/hits"
 priv const DATA_DIR: str = "bench/data"
@@ -90,7 +90,7 @@ priv fn benchmark(dir: str, endpoints: Vec<std.sys.SocketAddr>, reps: u64, scale
     needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks }
     fails { BenchError, QueryError, std.sys.IoError } {
     let widths = worker_counts(endpoints.len(), scale)
-    let engines: Vec<str> = ["bloodfusion", "bloodfusion-local", "clickhouse", "duckdb", "datafusion"]
+    let engines: Vec<str> = ["datatransfusion", "datatransfusion-local", "clickhouse", "duckdb", "datafusion"]
     let report = "query\tengine\tworkers_or_threads\tmedian_ns\tsamples_ns\n"
     let queries = if dir == HITS_DIR { clickbench() } else { workload() }
     for q in 0..queries.len() {
@@ -117,8 +117,8 @@ priv fn benchmark(dir: str, endpoints: Vec<std.sys.SocketAddr>, reps: u64, scale
                     let i = (q + block + index + j) % engines.len()
                     let engine = engines[i]
                     let samples = match engine {
-                        "bloodfusion" => native_samples(dir, sql, workers, width, runs)?
-                        "bloodfusion-local" => native_samples(dir, sql, [], width, runs)?
+                        "datatransfusion" => native_samples(dir, sql, workers, width, runs)?
+                        "datatransfusion-local" => native_samples(dir, sql, [], width, runs)?
                         _ => baseline(engine, dir, width, runs, sql)?
                     }
                     if block == 0 && w == 0 && j == 0 { expected = samples[0].tsv.clone() }
@@ -146,7 +146,7 @@ priv fn benchmark(dir: str, endpoints: Vec<std.sys.SocketAddr>, reps: u64, scale
     std.sys.Stdio.write_out(report)?
 }
 
-priv const BENCH_USAGE: str = "       bloodfusion generate ROWS FILES\n       bloodfusion bench|clickbench|scale THREADS REPETITIONS"
+priv const BENCH_USAGE: str = "       datatransfusion generate ROWS FILES\n       datatransfusion bench|clickbench|scale THREADS REPETITIONS"
 
 priv fn benchmark_command(args: Vec<str>, mut children: Vec<std.sys.PipeChild>) -> bool
     needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }

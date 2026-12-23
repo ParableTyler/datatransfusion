@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn encoded_stage(stage: StagePlan) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()

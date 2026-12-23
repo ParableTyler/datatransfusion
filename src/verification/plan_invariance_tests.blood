@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // A correct answer alone would miss a fallback to a slower operator under a
 // different name. Assert the same plan and scan decisions for every spelling.
@@ -23,8 +23,8 @@ priv fn check_scan_choice(file: [u8], stage: StagePlan, want: PlanCheck)
     let g = groups_for_operator(plan, stage.operator)
     std.r#test.assert_eq(want.sql, try_statistics(meta, scan, plan, mut g), want.metadata)
     if want.operator == .HashAggregate {
-        let cols: Vec<bloodarrow.Column> = [
-            bloodarrow.read_column(file, meta, 0, 0)?, bloodarrow.read_column(file, meta, 0, 1)?
+        let cols: Vec<bloodyarrow.Column> = [
+            bloodyarrow.read_column(file, meta, 0, 0)?, bloodyarrow.read_column(file, meta, 0, 1)?
         ]
         let dense = DenseCounts { bins: [] }
         std.r#test.assert_eq(want.sql, accumulate_dense(cols, plan, scan, mut dense), want.dense)

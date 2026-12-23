@@ -2,7 +2,7 @@
 // Ported from datafusion-distributed 6.0.0, src/events/defaults/routing.rs,
 // src/common/retry_outcome.rs and src/protocol/grpc/worker_client.rs.
 // The transport here uses typed socket errors during TCP setup.
-namespace bloodfusion
+namespace datatransfusion
 
 /// One retry budget and one elapsed-time limit cover the initial dial and
 /// all subsequent connection attempts. A zero retry count disables retries.

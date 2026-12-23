@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // datafusion-distributed 6.0.0, src/execution_plans/distributed_leaf.rs.
-namespace bloodfusion
+namespace datatransfusion
 
 /// A Parquet leaf and the scans to send to its tasks, in task order. The
 /// original remains available for local execution and expression traversal.

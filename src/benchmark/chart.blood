@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Round only for display. Rankings and bar lengths use the unrounded medians.
 priv fn hundredths_ms(ns: u64) -> u64 {

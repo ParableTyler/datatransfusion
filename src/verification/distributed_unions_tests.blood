@@ -2,7 +2,7 @@
 // Adapted from datafusion-distributed 6.0.0, tests/distributed_unions.rs:
 // more_tasks_than_children, same_children_than_tasks, more_children_than_tasks
 // and exact_same_data. Each child here aggregates a generated Parquet input.
-namespace bloodfusion
+namespace datatransfusion
 
 priv struct UnionCase {
     body: str
@@ -179,7 +179,7 @@ test "distributed unions preserve ordered results across engines and managed wor
         let workers: Vec<std.sys.SocketAddr> = []
         let children = Vec.new_linear<std.sys.PipeChild>()
         defer cleanup(move children)
-        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+        if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
             let cmd = std.sys.command(bin)
             cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
             cmd.stderr = .Inherit
@@ -188,7 +188,7 @@ test "distributed unions preserve ordered results across engines and managed wor
                 workers.push(ready(mut children[i])?)
             }
         }
-        if (std.sys.Env.var_non_empty("BLOODFUSION_TEST_ENGINES") ?? "") == "1" {
+        if (std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_ENGINES") ?? "") == "1" {
             for item in cases {
                 for engine in ["duckdb", "clickhouse", "datafusion"] {
                     // ClickHouse applies a trailing ORDER BY to the last

@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Test fixtures are small enough to encode even when their contents are
 // intentionally invalid. An encoder failure must never satisfy a decoder test.
@@ -217,7 +217,7 @@ test "TCP worker checks row group ranges and DISTINCT state and survives malform
         let size = file.len()
         std.sys.Fs.write(tmp.join("parts.parquet"), std.bytes.Bytes.into_vec(move file))?
         check_wire_worker(tmp.path(), size, .None)?
-        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+        if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
             let cmd = std.sys.command(bin)
             cmd.args = ["managed-worker", tmp.path().clone(), "127.0.0.1:0"]
             cmd.stderr = .Inherit

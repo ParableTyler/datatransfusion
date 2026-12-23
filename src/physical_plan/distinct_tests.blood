@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "primitive distinct drops nulls and intersects row selections before merging" {
     let plan = parse_sql("SELECT COUNT(*), COUNT(DISTINCT x), SUM(x), COUNT(x) FROM events")?
@@ -6,13 +6,13 @@ test "primitive distinct drops nulls and intersects row selections before mergin
     let scan = Scan { aggregates: [std.u64.MAX, 0, 0, 0] }
     let a = Groups.new(plan)
     let b = Groups.new(plan)
-    let nullable = bloodarrow.Column { values: [-1, -1, 0, 0, 7], valid: [true, true, false, true, true] }
+    let nullable = bloodyarrow.Column { values: [-1, -1, 0, 0, 7], valid: [true, true, false, true, true] }
     aggregate_batch([nullable.clone()], 0, [], plan, scan, mut a)
     assert finish(a.rows.clone(), plan) == "0\t0\tNULL\t0"
     aggregate_batch([nullable.clone()], 3, [0, 2, 4], plan, scan, mut a)
     assert finish(a.rows.clone(), plan) == "3\t2\t6\t2"
     aggregate_batch([nullable], 5, [], plan, scan, mut b)
-    aggregate_batch([bloodarrow.Column { values: [9, 7], valid: [] }], 2, [], plan, scan, mut b)
+    aggregate_batch([bloodyarrow.Column { values: [9, 7], valid: [] }], 2, [], plan, scan, mut b)
     assert finish(b.rows.clone(), plan) == "7\t4\t21\t6"
     let merged = Groups.new(plan)
     emit_distinct(mut a)
@@ -43,10 +43,10 @@ test "independent distinct sets preserve empty middle slices and signed extremes
     let scan = Scan { aggregates: [0, 0, 1, std.u64.MAX, 2] }
     let a = Groups.new(p)
     let b = Groups.new(p)
-    let cols: Vec<bloodarrow.Column> = [
-        bloodarrow.Column { values: [-1, -1, -1, 4], valid: [] },
-        bloodarrow.Column { values: [9, 0, 7, -1], valid: [false, false, false, true] },
-        bloodarrow.Column { values: [0, std.i64.MIN, std.i64.MAX, -1], valid: [] }
+    let cols: Vec<bloodyarrow.Column> = [
+        bloodyarrow.Column { values: [-1, -1, -1, 4], valid: [] },
+        bloodyarrow.Column { values: [9, 0, 7, -1], valid: [false, false, false, true] },
+        bloodyarrow.Column { values: [0, std.i64.MIN, std.i64.MAX, -1], valid: [] }
     ]
     aggregate_batch(cols, 3, [0, 1, 2], p, scan, mut a)
     aggregate_batch(cols, 2, [1, 3], p, scan, mut b)
@@ -69,11 +69,11 @@ test "independent distinct sets preserve empty middle slices and signed extremes
 test "each grouped distinct accumulator owns separate values even under a null group key" {
     let p = interleaved_counts("k")
     let scan = Scan { group: 0, aggregates: [1, 1, 2, std.u64.MAX, 3] }
-    let cols: Vec<bloodarrow.Column> = [
-        bloodarrow.Column { values: [0, 0, 1, 1], valid: [false, false, true, true] },
-        bloodarrow.Column { values: [7, 7, 7, 7], valid: [] },
-        bloodarrow.Column { values: [7, 8, 7, 7], valid: [] },
-        bloodarrow.Column { values: [9, 9, 0, 7], valid: [false, false, true, true] }
+    let cols: Vec<bloodyarrow.Column> = [
+        bloodyarrow.Column { values: [0, 0, 1, 1], valid: [false, false, true, true] },
+        bloodyarrow.Column { values: [7, 7, 7, 7], valid: [] },
+        bloodyarrow.Column { values: [7, 8, 7, 7], valid: [] },
+        bloodyarrow.Column { values: [9, 9, 0, 7], valid: [false, false, true, true] }
     ]
     let g = Groups.new(p)
     aggregate_batch(cols, 4, [], p, scan, mut g)

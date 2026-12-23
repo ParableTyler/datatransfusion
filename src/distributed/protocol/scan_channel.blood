@@ -2,7 +2,7 @@
 // WorkerChannel::execute_task for a single specialized Parquet partition.
 // Each IPC frame contains one schema and record batch. A terminal frame
 // distinguishes an empty result from a connection lost after any batch.
-namespace bloodfusion
+namespace datatransfusion
 
 priv const SCAN_END: str = "BFE\x04"
 priv const SCAN_ERROR: str = "BFX\x04"

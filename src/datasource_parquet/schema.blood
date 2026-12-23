@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Adapted from DataFusion 55.3.0's schema_rewriter.rs and Parquet opener.
 // The table schema is the union of the files' fields. Stop looking at footers

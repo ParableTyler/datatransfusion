@@ -2,7 +2,7 @@
 // Adapted from datafusion-distributed 6.0.0, src/codec/physical_plan.rs
 // (encode_execution_plan and decode_execution_plan). The private v4 frame
 // carries a specialized Parquet leaf instead of a protobuf plan tree.
-namespace bloodfusion
+namespace datatransfusion
 
 // BFS v4: skip u64, fetch-present byte, optional fetch u64, projected
 // names, filters and files. Each vector starts with a u32 count. Every

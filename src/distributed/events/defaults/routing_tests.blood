@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Inject setup failures at the Blood Net boundary. A successful connect
 // delegates to the live OS and all frame I/O uses the actual socket.

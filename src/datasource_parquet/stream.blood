@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from Apache DataFusion 55.3.0, datasource/src/file_stream/mod.rs.
 // This synchronous stream pulls one row group at a time from a borrowed map.
-namespace bloodfusion
+namespace datatransfusion
 
 priv struct ProjectedBatch {
     group_index: u64
     num_rows: u64
-    columns: Vec<bloodarrow.Column>
+    columns: Vec<bloodyarrow.Column>
     fully_matched: bool
     first_candidate: u64
 }
@@ -44,7 +44,7 @@ priv fn next_batch(mut stream: ParquetBatchStream) -> Option<ProjectedBatch> fai
         if !stream.access.should_scan(i) { continue }
         // Carry the row count independently, including zero-column scans.
         let num_rows = stream.meta.row_groups[i].num_rows.to_u64()
-        let columns: Vec<bloodarrow.Column> = Vec.with_capacity(stream.projection.len())
+        let columns: Vec<bloodyarrow.Column> = Vec.with_capacity(stream.projection.len())
         let fully_matched = stream.access.is_fully_matched(i)
         let first_candidate: u64 = 0
         // Late materialization at row-group granularity. Read only the
@@ -52,7 +52,7 @@ priv fn next_batch(mut stream: ParquetBatchStream) -> Option<ProjectedBatch> fai
         // exact full-match proof, keep the single-pass aggregation loop.
         if !fully_matched && stream.filter_width > 0 && stream.filter_width < stream.projection.len() {
             for col in stream.projection[0..stream.filter_width] {
-                columns.push(bloodarrow.read_column(stream.file, stream.meta, i, col)?)
+                columns.push(bloodyarrow.read_column(stream.file, stream.meta, i, col)?)
             }
             while first_candidate < num_rows && !matches_filters(columns, first_candidate, stream.filters) {
                 first_candidate += 1
@@ -61,9 +61,9 @@ priv fn next_batch(mut stream: ParquetBatchStream) -> Option<ProjectedBatch> fai
         }
         for col in stream.projection[columns.len()..] {
             if col == MISSING {
-                columns.push(bloodarrow.Column { values: Vec.filled(num_rows, 0), valid: Vec.filled(num_rows, false) })
+                columns.push(bloodyarrow.Column { values: Vec.filled(num_rows, 0), valid: Vec.filled(num_rows, false) })
             } else {
-                columns.push(bloodarrow.read_column(stream.file, stream.meta, i, col)?)
+                columns.push(bloodyarrow.read_column(stream.file, stream.meta, i, col)?)
             }
         }
         return .Some(ProjectedBatch {

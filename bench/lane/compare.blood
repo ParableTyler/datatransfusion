@@ -5,6 +5,8 @@ priv fn queries() -> Vec<str> { ["Q2", "Q5", "Q8", "Q9", "Q16"] }
 
 priv fn sql(name: str) -> str fails { LaneError } {
     match name {
+        // Optional projection workload. Older engines do not accept it.
+        "project" => "SELECT RegionID, UserID FROM hits WHERE AdvEngineID <> 0"
         "Q2" => "SELECT COUNT(*) AS n FROM hits WHERE AdvEngineID <> 0"
         "Q5" => "SELECT COUNT(DISTINCT UserID) AS u FROM hits"
         "Q8" => "SELECT AdvEngineID, COUNT(*) AS n FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY n DESC, AdvEngineID"
@@ -59,7 +61,7 @@ priv struct Report {
 }
 
 priv fn compare(name: str, revisions: Vec<str>, mode: str, width: u64, pairs: u64, mut report: Report)
-    needs { std.sys.Process } fails { LaneError, std.sys.IoError } {
+    needs { std.sys.Process, std.sys.Fs } fails { LaneError, std.sys.IoError } {
     let statement = sql(name)?
     let expected = ""
     let times: Vec<Vec<u64>> = [[], []]

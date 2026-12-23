@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Typed construction and execution of a DataFusion Distributed Parquet
 // leaf. Aggregate and Arrow consumers share the same file groups.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn parquet_properties(projection: Vec<str>, partitions: u64) -> PlanProperties {
     let fields = Vec.with_capacity<arrow.Field>(projection.len())

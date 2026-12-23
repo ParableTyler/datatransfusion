@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Apache Arrow IPC streaming format, using the pinned Blood Arrow package.
 // The transport's length prefix covers one self-contained IPC stream.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn encode_ipc_batch(batch: arrow.RecordBatch) -> std.bytes.Bytes fails { RpcError } {
     // IPC represents the length as a signed long, even with zero columns.

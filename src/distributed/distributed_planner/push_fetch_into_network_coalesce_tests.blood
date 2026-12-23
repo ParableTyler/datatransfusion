@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-namespace bloodfusion
+namespace datatransfusion
 
 // datafusion-distributed 6.0.0, push_fetch_into_network_coalesce.rs:
 // fetch_pushed_into_network_coalesce_input_stage and
@@ -128,7 +128,7 @@ test "offset is applied once after single, reduced, coalesced or union results" 
         offset_input(tmp.path())?
         check_offset_rows(tmp.path(), [], 1)?
         check_offset_rows(tmp.path(), [], 3)?
-        if std.sys.Env.var_non_empty("BLOODFUSION_TEST_BIN") is .Some(bin) {
+        if std.sys.Env.var_non_empty("DATATRANSFUSION_TEST_BIN") is .Some(bin) {
             let workers: Vec<std.sys.SocketAddr> = []
             let children = Vec.new_linear<std.sys.PipeChild>()
             defer cleanup(move children)

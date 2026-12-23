@@ -2,7 +2,7 @@
 // Based on DataFusion 56.0.0, datasource/src/file_groups.rs,
 // FileGroupPartitioner::repartition_preserving_order. Keep a file's ranges
 // contiguous, aligning each cut to a Parquet row group.
-namespace bloodfusion
+namespace datatransfusion
 
 // Divide the total by the byte budget as we go. Even if the total size
 // exceeds u64, the quotient need only be accurate up to the worker count.

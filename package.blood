@@ -1,15 +1,15 @@
 Package {
-    name: "bloodfusion"
-    entry: "bloodfusion.main"
+    name: "datatransfusion"
+    entry: "datatransfusion.main"
     src: "src"
     deps: [
         Dep { name: "arrow", source: .Blood }
         Dep { name: "parquet", source: .Blood }
         Dep {
-            name: "bloodarrow"
+            name: "bloodyarrow"
             source: .Git {
-                url: "https://github.com/ParableTyler/bloodarrow.git"
-                rev: "54cde467fa697790ce6c35681dee425d23ad918c"
+                url: "https://github.com/ParableTyler/bloodyarrow.git"
+                rev: "7e8bbdfcdfc50e9f43e28919d29613f9e9069947"
             }
         }
     ]

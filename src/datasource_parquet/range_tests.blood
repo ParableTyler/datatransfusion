@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "a worker rejects stale ranges before statistics, predicate exclusion or decoding" {
     provide { std.sys.Host } {

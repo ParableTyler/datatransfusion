@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from datafusion-distributed 6.0.0,
 // src/execution_plans/children_isolator_union.rs.
-namespace bloodfusion
+namespace datatransfusion
 
 priv struct ChildrenIsolatorUnionExec {
     children: Vec<PhysicalPlan>

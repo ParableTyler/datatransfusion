@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Version 4 uses little-endian integers inside the TCP frame. Strings are
 // u32-length UTF-8. Each file carries its full size and [first, end) row

@@ -3,7 +3,7 @@
 The target is the [DataFusion Distributed 6.0.0 library][distributed] at
 `f20232f5a3ce0ccd724366339ef2466f87e94245`. Its [planner][planner] accepts an
 existing physical plan. The [function index](DISTRIBUTED.md) covers the
-pinned library and its tests. BloodFusion accepts typed aggregate
+pinned library and its tests. DataTransfusion accepts typed aggregate
 [plans](../src/distributed/planner.blood), [projected scans](../src/distributed/execution_plans/parquet.blood)
 and flat unions without SQL. Arbitrary operator trees are still outstanding. See
 [PORT.md](../PORT.md) for the current execution contract.
@@ -17,12 +17,12 @@ sources for individual algorithms. For interoperability, compare against the
 
 | Upstream source | Blood implementation | Work needed by the distributed library |
 | --- | --- | --- |
-| Arrow Rust `arrow-array/src/record_batch.rs`, `arrow-ipc/src/`, `parquet/src/column/reader.rs` | Blood's `arrow` and `parquet` packages plus [BloodArrow][bloodarrow] `src/column.blood` and `src/batch.blood` | Keep decoding, arrays and IPC in these packages. Extend array coverage and exercise dictionary IPC streams between workers. The source stream now tests zero-column batches and explicit row counts. |
+| Arrow Rust `arrow-array/src/record_batch.rs`, `arrow-ipc/src/`, `parquet/src/column/reader.rs` | Blood's `arrow` and `parquet` packages plus [BloodyArrow][bloodyarrow] `src/column.blood` and `src/batch.blood` | Keep decoding, arrays and IPC in these packages. Extend array coverage and exercise dictionary IPC streams between workers. The source stream now tests zero-column batches and explicit row counts. |
 | DataFusion `datasource-parquet/src/{access_plan,row_group_filter,page_filter}.rs`, `physical-expr-adapter/src/schema_rewriter.rs` | [Scan and pruning](../src/datasource_parquet/) bind signed integer columns per file. | Keep scan policy here. Add schema coercion, page pruning and object-store reads. |
 | DataFusion `sql/src/planner.rs`, `expr/src/logical_plan/plan.rs` | [Parser](../src/sql/sql.blood) builds [projection, aggregate and UNION ALL plans](../src/logical_expr/plan.blood) over one directory. | Extend expressions, optimizer rules, joins, nested unions and windows independently of the network layer. |
 | DataFusion `physical-plan/src/execution_plan.rs`, `execution/src/memory_pool/` | [Operators](../src/physical_plan/) consume cancellable [Arrow batches](../src/datasource_parquet/file_stream.blood) or [projected row groups](../src/datasource_parquet/stream.blood). Typed leaves expose schemas, ordering and partition counts. | Give operators a common interface for schema, children, ordering, partitioning, statistics and cancellable batch streams. Add memory reservations and spill. |
 
-Keep the distributed planner and runtime in BloodFusion. Upstream
+Keep the distributed planner and runtime in DataTransfusion. Upstream
 `distributed-iceberg`, `distributed-cli`, `distributed-console` and
 `distributed-remote-worker` are [sibling packages][siblings]. Keep integrations
 and deployment tools outside the library's execution dependencies.
@@ -72,4 +72,4 @@ step, compare local and remote results, ordering guarantees and failure paths.
 [tests]: https://github.com/datafusion-contrib/datafusion-distributed/tree/f20232f5a3ce0ccd724366339ef2466f87e94245/datafusion/distributed/tests
 [df]: https://github.com/apache/datafusion/tree/55.3.0/datafusion
 [arrow]: https://github.com/apache/arrow-rs/tree/59.3.2
-[bloodarrow]: https://github.com/ParableTyler/bloodarrow/tree/54cde467fa697790ce6c35681dee425d23ad918c/src
+[bloodyarrow]: https://github.com/ParableTyler/bloodyarrow/tree/7e8bbdfcdfc50e9f43e28919d29613f9e9069947/src

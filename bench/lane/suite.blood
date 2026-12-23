@@ -8,9 +8,11 @@ priv fn check_suite(tsv: str, width: u64, reps: u64) fails { LaneError } {
         fail LaneError { message: "missing clickbench header" }
     }
     let seen: Vec<str> = []
+    let native = "datatransfusion"
     for i in 1..lines.len() {
         let fields = lines[i].split("\t")
         if fields.len() != 5 || fields[2] != "$width" { fail LaneError { message: "invalid clickbench row $i" } }
+        if fields[1] == "bloodfusion" { native = "bloodfusion" }
         let key = "${fields[0]}/${fields[1]}"
         let values: Vec<u64> = []
         for sample in fields[4].split(",") {
@@ -24,8 +26,12 @@ priv fn check_suite(tsv: str, width: u64, reps: u64) fails { LaneError } {
         }
         seen.push(key)
     }
+    // Archived binaries use the old pair of names. Require a single naming
+    // scheme for the entire report and keep the original TSV unchanged.
+    let engines = [native.clone(), "${native}-local", "clickhouse", "duckdb", "datafusion"]
+    if seen.len() != queries().len() * engines.len() { fail LaneError { message: "unexpected clickbench row count" } }
     for name in queries() {
-        for engine in ["bloodfusion", "bloodfusion-local", "clickhouse", "duckdb", "datafusion"] {
+        for engine in engines {
             if !seen.contains("$name/$engine") { fail LaneError { message: "missing $name/$engine" } }
         }
     }

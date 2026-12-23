@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Port of Apache DataFusion 55.3.0, datafusion/physical-plan/src/aggregates/topk/heap.rs.
 // Groups are final here, so the heap needs only row indices and no updates by key.
-namespace bloodfusion
+namespace datatransfusion
 
 // Break equal sort keys by original position. If a is earlier, it wins unless
 // b is strictly better. This needs only one comparison in either direction.

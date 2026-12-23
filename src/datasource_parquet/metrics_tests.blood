@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn metric_part(dir: str, name: str, move file: std.bytes.Bytes) -> Part
     needs { std.sys.Fs } fails { std.sys.IoError } {

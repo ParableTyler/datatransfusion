@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // The synthetic footer contains no data pages. Bind through the real schema
 // adapter so projections can repeat a column or refer to an absent field.
@@ -175,7 +175,7 @@ test "exact statistics agree with materialized batches over signed inputs" (seed
     let scan = bind_scan(meta, p)?
     let g = Groups.new(p)
     let direct = Groups.new(p)
-    let col = bloodarrow.Column { values: [], valid: [] }
+    let col = bloodyarrow.Column { values: [], valid: [] }
     let lo = std.i64.MAX
     let hi = std.i64.MIN
     let nulls: i64 = 0

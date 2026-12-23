@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from Apache DataFusion 55.3.0, datasource-parquet/src/row_group_filter.rs.
 // Workers receive row group ordinals in place of byte offsets.
-namespace bloodfusion
+namespace datatransfusion
 
 // Narrow the owned footer once for every scan operator. Column chunk offsets
 // remain absolute, so the file mapping is shared unchanged with the decoder.

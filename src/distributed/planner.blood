@@ -1,6 +1,6 @@
 // Adapted from datafusion-distributed 6.0.0's scan task sizing, whole-file
 // round robin, stage-contiguous routing and network exchanges. See NOTICE.
-namespace bloodfusion
+namespace datatransfusion
 
 pub struct QueryError { pub message: str }
 

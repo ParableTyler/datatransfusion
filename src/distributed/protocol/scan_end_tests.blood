@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-namespace bloodfusion
+namespace datatransfusion
 
 test "scan trailers distinguish logical batches from IPC fragments and validate skip and fetch" {
     let window = ScanWindow { skip: 4, fetch: .Some(7) }

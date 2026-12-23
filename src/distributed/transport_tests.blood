@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Connect to an ephemeral loopback port without relying on a running worker.
 priv fn test_socket_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {

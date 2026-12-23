@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // datafusion-distributed 6.0.0, src/stage.rs, format_tasks_for_stage_*.
 test "non-hash stages count every task slice" {

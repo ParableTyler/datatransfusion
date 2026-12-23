@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 @derive(Copy, Eq, Hash, Show)
 pub enum AggKind { Count, DistinctCount, Sum, Min, Max }

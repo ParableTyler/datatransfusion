@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn finish(move rows: Vec<Row>, plan: Plan) -> str {
     order_and_limit(mut rows, plan)

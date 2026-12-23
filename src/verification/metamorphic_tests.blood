@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 @derive(Copy)
 priv struct SamplePair { key: i64, value: i64 }

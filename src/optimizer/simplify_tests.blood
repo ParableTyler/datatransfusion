@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "predicate simplification intersects bounds per column and removes redundant exclusions" {
     let p = parse_sql("SELECT COUNT(*) FROM events WHERE z > 1 AND x <= 9 AND z >= 1 AND x < 9 AND x >= -1 AND x > -1 AND x != 0 AND x != 8 AND x != 1 AND x != 4 AND x <> 4 AND x != -2 AND z = 3 AND z = 3")?

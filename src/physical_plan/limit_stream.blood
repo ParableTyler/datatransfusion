@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // datafusion-distributed 6.0.0, execution_plans/children_isolator_union.rs
 // (ObservedStream), and DataFusion 56, physical-plan/src/limit.rs (LimitStream).
-namespace bloodfusion
+namespace datatransfusion
 
 // Keep ownership of the Arrow buffers, including the validity bitmap and
 // the explicit row count of a zero-column batch.

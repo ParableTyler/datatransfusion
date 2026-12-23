@@ -11,11 +11,11 @@ Lock {
       deps: ["lz4"]
     }
     LockedDep {
-      name: "bloodarrow"
-      url: "https://github.com/ParableTyler/bloodarrow.git"
+      name: "bloodyarrow"
+      url: "https://github.com/ParableTyler/bloodyarrow.git"
       version: "0.1.0"
-      commit: "54cde467fa697790ce6c35681dee425d23ad918c"
-      hash: "blake3:93e6cac12e84c73cfa5a0cf6565893c0dcd704fb9d6354bf7939c16c8fbc1f0f"
+      commit: "7e8bbdfcdfc50e9f43e28919d29613f9e9069947"
+      hash: "blake3:b301dcd7bcd7b58e0dbab3f60add58d5eb55891e5780d4b6bfde4bba1193e999"
       deps: ["arrow", "parquet", "snappy"]
     }
     LockedDep {

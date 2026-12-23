@@ -1,7 +1,7 @@
 // Adapted from datafusion-distributed 6.0.0, src/codec/physical_plan.rs.
-// BloodFusion's stage and physical expressions use the task frame's version
+// DataTransfusion's stage and physical expressions use the task frame's version
 // and an explicit tag table, independent of the in-memory enum layout.
-namespace bloodfusion
+namespace datatransfusion
 
 priv fn filters_bytes(filters: Vec<Filter>) -> u64 {
     let size = 4u64

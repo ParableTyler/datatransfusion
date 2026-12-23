@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // datafusion-distributed 6.0.0, src/stage.rs. Context is passed by value
 // instead of via a Rust SessionConfig extension.
-namespace bloodfusion
+namespace datatransfusion
 
 @derive(Copy, Eq)
 pub struct DistributedTaskContext {

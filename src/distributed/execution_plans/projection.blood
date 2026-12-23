@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Physical projection over DistributedLeafExec inputs. The outer task map
 // can contain several projected inputs, each with a private task context.
-namespace bloodfusion
+namespace datatransfusion
 
 pub struct ProjectionExec {
     priv dir: str

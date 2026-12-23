@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 test "aggregate reuse preserves grouped aliases, sort direction and the key column" {
     let original = parse_sql("SELECT k, SUM(v) AS a, COUNT(*) AS n, SUM(V) AS b, MIN(v) AS low, COUNT(*) AS m, MIN(v) AS low2 FROM logs WHERE v > 0 GROUP BY k ORDER BY b DESC, m, low2 DESC, SUM(v), k LIMIT 2")?

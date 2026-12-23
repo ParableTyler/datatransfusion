@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Partial rows concatenate one ID list per DISTINCT expression, in projection
 // order. Check each list against the IDs left before any reducer slices it.

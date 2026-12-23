@@ -1,4 +1,4 @@
-namespace bloodfusion
+namespace datatransfusion
 
 // Consume one source row per result, including duplicates and empty tuples.
 // Only the partition sizes are sorted. No task or batch order is assumed.
